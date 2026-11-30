@@ -1,5 +1,6 @@
 """从已发布的 GitHub Release 复制两个完整的 Windows 安装包，不复制仓库。"""
 
+import argparse
 import hashlib
 import json
 import os
@@ -17,6 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I，只加载受信
 from gitee_packages import upload_lfs
 
 API = 'https://gitee.com/api/v5/'
+GITHUB_API = 'https://api.github.com/'
+GITHUB_AUTH_HOSTS = frozenset({'api.github.com', 'github.com'})
+REPO_PATTERN = re.compile(r'[\w-][\w.-]*/[\w-][\w.-]*')
 TAG = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?')
 
 
@@ -30,6 +34,10 @@ http = build_opener(NoRedirect)
 
 def gitee_token():
     return os.environ['GITEE_TOKEN'].strip()
+
+
+def github_token():
+    return (os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or '').strip()
 
 
 def sanitize_secret(text, secret):
@@ -57,24 +65,78 @@ def gitee(path, method='GET', data=None, *, missing_ok=False, **query):
         raise RuntimeError(f'无法连接 Gitee 接口 {path}') from None
 
 
-def gh_json(*args):
-    return json.loads(subprocess.check_output(['gh', 'api', *args]))
+def github_open(url, *, accept='application/vnd.github+json', timeout=60, max_attempts=3):
+    token = github_token()
+    last_error = ''
+    for attempt in range(1, max_attempts + 1):
+        current_url = url
+        try:
+            for _ in range(8):
+                parsed = urlsplit(current_url)
+                headers = {'User-Agent': 'RelayDock-Gitee-Sync'}
+                if parsed.hostname in GITHUB_AUTH_HOSTS:
+                    headers['Accept'] = accept
+                    if token:
+                        headers['Authorization'] = 'Bearer ' + token
+                try:
+                    return http.open(Request(current_url, headers=headers), timeout=timeout)
+                except HTTPError as error:
+                    if error.code in (301, 302, 303, 307, 308) and error.headers.get('Location'):
+                        current_url = urljoin(current_url, error.headers['Location'])
+                        target = urlsplit(current_url)
+                        if (target.scheme != 'https' or target.username or
+                                (token and target.hostname not in GITHUB_AUTH_HOSTS and token in unquote(current_url))):
+                            raise RuntimeError('拒绝不安全的 GitHub 下载重定向。') from None
+                        continue
+                    if error.code in (429, 500, 502, 503, 504) and attempt < max_attempts:
+                        last_error = f'HTTP {error.code}'
+                        break
+                    raise RuntimeError(f'GitHub 请求返回 HTTP {error.code}，请检查仓库、标签或访问限额。') from None
+            else:
+                raise RuntimeError('GitHub 下载重定向次数过多。')
+        except (URLError, TimeoutError, OSError) as error:
+            reason = getattr(error, 'reason', error)
+            last_error = sanitize_secret(str(reason), token)[:200]
+            if attempt >= max_attempts:
+                raise RuntimeError(f'无法连接 GitHub（{last_error}），请检查本机网络或代理设置。') from None
+        time.sleep(2 * attempt)
+    raise RuntimeError(f'无法连接 GitHub（{last_error}），请检查本机网络或代理设置。')
+
+
+def gh_json(path):
+    with github_open(GITHUB_API + path.lstrip('/')) as response:
+        return json.load(response)
 
 
 def releases(repo, selection):
     path = f'repos/{repo}/releases'
     if selection == 'all':
-        pages = gh_json('--paginate', '--slurp', path + '?per_page=100')
-        found = [r for page in pages for r in page if not r['draft'] and TAG.fullmatch(r['tag_name'])][::-1]
+        found = []
+        page = 1
+        while True:
+            batch = gh_json(f'{path}?per_page=100&page={page}')
+            found.extend(r for r in batch if not r.get('draft') and TAG.fullmatch(r.get('tag_name', '')))
+            if len(batch) < 100:
+                break
+            page += 1
+        found.reverse()
         if not found:
             raise ValueError('没有可补发的已发布版本。')
         return found
     if selection != 'latest' and not TAG.fullmatch(selection):
         raise ValueError('版本必须是 v<版本号>、latest 或 all。')
     release = gh_json(path + ('/latest' if selection == 'latest' else f'/tags/{selection}'))
-    if release['draft']:
+    if release.get('draft'):
         raise ValueError('不向 Gitee 发送草稿版本。')
     return [release]
+
+
+def github_asset_source(asset, *, authenticated):
+    if authenticated and asset.get('url'):
+        return asset['url'], 'application/octet-stream'
+    if asset.get('browser_download_url'):
+        return asset['browser_download_url'], 'application/octet-stream'
+    raise ValueError(f'GitHub 资产缺少下载地址：{asset.get("name", "未知")}')
 
 
 def installer_names(tag):
@@ -97,22 +159,47 @@ def expected_hashes(tag, manifest):
     return result
 
 
-def download_installers(tmp, repo, tag):
+def download_installers(tmp, release):
+    tag = release['tag_name']
+    assets = {entry['name']: entry for entry in release.get('assets', [])}
+    authenticated = bool(github_token())
+
     def download(name, directory):
+        asset = assets.get(name)
+        if not asset:
+            raise ValueError(f'GitHub Release {tag} 缺少文件：{name}')
         directory.mkdir()
         path = directory / name
-        subprocess.run(['gh', 'release', 'download', tag, '--repo', repo,
-                        '--pattern', name, '--output', str(path)], check=True)
-        return path
+        url, accept = github_asset_source(asset, authenticated=authenticated)
+        size = asset.get('size')
+        size_hint = f'（{size / (1024 * 1024):.2f} MiB）' if isinstance(size, int) and size >= 1024 * 1024 else ''
+        for attempt in range(1, 4):
+            print(f'正在从 GitHub 下载 {name}{size_hint}' + (f'（第 {attempt}/3 次）' if attempt > 1 else '') + '...', flush=True)
+            started = time.monotonic()
+            hasher = hashlib.sha256()
+            written = 0
+            try:
+                with github_open(url, accept=accept, timeout=180) as response, path.open('wb') as target:
+                    while chunk := response.read(1024 * 1024):
+                        target.write(chunk)
+                        hasher.update(chunk)
+                        written += len(chunk)
+                elapsed = max(time.monotonic() - started, 0.001)
+                if written >= 1024 * 1024:
+                    print(f'已下载 {name}（耗时 {elapsed:.1f}s，均速 {written / 1024 / elapsed:.1f} KiB/s）。', flush=True)
+                return path, hasher.hexdigest()
+            except (URLError, TimeoutError, OSError) as error:
+                if attempt >= 3:
+                    raise RuntimeError(f'从 GitHub 下载 {name} 中断：{error}') from None
+                time.sleep(3 * attempt)
 
     installer_names(tag)  # 在使用远端标签构造参数或文件名之前验证。
-    sums = download('SHA256SUMS.txt', tmp / 'manifest')  # 仅在 runner 上读取，不上传。
+    sums, _ = download('SHA256SUMS.txt', tmp / 'manifest')  # 仅在本地/runner 上读取，不上传。
     files = {}
     for idx, (name, digest) in enumerate(expected_hashes(tag, sums.read_text(encoding='utf-8')).items()):
-        path = download(name, tmp / f'installer-{idx}')
-        with path.open('rb') as data:
-            if hashlib.file_digest(data, 'sha256').hexdigest() != digest:
-                raise ValueError(f'{name} 与 GitHub SHA256SUMS.txt 不符，停止上传。')
+        path, actual = download(name, tmp / f'installer-{idx}')
+        if actual != digest:
+            raise ValueError(f'{name} 与 GitHub SHA256SUMS.txt 不符，停止上传。')
         files[path] = digest
     return files
 
@@ -207,7 +294,7 @@ def upload_attachment(endpoint, path, *, max_attempts=3):
         result = subprocess.run(['curl', '--silent', '--show-error', '--proto', '=https', '--http1.1',
                                  '--header', 'Expect:', '--connect-timeout', '30',
                                  '--speed-limit', '10240', '--speed-time', '90', '--max-time', '1800',
-                                 '--form', 'access_token=<-', '--form', f'file=@{path};type=application/octet-stream',
+                                 '--form', 'access_token=<-', '--form', f'file=@"{path.as_posix()}";type=application/octet-stream',
                                  '--write-out', '\n%{http_code}\t%{size_upload}\t%{speed_upload}\t%{time_total}',
                                  API + endpoint],
                                 input=token.encode(), capture_output=True)
@@ -256,16 +343,16 @@ def native_attachments(base, release_id, files):
             raise RuntimeError(f'Gitee 同名文件与 GitHub 原包不同：{path.name}；未覆盖，请处理冲突后重试。')
 
 
-def sync_release(repo, target, target_info, mode, release):
+def sync_release(target, target_info, mode, release, *, gitee_username=''):
     tag = release['tag_name']
     base = f'repos/{quote(target, safe="/")}/releases'
     with TemporaryDirectory(prefix='gitee-installers-') as directory:
-        files = download_installers(Path(directory), repo, tag)
+        files = download_installers(Path(directory), release)
         current = gitee(f'{base}/tags/{tag}', missing_ok=True)
         commit = target_info.get('default_branch')
         links = {}
         if mode == 'lfs':
-            login = os.environ.get('GITEE_USERNAME') or gitee('user')['login']
+            login = gitee_username or gitee('user')['login']
             commit, links = upload_lfs(target, tag, files, login)
             for path, digest in files.items():
                 # 公共下载仓库必须能像普通用户一样取回完整 EXE，而非仅管理员可读的指针。
@@ -289,9 +376,26 @@ def sync_release(repo, target, target_info, mode, release):
         print(f'{tag}：两个完整 EXE 已在 Gitee 校验通过。', flush=True)
 
 
-def main():
-    repo, selection = os.environ['GITHUB_REPOSITORY'], os.environ['RELEASE_TAG']
-    if sys.argv[1:] == ['--list-tags']:
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description='从 GitHub Release 复制两个完整 Windows 安装包到 Gitee。')
+    parser.add_argument('--list-tags', action='store_true', help='仅输出待同步的版本标签列表（供 GitHub Actions 使用）')
+    parser.add_argument('--repo', default='', help='GitHub 源仓库（所有者/仓库名），默认读取 GITHUB_REPOSITORY')
+    parser.add_argument('--tag', default='', help='版本标签（v<版本号>、latest 或 all），默认读取 RELEASE_TAG')
+    parser.add_argument('--gitee-repo', default='', help='Gitee 目标仓库（所有者/仓库名），默认读取 GITEE_REPOSITORY')
+    parser.add_argument('--storage', default='', help='存储模式（release 或 lfs），默认读取 GITEE_STORAGE')
+    parser.add_argument('--gitee-username', default='', help='可选：lfs 模式下的 Gitee 登录名，默认读取 GITEE_USERNAME')
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')
+    args = parse_args(argv)
+    repo = (args.repo or os.environ.get('GITHUB_REPOSITORY', '')).strip()
+    selection = (args.tag or os.environ.get('RELEASE_TAG', '') or 'latest').strip()
+    if not REPO_PATTERN.fullmatch(repo) or repo.endswith('.git'):
+        raise ValueError('请通过 --repo 或环境变量 GITHUB_REPOSITORY 指定 GitHub 源仓库（所有者/仓库名）。')
+    if args.list_tags:
         tags = [r['tag_name'] for r in releases(repo, selection)]
         if len(tags) > 256:
             raise ValueError('超过 GitHub Actions 单次矩阵的 256 个版本上限，请按版本标签补发。')
@@ -299,19 +403,22 @@ def main():
             installer_names(tag)
         print('tags=' + json.dumps(tags))
         return
-    target = os.environ.get('GITEE_REPOSITORY', '').strip()
-    if not re.fullmatch(r'[\w-][\w.-]*/[\w-][\w.-]*', target) or target.endswith('.git'):
-        raise ValueError('请设置 Actions 变量 GITEE_REPOSITORY：所有者/仓库名（不含 URL 或 .git）。')
+    target = (args.gitee_repo or os.environ.get('GITEE_REPOSITORY', '')).strip()
+    if not REPO_PATTERN.fullmatch(target) or target.endswith('.git'):
+        raise ValueError('请通过 --gitee-repo 或 Actions 变量 GITEE_REPOSITORY 设置目标仓库：所有者/仓库名（不含 URL 或 .git）。')
     if not os.environ.get('GITEE_TOKEN', '').strip():
-        raise ValueError('请把目标仓库的写入令牌保存为 Actions Secret：GITEE_TOKEN。')
-    mode = os.environ.get('GITEE_STORAGE') or 'release'
+        raise ValueError('请通过环境变量或 Actions Secret 提供目标仓库写入令牌：GITEE_TOKEN。')
+    mode = (args.storage or os.environ.get('GITEE_STORAGE') or 'release').strip()
     if mode not in ('release', 'lfs'):
         raise ValueError('GITEE_STORAGE 只支持 release 或 lfs。')
+    gitee_username = (args.gitee_username or os.environ.get('GITEE_USERNAME', '')).strip()
     target_info = gitee('repos/' + quote(target, safe='/'))
-    if gh_json(f'repos/{repo}')['visibility'] != 'public' and not target_info.get('private'):
+    source_info = gh_json(f'repos/{repo}')
+    source_public = source_info.get('visibility') == 'public' or source_info.get('private') is False
+    if not source_public and not target_info.get('private'):
         raise ValueError('非公开源仓库的安装包仅可发往私有下载仓库。')
     for release in releases(repo, selection):
-        sync_release(repo, target, target_info, mode, release)
+        sync_release(target, target_info, mode, release, gitee_username=gitee_username)
 
 
 if __name__ == '__main__':

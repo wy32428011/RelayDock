@@ -8,8 +8,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sync_gitee import (
     expected_hashes,
     extract_gitee_message,
+    github_asset_source,
     installer_names,
     is_retryable_upload_failure,
+    parse_args,
     parse_upload_output,
     sanitize_secret,
 )
@@ -58,6 +60,17 @@ class InstallersTest(unittest.TestCase):
         self.assertTrue(is_retryable_upload_failure(0, '502'))
         self.assertFalse(is_retryable_upload_failure(0, '413'))
         self.assertFalse(is_retryable_upload_failure(0, '400'))
+
+    def test_github_asset_source_and_cli_args(self):
+        asset = {
+            'name': self.x64,
+            'url': 'https://api.github.com/repos/org/repo/releases/assets/1',
+            'browser_download_url': 'https://github.com/org/repo/releases/download/v0.1.7/RelayDock-0.1.7-win-x64.exe',
+        }
+        self.assertEqual(github_asset_source(asset, authenticated=True)[0], asset['url'])
+        self.assertEqual(github_asset_source(asset, authenticated=False)[0], asset['browser_download_url'])
+        parsed = parse_args(['--repo', 'org/repo', '--gitee-repo', 'g/dl', '--tag', 'v0.1.8', '--storage', 'lfs'])
+        self.assertEqual((parsed.repo, parsed.gitee_repo, parsed.tag, parsed.storage), ('org/repo', 'g/dl', 'v0.1.8', 'lfs'))
 
 
 if __name__ == '__main__':

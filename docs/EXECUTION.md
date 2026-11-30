@@ -159,7 +159,7 @@ npm run test:e2e:packaged
    | Variables | `GITEE_USERNAME` | 仅 `lfs` 模式可填：令牌所属登录名，不是组织名；不填则需允许令牌读取本人资料 |
    | Secrets | `GITEE_TOKEN` | Gitee 私人令牌；不要放入普通变量、代码、命令或聊天 |
 
-**发布与补发：** 首次配置后，工作流进入 GitHub 默认分支即可在 **Actions → Sync Windows installers to Gitee → Run workflow** 补发 `latest`、指定标签（如 `v0.1.7`）或 `all`；往后的正式打包自动同步本版本。截至 `v0.1.7`，6 个版本的完整安装包约 1.37 GiB；只补发最新版不需要为全部历史预留空间。
+**发布与补发：** 首次配置后，工作流进入 GitHub 默认分支即可在 **Actions → Sync Windows installers to Gitee → Run workflow** 补发 `latest`、指定标签（如 `v0.1.7`）或 `all`；往后的正式打包自动同步本版本。截至 `v0.1.7`，6 个版本的完整安装包约 1.37 GiB；只补发最新版不需要为全部历史预留空间。若 GitHub Actions 海外节点跨境上传 Gitee 速率过低导致超时，也可在本机（无需安装 `gh`）通过环境变量传入 `GITEE_TOKEN` 后执行 `python -I .github/scripts/sync_gitee.py --repo <GitHub所有者/仓库> --gitee-repo <Gitee所有者/仓库> --tag v<版本号> --storage release` 直连同步并回读校验 SHA-256。
 
 **完成标准：** Gitee 端两份原始 `.exe` 均可回读且 SHA-256 与 GitHub 校验清单一致。附件同名但内容不同、超额或校验失败时报告未完成，不拆分、不删除旧包、不用 GitHub 外链代替；处理冲突、补充容量或改用可用的 LFS 后，可单独重跑对应标签，不必重新打包。
 
