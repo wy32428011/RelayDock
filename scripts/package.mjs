@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, statSync, writeFileSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { createReadStream, existsSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import pkg from 'electron-builder';
 import { buildApp } from './build-app.mjs';
 import { buildCore, metadata, root } from './build-core.mjs';
@@ -30,6 +30,8 @@ const builtFiles = await build({
   targets:builderPlatform.createTarget(dirOnly ? ['dir'] : targetNames, Arch[arch]),
   config:{
     appId:'com.relaydock.desktop', productName:'RelayDock', asar:true, npmRebuild:false,
+    compression:'maximum',
+    electronLanguages:['zh-CN','en-US'],
     electronVersion:metadata.devDependencies.electron,
     ...(arch===process.arch && existsSync(localElectron) ? {electronDist:localElectron} : {}),
     directories:{output,buildResources:'packaging'},
@@ -38,9 +40,18 @@ const builtFiles = await build({
       {from:'resources',to:'resources',filter:['catalog.json','scripts/**/*.sh','scripts/**/*.ps1']},
       ...(platform==='darwin' ? [] : [coreEntry]),
     ],
+    afterPack(context) {
+      if (context.electronPlatformName !== 'win32') return;
+      // RelayDock 不使用 WebGPU，移除仅用于 Dawn/WebGPU 的 dxcompiler.dll 与未使用的默认演示包以控制单文件体积。
+      for (const rel of ['dxcompiler.dll', join('resources', 'default_app.asar')]) {
+        rmSync(join(context.appOutDir, rel), { force: true });
+      }
+    },
     artifactName:'RelayDock-${version}-${os}-${arch}.${ext}',
     win:{icon:'packaging/icon.ico',...signingDisabled},
     nsis:{oneClick:false, perMachine:false, allowToChangeInstallationDirectory:true, deleteAppDataOnUninstall:false,
+      // 自研更新器直接下载整包 .exe 并核对 SHA256SUMS.txt，不使用 .blockmap；关闭差分包以恢复 7z 固实压缩。
+      differentialPackage:false,
       installerIcon:'packaging/icon.ico',uninstallerIcon:'packaging/icon.ico',shortcutName:'RelayDock',
       // Disabling multiLanguageInstaller forces en_US even with a Chinese PE version resource.
       unicode:true,language:'2052',installerLanguages:['zh_CN'],displayLanguageSelector:false},

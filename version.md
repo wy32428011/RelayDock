@@ -4,6 +4,20 @@
 
 ---
 
+## v0.1.9（2026-11-30）
+
+### 变更内容：优化 Windows 安装包压缩体积并支持本机直连同步 Gitee
+
+1. **压缩 Windows 安装包至 100 MiB 以内以适配 Gitee 发行版附件上限**
+   - 在 `scripts/package.mjs` 中启用 `compression: 'maximum'` 与 `nsis.differentialPackage: false`（自研更新器直接校验并下载整包 `.exe`，不使用 `.blockmap`，关闭差分包以恢复 7z 固实压缩）。
+   - 配置 `electronLanguages: ['zh-CN', 'en-US']` 裁掉无关 Chromium 语言包，并在 Windows `afterPack` 中移除未使用的 WebGPU 编译器 `dxcompiler.dll` 与 `resources/default_app.asar`，本机 Windows x64 产物从 `120.00 MiB` 缩减至 `96.26 MiB`。
+2. **增强 Gitee 安装包同步脚本稳定性与本机直连能力**
+   - 优化 `.github/scripts/sync_gitee.py` 上传参数（`--http1.1`、关闭 `Expect: 100-continue`、低速断线重试与脱敏诊断日志），并改用 Python 标准库直连 GitHub Releases API 与资产下载，支持在无 `gh` 的本机直接补发并回读校验 SHA-256。
+3. **同步升级版本号至 `0.1.9`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json`、`backend/internal/state/store.go` 版本号为 `0.1.9`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.8（2026-11-30）
 
 ### 变更内容：正式发布后仅向 Gitee 同步完整 Windows 安装包
