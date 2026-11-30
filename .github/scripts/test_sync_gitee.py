@@ -5,7 +5,14 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sync_gitee import expected_hashes, installer_names
+from sync_gitee import (
+    expected_hashes,
+    extract_gitee_message,
+    installer_names,
+    is_retryable_upload_failure,
+    parse_upload_output,
+    sanitize_secret,
+)
 
 
 class InstallersTest(unittest.TestCase):
@@ -30,6 +37,27 @@ class InstallersTest(unittest.TestCase):
         for tag in ('../v0.1.7', 'v0.1.*', '--help'):
             with self.assertRaises(ValueError):
                 installer_names(tag)
+
+    def test_parse_upload_output_and_diagnostics(self):
+        stdout = b'{"id": 42, "name": "RelayDock-0.1.8-win-x64.exe"}\n201\t125829120\t2097152.5\t60.0'
+        payload, code, size_upload, speed_upload, time_total = parse_upload_output(stdout)
+        self.assertIn(b'"id": 42', payload)
+        self.assertEqual(code, '201')
+        self.assertEqual(size_upload, 125829120)
+        self.assertAlmostEqual(speed_upload, 2097152.5)
+        self.assertAlmostEqual(time_total, 60.0)
+
+    def test_extract_gitee_message_redacts_secret(self):
+        secret = 'tok/123+abc'
+        payload = f'{{"message": "文件过大，token={secret}"}}'.encode()
+        self.assertEqual(extract_gitee_message(payload, secret), '文件过大，token=[REDACTED]')
+        self.assertEqual(sanitize_secret('url?access_token=tok%2F123%2Babc', secret), 'url?access_token=[REDACTED]')
+
+    def test_retryable_upload_failures(self):
+        self.assertTrue(is_retryable_upload_failure(28, '000'))
+        self.assertTrue(is_retryable_upload_failure(0, '502'))
+        self.assertFalse(is_retryable_upload_failure(0, '413'))
+        self.assertFalse(is_retryable_upload_failure(0, '400'))
 
 
 if __name__ == '__main__':

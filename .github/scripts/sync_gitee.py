@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
@@ -27,10 +28,24 @@ class NoRedirect(HTTPRedirectHandler):
 http = build_opener(NoRedirect)
 
 
+def gitee_token():
+    return os.environ['GITEE_TOKEN'].strip()
+
+
+def sanitize_secret(text, secret):
+    if not text or not secret:
+        return text
+    cleaned = text.replace(secret, '[REDACTED]')
+    encoded = quote(secret, safe='')
+    if encoded and encoded != secret:
+        cleaned = cleaned.replace(encoded, '[REDACTED]')
+    return cleaned
+
+
 def gitee(path, method='GET', data=None, *, missing_ok=False, **query):
     url = API + path + ('?' + urlencode(query) if query else '')
     body = None if method == 'GET' else json.dumps(data).encode()
-    headers = {'Authorization': 'token ' + os.environ['GITEE_TOKEN'], 'Content-Type': 'application/json'}
+    headers = {'Authorization': 'token ' + gitee_token(), 'Content-Type': 'application/json'}
     try:
         with http.open(Request(url, data=body, method=method, headers=headers), timeout=60) as response:
             return json.load(response)
@@ -103,7 +118,7 @@ def download_installers(tmp, repo, tag):
 
 
 def download_hash(url, *, authenticated=True):
-    token = os.environ['GITEE_TOKEN']
+    token = gitee_token()
     for _ in range(6):
         try:
             headers = {'Authorization': 'token ' + token} if authenticated and urlsplit(url).netloc == 'gitee.com' else {}
@@ -122,8 +137,47 @@ def download_hash(url, *, authenticated=True):
     raise RuntimeError('Gitee 安装包下载重定向次数过多。')
 
 
-def native_attachments(base, release_id, files):
-    endpoint = f'{base}/{release_id}/attach_files'
+def parse_upload_output(stdout):
+    payload, _, meta = stdout.rpartition(b'\n')
+    parts = meta.decode('utf-8', errors='replace').strip().split('\t')
+    code = parts[0] if parts and re.fullmatch(r'[0-9]{3}', parts[0]) else '未知'
+    size_upload = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+    try:
+        speed_upload = float(parts[2]) if len(parts) > 2 else None
+    except ValueError:
+        speed_upload = None
+    try:
+        time_total = float(parts[3]) if len(parts) > 3 else None
+    except ValueError:
+        time_total = None
+    return payload, code, size_upload, speed_upload, time_total
+
+
+def extract_gitee_message(payload, secret):
+    if not payload:
+        return ''
+    text = payload.decode('utf-8', errors='replace').strip()
+    if not text:
+        return ''
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        msg = parsed.get('message') or parsed.get('error') or ''
+        if isinstance(msg, (list, dict)):
+            msg = json.dumps(msg, ensure_ascii=False)
+        text = str(msg).strip()
+    return sanitize_secret(text, secret)[:240]
+
+
+def is_retryable_upload_failure(returncode, http_code):
+    if returncode != 0:
+        return True
+    return http_code in {'000', '408', '429', '500', '502', '503', '504', '未知'}
+
+
+def list_attachments(endpoint):
     existing = {}
     page = 1
     while True:
@@ -133,20 +187,69 @@ def native_attachments(base, release_id, files):
         if len(batch) < 100:
             break
         page += 1
+    return existing
+
+
+def upload_attachment(endpoint, path, *, max_attempts=3):
+    token = gitee_token()
+    total_bytes = path.stat().st_size
+    total_mib = total_bytes / (1024 * 1024)
+    last_detail = ''
+    for attempt in range(1, max_attempts + 1):
+        if attempt > 1:
+            existing = list_attachments(endpoint).get(path.name, [])
+            if existing:
+                print(f'重试前检测到 Gitee 已存在 {path.name}，跳过重复上传并直接校验 SHA-256。', flush=True)
+                return existing
+        print(f'开始上传 {path.name}（{total_mib:.2f} MiB）到 Gitee（第 {attempt}/{max_attempts} 次）...', flush=True)
+        # 令牌从 stdin 作为普通表单内容读取，不放在 URL、命令行或输出里；
+        # 强制 HTTP/1.1 并关闭 Expect: 100-continue，避免大附件上传卡死或误报 HTTP 100。
+        result = subprocess.run(['curl', '--silent', '--show-error', '--proto', '=https', '--http1.1',
+                                 '--header', 'Expect:', '--connect-timeout', '30',
+                                 '--speed-limit', '10240', '--speed-time', '90', '--max-time', '1800',
+                                 '--form', 'access_token=<-', '--form', f'file=@{path};type=application/octet-stream',
+                                 '--write-out', '\n%{http_code}\t%{size_upload}\t%{speed_upload}\t%{time_total}',
+                                 API + endpoint],
+                                input=token.encode(), capture_output=True)
+        payload, code, size_upload, speed_upload, time_total = parse_upload_output(result.stdout)
+        if result.returncode == 0 and code == '201':
+            speed_kib = (speed_upload or 0.0) / 1024
+            elapsed = time_total or 0.0
+            print(f'上传完成 {path.name}（耗时 {elapsed:.1f}s，均速 {speed_kib:.1f} KiB/s），开始回读校验 SHA-256...', flush=True)
+            return [json.loads(payload)]
+        details = [f'HTTP {code}']
+        if result.returncode:
+            details.append(f'curl 退出码 {result.returncode}')
+        if size_upload is not None:
+            details.append(f'已传 {size_upload / (1024 * 1024):.2f}/{total_mib:.2f} MiB')
+        if speed_upload is not None:
+            details.append(f'均速 {speed_upload / 1024:.1f} KiB/s')
+        if time_total is not None:
+            details.append(f'耗时 {time_total:.1f}s')
+        stderr_msg = sanitize_secret(result.stderr.decode('utf-8', errors='replace').strip(), token)[:240]
+        if stderr_msg:
+            details.append(f'curl: {stderr_msg}')
+        api_msg = extract_gitee_message(payload, token)
+        if api_msg:
+            details.append(f'Gitee 返回: {api_msg}')
+        last_detail = '；'.join(details)
+        if attempt < max_attempts and is_retryable_upload_failure(result.returncode, code):
+            wait_seconds = 5 * attempt
+            print(f'上传 {path.name} 遇到可重试错误（{last_detail}），{wait_seconds}s 后重试...', flush=True)
+            time.sleep(wait_seconds)
+            continue
+        break
+    raise RuntimeError(f'Gitee 未接收完整文件 {path.name}（{last_detail}）。'
+                       '请检查附件单文件/总容量、网络稳定性与权限；不会自动拆分或改用外链。')
+
+
+def native_attachments(base, release_id, files):
+    endpoint = f'{base}/{release_id}/attach_files'
+    existing = list_attachments(endpoint)
     for path, digest in files.items():
         matches = existing.get(path.name, [])
         if not matches:
-            # 令牌从 stdin 作为普通表单内容读取，不放在 URL、命令行或输出里。
-            result = subprocess.run(['curl', '--silent', '--show-error', '--proto', '=https', '--max-time', '900',
-                                     '--form', 'access_token=<-', '--form', f'file=@{path};type=application/octet-stream',
-                                     '--write-out', '\n%{http_code}', API + endpoint],
-                                    input=os.environ['GITEE_TOKEN'].encode(), capture_output=True)
-            payload, _, status = result.stdout.rpartition(b'\n')
-            if result.returncode or status != b'201':
-                code = status.decode() if re.fullmatch(rb'[0-9]{3}', status) else '未知'
-                raise RuntimeError(f'Gitee 未接收完整文件 {path.name}（HTTP {code}）。'
-                                   '请检查附件单文件/总容量和权限；不会自动拆分或改用外链。')
-            matches = [json.loads(payload)]
+            matches = upload_attachment(endpoint, path)
         if len(matches) != 1 or matches[0]['name'] != path.name:
             raise RuntimeError(f'Gitee 附件名称冲突：{path.name}')
         if download_hash(API + f'{endpoint}/{int(matches[0]["id"])}/download') != digest:
@@ -199,7 +302,7 @@ def main():
     target = os.environ.get('GITEE_REPOSITORY', '').strip()
     if not re.fullmatch(r'[\w-][\w.-]*/[\w-][\w.-]*', target) or target.endswith('.git'):
         raise ValueError('请设置 Actions 变量 GITEE_REPOSITORY：所有者/仓库名（不含 URL 或 .git）。')
-    if not os.environ.get('GITEE_TOKEN'):
+    if not os.environ.get('GITEE_TOKEN', '').strip():
         raise ValueError('请把目标仓库的写入令牌保存为 Actions Secret：GITEE_TOKEN。')
     mode = os.environ.get('GITEE_STORAGE') or 'release'
     if mode not in ('release', 'lfs'):
