@@ -75,8 +75,9 @@
 2. **同步升级版本号：** 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 中的版本号，确保与 `version.md` 保持一致。
 3. **先拉取合并再提交推送：** 提交推送前先从远端拉取最新变更并完成合并，解决冲突后再提交并推送到远端分支。
 4. **中文编号提交注释：** 提交信息使用简体中文撰写，并在正文按 `1.`、`2.`、`3.`、`4.` 等编号逐条列出本次修改点。
-5. **推送标签触发 GitHub 打包并写入 Release 说明：** 推送与新版本号一致的 `v<版本号>` 标签以触发 `.github/workflows/release.yml` 自动打包发布；确保 `version.md` 中对应 `## v<版本号>` 章节内容完整，使 GitHub Release 自动（或显式）写入本次更新内容。
-6. **免本地测试与验证：** 按本规则提交、推送与触发发布时，无需在本地运行单测、静态检查或打包冒烟验证。
+5. **从 GitHub 发布，仅向 Gitee 同步安装包：** 推送与新版本号一致的 `v<版本号>` 标签，由 `.github/workflows/release.yml` 打包并从 `version.md` 生成 GitHub Release 说明。发布成功后，`.github/workflows/sync-gitee.yml` 仅将该版本 Windows x64、ARM64 的两个完整原始 `.exe` 同步到 Gitee 下载仓库。普通提交仅推送 GitHub；不镜像源码、提交历史、离线资源、CI ZIP 或其他附件，不分卷、不在 Gitee 重建安装包。
+6. **以两端原包可下载为完成条件：** Gitee 端两个 `.exe` 的 SHA-256 必须与 GitHub 校验清单一致。目标未配置、附件超限或上传失败时如实报告，只补发安装包，不用 GitHub 外链冒充已同步；配置与补发见[执行方案](docs/EXECUTION.md#gitee-sync)。
+7. **免本地测试与验证：** 按本规则提交、推送与触发发布时，无需在本地运行单测、静态检查或打包冒烟验证。
 
 ## 变更验收标准
 

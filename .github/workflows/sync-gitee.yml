@@ -1,0 +1,71 @@
+name: Sync Windows installers to Gitee
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      GITEE_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '版本标签（例如 v0.1.7）；latest 为最新正式版，all 补齐已有版本'
+        type: string
+        default: latest
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    runs-on: ubuntu-24.04
+    outputs:
+      tags: ${{ steps.select.outputs.tags }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          lfs: false
+          sparse-checkout: .github/scripts
+      - id: select
+        name: 将 latest 或 all 解析为实际版本标签
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: python3 -I .github/scripts/sync_gitee.py --list-tags >> "$GITHUB_OUTPUT"
+
+  installers:
+    needs: versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        tag: ${{ fromJSON(needs.versions.outputs.tags) }}
+    concurrency:
+      group: gitee-installers-${{ matrix.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          lfs: false
+          sparse-checkout: .github/scripts
+      - name: 检查安装包名称和校验清单规则
+        run: python3 -I .github/scripts/test_sync_gitee.py
+      - name: 复制两个完整的 Windows 安装包
+        env:
+          RELEASE_TAG: ${{ matrix.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GITEE_REPOSITORY: ${{ vars.GITEE_REPOSITORY }}
+          GITEE_STORAGE: ${{ vars.GITEE_STORAGE || 'release' }}
+          GITEE_USERNAME: ${{ vars.GITEE_USERNAME }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: python3 -I .github/scripts/sync_gitee.py

@@ -167,3 +167,13 @@ jobs:
                 --generate-notes
             fi
           fi
+
+  sync-gitee-installers:
+    needs: publish-release
+    permissions:
+      contents: read
+    uses: ./.github/workflows/sync-gitee.yml
+    with:
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    secrets:
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}

@@ -138,6 +138,31 @@ npm run test:e2e:packaged
 
 每份记录填写：客户端版本/构建号、OS/CPU、Go/协议版本、安装包文件名与 SHA-256、资源清单版本、远端组合或“未联网”、操作、预期/实得、日志证据、结论（通过/失败/受阻/未测）、回退结果。签名、公证、上传制品需在获准环境执行；缺条件时保留本地未签名测试产物并明确标识，不对外当正式版分发。
 
+<a id="gitee-sync"></a>
+
+### 5.1 仅将完整 Windows 安装包同步到 Gitee
+
+`Release Windows Installers` 发布 GitHub Release 成功后，调用 `Sync Windows installers to Gitee`，只复制 `RelayDock-<版本>-win-x64.exe`、`RelayDock-<版本>-win-arm64.exe`。`SHA256SUMS.txt` 仅读取以校验原包，不作为第三个附件上传。不复制源码、Git 历史、离线资源、CI ZIP 或其他附件；普通提交、本地打包和非发布构建不触发 Gitee 上传。
+
+**首次配置：**
+
+1. 在 [Gitee 新建仓库](https://gitee.com/projects/new)作为安装包下载仓库，**勾选初始化 README**（已有仓库确保默认分支至少有一个提交）。Gitee 的版本标签引用本下载仓库自己的提交，不需要导入 GitHub 项目。
+2. 根据目标仓库的实际能力选择一种存储方式，均保留单个可下载的原始 `.exe`：
+   - **`release`（默认）**：安装包直接出现在 Gitee Release 附件列表，不需 LFS。[Gitee 发行版说明](https://help.gitee.com/repository/release/create)列明普通项目单附件上限 100 MB、GVP 为 200 MB。`v0.1.7` 的两个原包约 114 MB、120 MB，普通项目的默认额度无法接收；请同时核对单件与总容量。
+   - **`lfs`**：目标具备 [Git LFS](https://help.gitee.com/repository/extend/git-lfs) 及足够容量时使用。每版仅向 Gitee 的 `installers-v<版本>` 分支写入两个安装包的 LFS 对象和 `.gitattributes`，发布前从将写入 Release 的稳定下载地址回读完整字节。若该仓库的 Web 下载入口只返回 LFS 指针或登录页面，同步报错，不将预览页、临时签名 URL 或 GitHub 外链当作安装包。不会下载或推送源仓的离线资源。
+3. 在 [Gitee 私人令牌](https://gitee.com/profile/personal_access_tokens)生成具有目标仓库 Release/附件写权限的令牌（`lfs` 模式还需能推送到该仓库并写 LFS）。在 GitHub 仓库 **Settings → Secrets and variables → Actions** 设置：
+
+   | 位置 | 名称 | 值 |
+   |---|---|---|
+   | Variables | `GITEE_REPOSITORY` | Gitee 下载仓库 URL 中的 `所有者/仓库名`，不含域名或 `.git` |
+   | Variables | `GITEE_STORAGE` | `release` 或 `lfs`；不填使用 `release` |
+   | Variables | `GITEE_USERNAME` | 仅 `lfs` 模式可填：令牌所属登录名，不是组织名；不填则需允许令牌读取本人资料 |
+   | Secrets | `GITEE_TOKEN` | Gitee 私人令牌；不要放入普通变量、代码、命令或聊天 |
+
+**发布与补发：** 首次配置后，工作流进入 GitHub 默认分支即可在 **Actions → Sync Windows installers to Gitee → Run workflow** 补发 `latest`、指定标签（如 `v0.1.7`）或 `all`；往后的正式打包自动同步本版本。截至 `v0.1.7`，6 个版本的完整安装包约 1.37 GiB；只补发最新版不需要为全部历史预留空间。
+
+**完成标准：** Gitee 端两份原始 `.exe` 均可回读且 SHA-256 与 GitHub 校验清单一致。附件同名但内容不同、超额或校验失败时报告未完成，不拆分、不删除旧包、不用 GitHub 外链代替；处理冲突、补充容量或改用可用的 LFS 后，可单独重跑对应标签，不必重新打包。
+
 ## 6. 工作台验收入口
 
 按 [验收记录](VERIFICATION.md) 选择匹配工作站的安装包。启动后检查底栏本地核心，在「设置 → 旧版数据」用副本预览和导入，在「离线资源」导入单个审核目录。验证远端时，从一台可还原的测试主机开始，先确认 SSH 指纹并比对只读检测，再按对应组件的验证范围执行写操作。
