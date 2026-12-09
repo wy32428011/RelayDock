@@ -4,9 +4,9 @@
 
 ## 内置目录与脚本
 
-`catalog.json` 依据旧版 `Scripts/app-configuration.json`（从相邻工作树的 `f9e83d6` 基点读取当时源码）构建：12 个 ID、10 个家族；JDK 8/11/17 共享 `JDK` 家族。`scriptDir` 明确指定 `scripts/` 下旧版大小写准确的目录。保留旧目录中的版本、参数与提示；旧 RabbitMQ 的密码默认值未迁入，MariaDB 和 RabbitMQ 的远程访问默认关闭；Nginx 工作进程接受 `auto` 或整数。
+`catalog.json` 原依据旧版 `Scripts/app-configuration.json`（从相邻工作树的 `f9e83d6` 基点读取当时源码）构建了 12 个 ID、10 个家族（JDK 8/11/17 共享 `JDK` 家族），现已新增第 13 个 ID、第 11 个家族 `docker`（`Docker`，分类为 `容器`，版本 `26.1.4`，支持 `ubuntu` 与 `centos`，`supportsOnline` 为 `false`，`scriptDir` 为 `Docker`）。原有应用保留旧目录中的版本、参数与提示；旧 RabbitMQ 的密码默认值未迁入，MariaDB 和 RabbitMQ 的远程访问默认关闭；Nginx 工作进程接受 `auto` 或整数。Docker 提供 `data_dir`、`bip`、`registry_mirrors`、`insecure_registries`、`log_max_size`、`log_max_file` 参数，不纳入 Windows（详见 `offline-resources/INVENTORY.md`）。
 
-83 份脚本来自旧版 `RemoteInstaller/Scripts/<应用目录>/` 的同目录 `.sh`/`.ps1` 源文件，不来自 `bin`、`publish` 或二进制包。Bash 采用 UTF-8/LF，Redis 三份脚本移除 shebang 前的空行；PowerShell 采用 UTF-8 BOM/LF，便于 Windows PowerShell 5.1 读取中文；将有问题的顶层 `param` 移到首个可执行语句之前，并修正 Nginx 两处进度行的变量边界。Linux 保留同目录 `install_common.sh` 等依赖；未发现这些入口引用需单独随客户端分发的模板。资源中的运行时模板、依赖包或二进制应与对应资源包一并提供。
+原有 83 份脚本来自旧版 `RemoteInstaller/Scripts/<应用目录>/` 的同目录 `.sh`/`.ps1` 源文件，不来自 `bin`、`publish` 或二进制包；新增的 `scripts/Docker/` 目录提供专为纯离线环境编写的 Linux 检测、安装与卸载脚本（`check_status_linux.sh`、`install_common.sh`、`install_ubuntu.sh`、`install_centos.sh`、`install_linux.sh`、`uninstall_linux.sh`，均采用 UTF-8 无 BOM / LF 换行）。Bash 采用 UTF-8/LF，Redis 三份脚本移除 shebang 前的空行；PowerShell 采用 UTF-8 BOM/LF，便于 Windows PowerShell 5.1 读取中文；将有问题的顶层 `param` 移到首个可执行语句之前，并修正 Nginx 两处进度行的变量边界。Linux 保留同目录 `install_common.sh` 等依赖；未发现这些入口引用需单独随客户端分发的模板。资源中的运行时模板、依赖包或二进制应与对应资源包一并提供。
 
 脚本选择使用**远端**操作系统：先找精确版本目录及实际历史 `v` 变体，再找应用通用目录。Ubuntu/CentOS 优先对应发行版入口，再找 `_linux.sh` 或同版本的通用 Bash 入口；Windows 只找 `_windows.ps1`。例如 MySQL/Redis 的内置 Windows 脚本只有检测，不能以 Linux 安装脚本替代。目录和脚本文件名按真实大小写核对。
 
@@ -61,7 +61,7 @@
 
 - `arch` 为 `amd64`/`arm64`，`os` 为目录中存在的 `ubuntu`/`centos`/`windows`。`appId` 和 `version` 必须是目录中的精确版本。`osVersion` 必须等于远端探测值，不使用通配符。
 - `files` 必须声明除 `manifest.json` 以外的每个文件。`size` 是字节数，`sha256` 是 64 位小写十六进制；`dependencies` 必须为数组，所有引用（包括传递依赖）须在同一清单中出现并通过大小与散列校验。没有依赖就使用 `[]`。清单 SHA-256 按原始字节计算，亦为资源 ID。
-- Ubuntu ARM64 的 MySQL、MariaDB、Redis、Nginx、RabbitMQ、Mosquitto 必须有非空 `Packages` 索引，覆盖全部 DEB 并包含所选版本的主包；验证每个 `Filename`、`Size`、`SHA256` 和 `Architecture`。CentOS 7 ARM64 对这六类系统包保持拒绝。归档等无原生索引时，文件散列不证明其实际应用版本、CPU 或是否安全；须人工核实真实来源和平台。清单依赖校验不替代远端包管理器的依赖、目标环境及包内容检查。
+- Ubuntu ARM64 的 MySQL、MariaDB、Redis、Nginx、RabbitMQ、Mosquitto、Docker 必须有非空 `Packages` 索引，覆盖全部 DEB 并包含所选版本的主包（Docker 主包为 `docker-ce`）；验证每个 `Filename`、`Size`、`SHA256` 和 `Architecture`。旧版六类系统包（MySQL、MariaDB、Redis、Nginx、RabbitMQ、Mosquitto）对 CentOS 7 ARM64 保持拒绝；Docker 已验证具备完整的 CentOS 7 ARM64 官方 RPM 依赖闭环，允许导入。归档等无原生索引时，文件散列不证明其实际应用版本、CPU 或是否安全；须人工核实真实来源和平台。清单依赖校验不替代远端包管理器的依赖、目标环境及包内容检查。
 - 保存上限：清单 2 MiB、单个 `Packages` 索引 16 MiB、单文件 2 GiB、单包合计 8 GiB、每包 4,096 个文件、缓存 512 个资源；另按设置的缓存上限核对总包体字节数。调低缓存上限只限制新导入，不自动删除资源。路径最长 240 个字符、最深 16 层；仅允许 ASCII 文件名字符 `A–Z a–z 0–9 . _ + @ % ~ -`，目录分隔符用 `/`。
 - 当前无受信发布公钥和签名验证流程，资源只能标为 `reviewed`（用户确认），不能自行声明 `signed`。散列只是核对清单与文件，不证明发布者身份。
 

@@ -83,7 +83,7 @@ try {
       parameterLabels: catalog.flatMap(app => app.params.map(field => field.label))};
   });
   assert.equal(result.rendererLocation,'file:');
-  assert.equal(result.hostCount,0);assert.equal(result.catalogCount,12);
+  assert.equal(result.hostCount,0);assert.equal(result.catalogCount,13);
   assert.equal(result.node,'undefined');assert.equal(result.blocked,true);
   assert.equal(result.status.version, metadata.version);
   assert.ok(result.parameterLabels.length > 0 && result.parameterLabels.every(label => /\p{Script=Han}/u.test(label)), '内置应用的安装参数应有中文标签');
@@ -187,7 +187,7 @@ try {
     await mkdir(join(output,'..'),{recursive:true});
     await window.screenshot({path:output,animations:'disabled'});
   }
-  console.log(`${packaged?'打包':'本地'}桌面通过：真实 Go ${result.status.version}、12 个应用 ID、隔离 preload、合成资源导入、旧库预览及导入、亮暗主题切换。`);
+  console.log(`${packaged?'打包':'本地'}桌面通过：真实 Go ${result.status.version}、13 个应用 ID、隔离 preload、合成资源导入、旧库预览及导入、亮暗主题切换。`);
 } finally {
   try {
     if (app) await app.close();

@@ -1,0 +1,179 @@
+{
+  "schema": 1,
+  "appId": "docker",
+  "version": "26.1.4",
+  "os": "centos",
+  "osVersion": "7",
+  "arch": "amd64",
+  "source": "Official Docker CE CentOS 7 x86_64 stable (download.docker.com) + CentOS 7.9.2009 Vault (vault.centos.org)",
+  "files": [
+    {
+      "path": "audit-libs-python-2.8.5-4.el7.x86_64.rpm",
+      "size": 78256,
+      "sha256": "e757783b5540cd7136c1209fee5d96408a5b73992ce1b1de2a9d36d56204b5b2",
+      "dependencies": []
+    },
+    {
+      "path": "checkpolicy-2.5-8.el7.x86_64.rpm",
+      "size": 302068,
+      "sha256": "3e302fd69e14387bffb028c85f6206418684bd4cca6091b8b85af039587a6e10",
+      "dependencies": []
+    },
+    {
+      "path": "container-selinux-2.119.2-1.911c772.el7_8.noarch.rpm",
+      "size": 40816,
+      "sha256": "6a7b96b95f419102952894f952097cc4c8e76fac099350de08fa6b647bfa6fb7",
+      "dependencies": []
+    },
+    {
+      "path": "containerd.io-1.6.33-3.1.el7.x86_64.rpm",
+      "size": 37045876,
+      "sha256": "e7be97c8bec0004a161b9ccfae3d1b49140f5dad76734a156c6805a6b6f3c932",
+      "dependencies": []
+    },
+    {
+      "path": "docker-buildx-plugin-0.14.1-1.el7.x86_64.rpm",
+      "size": 14280912,
+      "sha256": "2058287d5509d3fa8a47e9aa7f3f1f66f6f4c6d400b61e61853cfa03da1c4e9e",
+      "dependencies": []
+    },
+    {
+      "path": "docker-ce-26.1.4-1.el7.x86_64.rpm",
+      "size": 28596976,
+      "sha256": "79fad206a296c42be47cc686ea305372d4f34ac4d655ed5acc428ee93a4bdaeb",
+      "dependencies": []
+    },
+    {
+      "path": "docker-ce-cli-26.1.4-1.el7.x86_64.rpm",
+      "size": 15445372,
+      "sha256": "95a00d8905c1bd215a11673870d915c3b6380606d08832d87e7a99ccb37cdbf2",
+      "dependencies": []
+    },
+    {
+      "path": "docker-ce-rootless-extras-26.1.4-1.el7.x86_64.rpm",
+      "size": 9840840,
+      "sha256": "e91983592e8a1b18081f61f90473bc613ee9d06f8c66733acab9130258b93569",
+      "dependencies": []
+    },
+    {
+      "path": "docker-compose-plugin-2.27.1-1.el7.x86_64.rpm",
+      "size": 14058416,
+      "sha256": "78708879d73b3d50dae58c8fcd70d553d5fb464be3f588d225eef55631f597db",
+      "dependencies": []
+    },
+    {
+      "path": "fuse-overlayfs-0.7.2-6.el7_8.x86_64.rpm",
+      "size": 55796,
+      "sha256": "8e70be781ade8fcc4f4457275bba3babf7c88bf7bb8d3e37894ee0d4367bbf7b",
+      "dependencies": []
+    },
+    {
+      "path": "fuse3-libs-3.6.1-4.el7.x86_64.rpm",
+      "size": 83764,
+      "sha256": "eca87dc55e882f330c2b4e5091a1d42d81fc44bd2d81beaef34ce7d9e5802c0f",
+      "dependencies": []
+    },
+    {
+      "path": "iptables-1.4.21-35.el7.x86_64.rpm",
+      "size": 442656,
+      "sha256": "c260f06c1e71850dc7d69a4fc54f05a6edf5dfac7bc7e27f38a9f22f774f5d01",
+      "dependencies": []
+    },
+    {
+      "path": "libcgroup-0.41-21.el7.x86_64.rpm",
+      "size": 67720,
+      "sha256": "f1bcff2fbd88772caecbbe095fe9d1e7a485e35ea9604e19577b36e44915ffd2",
+      "dependencies": []
+    },
+    {
+      "path": "libmnl-1.0.3-7.el7.x86_64.rpm",
+      "size": 23864,
+      "sha256": "dce4f7157791715bd940ad170de6fbefb753f28ecf8b38ee9ea4e399a92b591a",
+      "dependencies": []
+    },
+    {
+      "path": "libnetfilter_conntrack-1.0.6-1.el7_3.x86_64.rpm",
+      "size": 56824,
+      "sha256": "cc85b4a767c183d02419678c16afe77b8a5b77e46436c6f25494f44564a7ef67",
+      "dependencies": []
+    },
+    {
+      "path": "libnfnetlink-1.0.1-4.el7.x86_64.rpm",
+      "size": 26460,
+      "sha256": "8c95d7823007e83254860723084740fce5b09668400f4b986e48d471323a9caa",
+      "dependencies": []
+    },
+    {
+      "path": "libseccomp-2.3.1-4.el7.x86_64.rpm",
+      "size": 57460,
+      "sha256": "2fb69940fe5bd245fd6e37d9bd8274b84cae4404f4d37d07955cfb911478eadc",
+      "dependencies": []
+    },
+    {
+      "path": "libselinux-python-2.5-15.el7.x86_64.rpm",
+      "size": 241168,
+      "sha256": "40c7ce3e7a645577d654ae15155bd2a303325df839b299dc8d975c7dcce6f970",
+      "dependencies": []
+    },
+    {
+      "path": "libselinux-utils-2.5-15.el7.x86_64.rpm",
+      "size": 154876,
+      "sha256": "0d76b436b1a3ae664a0126471621bb97d25536936d449f079ec4b0eb147e5be5",
+      "dependencies": []
+    },
+    {
+      "path": "libsemanage-python-2.5-14.el7.x86_64.rpm",
+      "size": 115284,
+      "sha256": "b1f4fcfe7a5ab562ab349bfb2b72e2cf84f960a2bb3bbc6c790b850767c4180c",
+      "dependencies": []
+    },
+    {
+      "path": "pigz-2.3.3-1.el7.centos.x86_64.rpm",
+      "size": 69596,
+      "sha256": "b95f8ffa8beae245197eda2b019cfbe05480ae6bc9c0e860bc54d58522f6b522",
+      "dependencies": []
+    },
+    {
+      "path": "policycoreutils-2.5-34.el7.x86_64.rpm",
+      "size": 938736,
+      "sha256": "dc7e253ab6f690aecacc1831e05bced13f1a7aebfe46ec5a993ddcae0f04fd96",
+      "dependencies": []
+    },
+    {
+      "path": "policycoreutils-python-2.5-34.el7.x86_64.rpm",
+      "size": 468316,
+      "sha256": "50ac60fc96ead915b4efb55cd0df2d784259290d72e389aa923bbcd5899efb55",
+      "dependencies": []
+    },
+    {
+      "path": "python-IPy-0.75-6.el7.noarch.rpm",
+      "size": 32880,
+      "sha256": "a0498fe8cebd59ea3ab92cc685560ba7fd9807b554c434e15668f2e6575696da",
+      "dependencies": []
+    },
+    {
+      "path": "selinux-policy-3.13.1-268.el7_9.2.noarch.rpm",
+      "size": 509568,
+      "sha256": "90862c0f721b1d5b253c6c69c26a15f9b8e4f492615fda39d9aa26a36263853d",
+      "dependencies": []
+    },
+    {
+      "path": "selinux-policy-targeted-3.13.1-268.el7_9.2.noarch.rpm",
+      "size": 7335504,
+      "sha256": "0884e384499ad64f6f25f663be6d416d9290f010f743e6eed115ceae93d81f8b",
+      "dependencies": []
+    },
+    {
+      "path": "setools-libs-3.3.8-4.el7.x86_64.rpm",
+      "size": 635184,
+      "sha256": "f3368b05170db24b2b9bc316e62b21a2447d1b7c73de06b664bfee6818a03e1d",
+      "dependencies": []
+    },
+    {
+      "path": "slirp4netns-0.4.3-4.el7_8.x86_64.rpm",
+      "size": 83452,
+      "sha256": "b98eb2c09940f8fb40405c0fd310bfa2ebc8f2e5e2711df564b35db06d027286",
+      "dependencies": []
+    }
+  ]
+}

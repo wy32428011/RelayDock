@@ -34,7 +34,7 @@ test('真实 Go 进程通过标准流处理握手、目录、设置与本机样�
     assert.equal((await frame('hello',{supported:[2]},2)).error.code,'VERSION_MISMATCH');
     const hello=await call('hello',{supported:[1]}); assert.equal(hello.selected,1); assert.match(hello.version,/^\d+\.\d+\.\d+/);
     assert.deepEqual(await call('host.list'),[]);
-    const catalog=await call('catalog.list'); assert.equal(catalog.length,12); assert.ok(catalog.some(app=>app.id==='mosquitto'));
+    const catalog=await call('catalog.list'); assert.equal(catalog.length,13); assert.ok(catalog.some(app=>app.id==='mosquitto')); assert.ok(catalog.some(app=>app.id==='docker'));
     assert.deepEqual(await call('resource.list'),[]);
     assert.deepEqual(await call('operation.list',{limit:4}),[]);
     const settings=await call('settings.get'); assert.ok(['dark','light','system'].includes(settings.theme));

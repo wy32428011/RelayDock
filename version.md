@@ -4,6 +4,24 @@
 
 ---
 
+## v0.1.10（2026-12-09）
+
+### 变更内容：新增 Docker CE 26.1.4 多平台离线安装支持与完整离线依赖包
+
+1. **新增 Docker CE `26.1.4` 应用目录条目、配置参数与前端配套**
+   - 在 `resources/catalog.json` 新增 `docker`（`容器` 分类，`26.1.4`，支持 `ubuntu` / `centos` 离线安装）及 6 个中文配置参数（数据目录 `data_dir`、网桥子网 `bip`、镜像加速器 `registry_mirrors`、非安全镜像源 `insecure_registries`、单日志大小上限 `log_max_size`、日志轮转文件数 `log_max_file`）。
+   - 补充前端容器分类名称映射（`overview.tsx`）、常用配置快捷路径 `/etc/docker/daemon.json`（`file-workspace.tsx`）以及安装/卸载受支持范围提示（`faults.ts`）。
+2. **新增 6 组 Linux 全离线依赖闭环资源包并更新清册文档**
+   - 在 `offline-resources/` 新增 Ubuntu 22.04 / 24.04（`amd64` / `arm64`，每组 20 个 `.deb` 含 Ubuntu GA Pocket 依赖闭环及本地 `Packages` 索引）与 CentOS 7（`amd64` / `arm64`，每组 28 个 `.rpm` 完整传递依赖闭环）共 6 组、136 个安装包文件（合计 `614.84 MiB`），由 Git LFS 托管并附严格 `manifest.json` 校验清单。
+   - 同步更新 `offline-resources/INVENTORY.md`（总计 86 个离线目录、`9.18 GiB`）与 `resources/README.md`。
+3. **新增 Docker 100% 离线运维脚本并打通 Go 核心全链路闭环**
+   - 在 `resources/scripts/Docker/` 新增 6 份离线脚本（`check_status_linux.sh`、`install_common.sh`、`install_ubuntu.sh`、`install_centos.sh`、`install_linux.sh`、`uninstall_linux.sh`），支持完全断网环境隔离 APT/YUM 安装、`daemon.json` 安全生成与 `dockerd --validate` 校验、状态独立复查及保留数据卸载。
+   - 打通 Go 核心 `assets` / `operations` 资产预检（纳入 Ubuntu ARM64 `Packages` 校验并精确放行 Docker 的 CentOS 7 ARM64 组合，同时保留旧版系统包拦截规则）、6 参数防注入校验、SFTP 流式边算 SHA-256 边上传、安装后独立复查及保留数据卸载闭环，并补齐配套单元与集成测试。
+4. **同步升级版本号至 `0.1.10`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json`、`backend/internal/state/store.go` 版本号为 `0.1.10`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.9（2026-11-30）
 
 ### 变更内容：优化 Windows 安装包压缩体积并支持本机直连同步 Gitee

@@ -102,11 +102,14 @@ func (s *Service) prepare(ctx context.Context, op operation) (plan, error) {
 	if op.Kind == "install" && op.SourceMode == "online" {
 		return plan{}, rpc.Error("ONLINE_UNSUPPORTED", "当前没有开放在线安装的应用与远端组合")
 	}
+	if app.ID == "docker" {
+		return s.prepareDocker(ctx, app, op, p)
+	}
 	if !supportsMosquittoWrite(p) || p.version != "" && p.version != reviewedMosquittoVersion {
 		if op.Kind == "uninstall" {
-			return plan{}, rpc.Error("UNINSTALL_UNSUPPORTED", "仅开放 Ubuntu 24.04 上由本版安装的 Mosquitto 2.1.2 保留数据卸载")
+			return plan{}, rpc.Error("UNINSTALL_UNSUPPORTED", "仅开放 Ubuntu 24.04 上由本版安装的 Mosquitto 2.1.2 及 Ubuntu 22.04/24.04、CentOS 7 上的 Docker 保留数据卸载")
 		}
-		return plan{}, rpc.Error("INSTALL_UNSUPPORTED", "仅开放 Ubuntu 24.04 的 Mosquitto 2.1.2 离线安装")
+		return plan{}, rpc.Error("INSTALL_UNSUPPORTED", "仅开放 Ubuntu 24.04 的 Mosquitto 2.1.2 与 Ubuntu 22.04/24.04、CentOS 7 的 Docker 离线安装")
 	}
 	if op.Kind == "uninstall" {
 		if op.KeepData != nil && !*op.KeepData {

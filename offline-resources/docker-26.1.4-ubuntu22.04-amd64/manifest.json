@@ -1,0 +1,137 @@
+{
+  "schema": 1,
+  "appId": "docker",
+  "version": "26.1.4",
+  "os": "ubuntu",
+  "osVersion": "22.04",
+  "arch": "amd64",
+  "source": "docker-official-and-ubuntu-ga-deps",
+  "files": [
+    {
+      "path": "Packages",
+      "size": 20895,
+      "sha256": "489d0a7248020f9fde0a1a5641ab1624ec02f9c7b9e5d6346c8f017f00915a1d",
+      "dependencies": []
+    },
+    {
+      "path": "ca-certificates_20211016_all.deb",
+      "size": 147612,
+      "sha256": "1eb968fb717640d4661f777a3e1ffb4c4fef956bcd24e1084ff1a7e5ee2f4a03",
+      "dependencies": []
+    },
+    {
+      "path": "containerd.io_1.6.33-1_amd64.deb",
+      "size": 29990132,
+      "sha256": "e745d2ea075c68f3e4233e449402a79acc338ca4df970d09ecaa6d23ca8d3383",
+      "dependencies": []
+    },
+    {
+      "path": "docker-buildx-plugin_0.14.1-1~ubuntu.22.04~jammy_amd64.deb",
+      "size": 29644404,
+      "sha256": "91eecb8f043f69ff6996c9eb1b003ad767c3ded248ba5aa4118513c0ab61259f",
+      "dependencies": []
+    },
+    {
+      "path": "docker-ce-cli_26.1.4-1~ubuntu.22.04~jammy_amd64.deb",
+      "size": 14601584,
+      "sha256": "88958bb0762de191010ce95d93288d11dbc37e1026d93bcde0e49f5ef9f362ce",
+      "dependencies": []
+    },
+    {
+      "path": "docker-ce_26.1.4-1~ubuntu.22.04~jammy_amd64.deb",
+      "size": 25268876,
+      "sha256": "7ffb43b5168ba98b871b6dadb0f0f8d904050b38e0fe795f37806f245b842563",
+      "dependencies": []
+    },
+    {
+      "path": "docker-compose-plugin_2.27.1-1~ubuntu.22.04~jammy_amd64.deb",
+      "size": 12480788,
+      "sha256": "10fd82abff581ed319b20a5ced345fa7c002d5e7e4f2f03ea473ca0de6bde2b3",
+      "dependencies": []
+    },
+    {
+      "path": "iptables_1.8.7-1ubuntu5_amd64.deb",
+      "size": 455292,
+      "sha256": "26daf66f7a951678f08f89c2bf2b4afabd20e8b7a1978e763c8899c05820ef7f",
+      "dependencies": []
+    },
+    {
+      "path": "kmod_29-1ubuntu1_amd64.deb",
+      "size": 101464,
+      "sha256": "1d4c40f5a98d293475dff61d0b1b0e30f8a8dce4f7a77cd8bd04bf140bf83895",
+      "dependencies": []
+    },
+    {
+      "path": "libip4tc2_1.8.7-1ubuntu5_amd64.deb",
+      "size": 19714,
+      "sha256": "e4413f8318f5ab178aef273a870a8aeadafaa5831a6107b92ef1ff6e01afc426",
+      "dependencies": []
+    },
+    {
+      "path": "libip6tc2_1.8.7-1ubuntu5_amd64.deb",
+      "size": 20194,
+      "sha256": "0142fb538af97c66e00296679d4db8397cfd99fe24b6efe09393cfb49ec64304",
+      "dependencies": []
+    },
+    {
+      "path": "libkmod2_29-1ubuntu1_amd64.deb",
+      "size": 47996,
+      "sha256": "f355cebb66405a84cc88bb313440abd39f97cf45d3f468ea9ec7ba34e11b6c8a",
+      "dependencies": []
+    },
+    {
+      "path": "libmnl0_1.0.4-3build2_amd64.deb",
+      "size": 13216,
+      "sha256": "e0ed2e88526830896a9efcef75a3d019b40cdac5a56d6605c426296979708f4a",
+      "dependencies": []
+    },
+    {
+      "path": "libnetfilter-conntrack3_1.0.9-1_amd64.deb",
+      "size": 45344,
+      "sha256": "49a31bd83385cfcb630194b9bcf119af681f08a65c86a437423e344e6b4bc806",
+      "dependencies": []
+    },
+    {
+      "path": "libnfnetlink0_1.0.1-3build3_amd64.deb",
+      "size": 14562,
+      "sha256": "9c7b2e9fa8f60bd1d0a85d5082cdec10ec1aa7be3ad8c0e4265c28cc8e72ec9a",
+      "dependencies": []
+    },
+    {
+      "path": "libnftnl11_1.2.1-1build1_amd64.deb",
+      "size": 65544,
+      "sha256": "a2c19952be8ca65e3464773009490701a0a49e1ef984d9140158371f909f2606",
+      "dependencies": []
+    },
+    {
+      "path": "libxtables12_1.8.7-1ubuntu5_amd64.deb",
+      "size": 31194,
+      "sha256": "85ee2abbf1609cebd97bc14ef9233c8cd7f30b07b9a74cdb492cd1d361bd26d9",
+      "dependencies": []
+    },
+    {
+      "path": "netbase_6.3_all.deb",
+      "size": 12924,
+      "sha256": "480bbd894069e5da7a25f070ea0ebaded7f64bdd34a119558cc2fe7137762a79",
+      "dependencies": []
+    },
+    {
+      "path": "openssl_3.0.2-0ubuntu1_amd64.deb",
+      "size": 1186012,
+      "sha256": "ade3df4e82f3e13b6f0248d06d0652646c39f4dbb97b2cf470d04fbec30acb2a",
+      "dependencies": []
+    },
+    {
+      "path": "pigz_2.6-1_amd64.deb",
+      "size": 63592,
+      "sha256": "2e35953ebac91f247455ecd91cd97eef984708356eb33689a050dced0b7172be",
+      "dependencies": []
+    },
+    {
+      "path": "xz-utils_5.2.5-2ubuntu1_amd64.deb",
+      "size": 84820,
+      "sha256": "6b5dff988d74cc9b52eaca0c2f843f2330dcdccf981f88d8181009dd3881a7ba",
+      "dependencies": []
+    }
+  ]
+}

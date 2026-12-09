@@ -568,6 +568,72 @@
       ],
       "supportsOnline": false,
       "scriptDir": "JDK17"
+    },
+    {
+      "id": "docker",
+      "label": "Docker",
+      "category": "容器",
+      "family": "Docker",
+      "description": "开源容器引擎与运行时平台，内置 Docker Compose 与 Buildx 插件",
+      "versions": [
+        "26.1.4"
+      ],
+      "platforms": [
+        "ubuntu",
+        "centos"
+      ],
+      "params": [
+        {
+          "key": "data_dir",
+          "label": "数据目录",
+          "type": "text",
+          "default": "/var/lib/docker",
+          "required": false,
+          "hint": "Docker 镜像、容器与卷存储路径（daemon.json 的 data-root）"
+        },
+        {
+          "key": "bip",
+          "label": "默认网桥网段",
+          "type": "text",
+          "default": "",
+          "required": false,
+          "hint": "可选，自定义 docker0 网桥 CIDR（如 172.26.0.1/16，避免内网网段冲突）"
+        },
+        {
+          "key": "registry_mirrors",
+          "label": "镜像加速地址",
+          "type": "text",
+          "default": "",
+          "required": false,
+          "hint": "可选，多个地址以逗号分隔（纯离线环境可留空）"
+        },
+        {
+          "key": "insecure_registries",
+          "label": "私有仓库白名单",
+          "type": "text",
+          "default": "",
+          "required": false,
+          "hint": "可选，允许 HTTP 访问的内网私有仓库地址（host:port，逗号分隔）"
+        },
+        {
+          "key": "log_max_size",
+          "label": "单日志文件上限",
+          "type": "text",
+          "default": "100m",
+          "required": false,
+          "hint": "容器 json-file 日志单文件最大体积（如 50m、100m、1g）"
+        },
+        {
+          "key": "log_max_file",
+          "label": "日志保留份数",
+          "type": "number",
+          "default": "3",
+          "required": false,
+          "hint": "单个容器最多保留的滚动日志文件数（1-20）"
+        }
+      ],
+      "supportsOnline": false,
+      "scriptDir": "Docker"
     }
   ]
 }

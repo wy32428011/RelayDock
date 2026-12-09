@@ -1,10 +1,10 @@
 # RelayDock 离线资源包清单（C:\projects\远程安装应用升级版\offline-resources）
 
-- **总计**：`80` 个离线资源包目录，总计约 `8.58 GiB`
-- **校验结果**：全部 80 个目录均已通过 `scripts/import-legacy-resources.mjs` 生成 `manifest.json`（含全文件 SHA-256），并通过 Go 核心 `backend/internal/assets` 的 `resource.inspect` 真实校验（**80/80 通过，0 失败**）。
+- **总计**：`86` 个离线资源包目录，总计约 `9.18 GiB`（原 80 个目录约 `8.58 GiB` + 新增 6 个 Docker CE `26.1.4` 目录约 `614.8 MiB`）
+- **校验结果**：原 80 个目录均已通过 `scripts/import-legacy-resources.mjs` 生成 `manifest.json`（含全文件 SHA-256），并通过 Go 核心 `backend/internal/assets` 的 `resource.inspect` 真实校验（**80/80 通过，0 失败**）；新增 6 个 Docker CE `26.1.4` 离线目录均已生成严格 `manifest.json`（含全文件 SHA-256，Ubuntu 4 目录含完整 `Packages` 索引），并已在容器 `--network none` 环境下完成断网离线安装/依赖闭环自验（待全链路测试统一接入 Go `resource.inspect` 回归）。
 - **仓库状态**：所有离线资源存放在项目根目录 `offline-resources/`，通过 Git LFS 纳入版本控制（二进制安装包与依赖包由 LFS 追踪，清单与索引保持原字节）；不随 `scripts/package.mjs` 打入基础桌面安装包，也未修改相邻旧版目录。
 
-## 按目录明细（共 80 个）
+## 按目录明细（共 86 个）
 
 | 目录名 | 应用 | 版本 | 目标系统 | 架构 | 文件数 | 大小 (MiB) | Entrypoint | 来源 |
 |---|---|---|---|---|---:|---:|---|---|
@@ -14,6 +14,12 @@
 | `consul-1.22.6-ubuntu22.04-arm64` | consul | 1.22.6 | ubuntu 22.04 | arm64 | 3 | 58.9 | `consul_1.22.6_linux_arm64.zip` | hashicorp-official |
 | `consul-1.22.6-ubuntu24.04-amd64` | consul | 1.22.6 | ubuntu 24.04 | amd64 | 1 | 63.5 | `consul_1.22.6_linux_amd64.zip` | hashicorp-official |
 | `consul-1.22.6-ubuntu24.04-arm64` | consul | 1.22.6 | ubuntu 24.04 | arm64 | 3 | 58.9 | `consul_1.22.6_linux_arm64.zip` | hashicorp-official |
+| `docker-26.1.4-centos7-amd64` | docker | 26.1.4 | centos 7 | amd64 | 28 | 125.0 | `-` | Official Docker CE CentOS 7 x86_64 stable (download.docker.com) + CentOS 7.9.2009 Vault (vault.centos.org) |
+| `docker-26.1.4-centos7-arm64` | docker | 26.1.4 | centos 7 | arm64 | 28 | 99.3 | `-` | Official Docker CE CentOS 7 aarch64 stable (download.docker.com) + CentOS 7.9.2009 AltArch Vault (vault.centos.org/altarch) |
+| `docker-26.1.4-ubuntu22.04-amd64` | docker | 26.1.4 | ubuntu 22.04 | amd64 | 21 | 109.0 | `-` | docker-official-and-ubuntu-ga-deps |
+| `docker-26.1.4-ubuntu22.04-arm64` | docker | 26.1.4 | ubuntu 22.04 | arm64 | 21 | 86.3 | `-` | docker-official-and-ubuntu-ga-deps |
+| `docker-26.1.4-ubuntu24.04-amd64` | docker | 26.1.4 | ubuntu 24.04 | amd64 | 21 | 109.0 | `-` | docker-official-and-ubuntu-ga-deps |
+| `docker-26.1.4-ubuntu24.04-arm64` | docker | 26.1.4 | ubuntu 24.04 | arm64 | 21 | 86.2 | `-` | docker-official-and-ubuntu-ga-deps |
 | `elasticsearch-8.5.3-centos7-amd64` | elasticsearch | 8.5.3 | centos 7 | amd64 | 1 | 553.8 | `elasticsearch-8.5.3-linux-x86_64.tar.gz` | elastic-official |
 | `elasticsearch-8.5.3-centos7-arm64` | elasticsearch | 8.5.3 | centos 7 | arm64 | 1 | 364.4 | `elasticsearch-8.5.3-linux-aarch64.tar.gz` | elastic-official |
 | `elasticsearch-8.5.3-ubuntu22.04-amd64` | elasticsearch | 8.5.3 | ubuntu 22.04 | amd64 | 1 | 553.8 | `elasticsearch-8.5.3-linux-x86_64.tar.gz` | elastic-official |
@@ -91,14 +97,19 @@
 
 ## 版本差异、依赖说明与未覆盖项（实事求是记录）
 
-1. **Windows 10/11 覆盖**：已覆盖 `catalog.json` 全部支持 Windows 的应用与版本（JDK 8/11/17、Elasticsearch 8.5.3、Nginx 1.24.0/1.25.3、RabbitMQ 3.11.27/3.12.10 含 Erlang OTP 26.2.5.13、Mosquitto 2.0.21），共 10 个 `windows10-amd64` 包。
-2. **Ubuntu ARM64 离线索引**：所有 Ubuntu 22.04/24.04 ARM64 系统包（Nginx、RabbitMQ、Redis、MariaDB、Mosquitto）均包含完整 `.deb` 依赖闭包与同步更新后的 `Packages` 索引文件，已通过 `assets/apt.go` 校验。
-3. **上游已下架/归档版本说明（非精确主包版本的目录）**：
+1. **Windows 10/11 覆盖与 Docker 排除说明**：已覆盖 `catalog.json` 全部支持 Windows 的应用与版本（JDK 8/11/17、Elasticsearch 8.5.3、Nginx 1.24.0/1.25.3、RabbitMQ 3.11.27/3.12.10 含 Erlang OTP 26.2.5.13、Mosquitto 2.0.21），共 10 个 `windows10-amd64` 包。**Docker（与 MariaDB、Consul、Traefik 同理）不纳入 Windows 离线安装**，原因如下：
+   - 官方 Windows 静态引擎（`dockerd.exe`）仅支持原生 Windows 容器，无法运行任何 Linux 容器镜像，且强制要求开启 Windows `Containers`（Windows 10 另需 `Hyper-V`，Home 版不支持）可选功能并重启主机，纯离线环境常缺少 SxS 系统源且重启会中断 SSH 安装与复查闭环；
+   - Docker Desktop for Windows 受商业付费订阅许可限制，依赖 WSL2 内核包与交互式桌面登录会话，无法在无网远程 SSH 场景下作为独立系统服务稳定运行。
+2. **Docker CE `26.1.4` 全 Linux 离线依赖闭环（新增 6 目录）**：统一选用同时获 Ubuntu 22.04/24.04 与 CentOS 7 官方仓库支持的稳定版本 `26.1.4`（亦为 CentOS 7 EOL 前官方最终 EL7 版本，兼容 3.10 内核），内置 `containerd.io 1.6.33`、`docker-buildx-plugin 0.14.1`、`docker-compose-plugin 2.27.1`：
+   - **Ubuntu 22.04 / 24.04（`amd64` / `arm64`，各 21 文件含 `Packages`）**：5 个官方 Docker `.deb` + 15 个来自 Ubuntu GA Pocket（`jammy`/`noble main universe`，不引入 `-updates` 以避免触发基础库版本漂移）的最小系统传递依赖（`iptables` 9 包闭环 + `ca-certificates`、`openssl`、`xz-utils`、`pigz`、`kmod`、`libkmod2`），全 4 目录均提供完整 `Packages` 索引供隔离 `file://` 本地 APT 离线安装；
+   - **CentOS 7（`amd64` / `arm64`，各 28 个 `.rpm`）**：6 个官方 Docker `.rpm`（含 EL7 硬依赖 `docker-ce-rootless-extras`）+ 22 个来自 CentOS 7.9.2009 Vault / AltArch Vault（`os`/`updates`/`extras`）的完整传递依赖（含 `container-selinux`、`selinux-policy`、`selinux-policy-targeted`、`policycoreutils-python`、`fuse-overlayfs`、`fuse3-libs`、`slirp4netns`、`iptables` 闭环、`libcgroup`、`libseccomp`、`pigz` 等），两架构 1:1 对齐且 0 缺失。
+3. **Ubuntu ARM64 离线索引**：所有 Ubuntu 22.04/24.04 ARM64 系统包（Nginx、RabbitMQ、Redis、MariaDB、Mosquitto、Docker）均包含完整 `.deb` 依赖闭包与同步更新后的 `Packages` 索引文件，符合 `assets/apt.go` 校验规则。
+4. **上游已下架/归档版本说明（非精确主包版本的目录）**：
    - `mysql-8.0.35-ubuntu22.04-amd64`、`mysql-8.0.35-ubuntu24.04-amd64`：MySQL 官方 APT 池已移除 8.0.35 `.deb`，当前目录内封装的是相邻旧版目录中的 `mysql-server 8.0.45` 及完整 `deps/` 依赖闭包。
    - `redis-6.2.13-centos7-amd64`：官方/EPEL CentOS 7 源已归档，当前目录内封装的是相邻旧版目录中的 `redis-6.2.14` RPM。
    - `nginx-1.25.3-ubuntu24.04-*`：Nginx 官方 mainline 源无 1.25.3 的 Noble (24.04) 构建，因此 Ubuntu 24.04 仅提供 `1.24.0`。
    - `redis-7.2.3-centos7-amd64`、`redis-*-ubuntu24.04-*`：无现成 CentOS 7 7.2.3 RPM 与 Ubuntu 24.04 官方 Redis 6.2/7.2 离线依赖闭包（需在目标发行版容器/主机中构建）。
    - `mysql-*-ubuntu*-arm64`、`mysql-5.7.44-ubuntu*`：MySQL 官方未提供 Ubuntu ARM64 8.0.35 / Ubuntu 22.04+ 5.7.44 离线包。
    - `rabbitmq-*-centos7-amd64`：CentOS 7 系统包源已 EOL，缺少 Erlang 25/26 + RabbitMQ 3.11/3.12 的 CentOS 7 离线 RPM 依赖闭包。
-   - **CentOS 7 ARM64 系统包**：`backend/internal/assets/manifest.go` 与 `scripts/import-legacy-resources.mjs` 已按规则明确禁止 MySQL/MariaDB/Redis/Nginx/RabbitMQ/Mosquitto 的 CentOS 7 ARM64 系统包；归档型应用（JDK 8/11/17、Consul、Traefik、Elasticsearch）均已提供 CentOS 7 ARM64 包。
-4. **如何使用**：在 RelayDock 桌面端的资源管理中，选择 `C:\projects\远程安装应用升级版\offline-resources\<目标包目录>` 进行导入（主进程会调用 `resource.inspect` / `resource.import` 校验并写入本地缓存），随后即可在无外网环境下执行远端安装。
+   - **CentOS 7 ARM64 系统包**：`backend/internal/assets/manifest.go` 与 `scripts/import-legacy-resources.mjs` 对旧版六类系统包（MySQL/MariaDB/Redis/Nginx/RabbitMQ/Mosquitto）保持 CentOS 7 ARM64 禁止规则；归档型应用（JDK 8/11/17、Consul、Traefik、Elasticsearch）以及已验证完整 28 RPM 依赖闭环的 **Docker CE `26.1.4`** 均已提供 CentOS 7 ARM64 离线包。
+5. **如何使用**：在 RelayDock 桌面端的资源管理中，选择 `C:\projects\远程安装应用升级版\offline-resources\<目标包目录>` 进行导入（主进程会调用 `resource.inspect` / `resource.import` 校验并写入本地缓存），随后即可在无外网环境下执行远端安装。

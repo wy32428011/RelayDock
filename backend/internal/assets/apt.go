@@ -18,6 +18,7 @@ var primaryDebNames = map[string][]string{
 	"nginx":     {"nginx"},
 	"rabbitmq":  {"rabbitmq-server"},
 	"mosquitto": {"mosquitto"},
+	"docker":    {"docker-ce"},
 }
 
 type aptValidation struct {

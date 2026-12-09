@@ -9,6 +9,7 @@ type Directory = Methods['files.list'][1];
 type Transfer = NonNullable<Methods['dialog.pick'][1]> & { directory: boolean };
 const MAX_UPLOADS = 12;
 const linuxConfigPaths = [
+  '/etc/docker/daemon.json',
   '/etc/traefik/traefik.yml',
   '/etc/traefik/dynamic.yml',
   '/usr/local/etc/traefik/traefik.yml',

@@ -1,0 +1,137 @@
+{
+  "schema": 1,
+  "appId": "docker",
+  "version": "26.1.4",
+  "os": "ubuntu",
+  "osVersion": "24.04",
+  "arch": "arm64",
+  "source": "docker-official-and-ubuntu-ga-deps",
+  "files": [
+    {
+      "path": "Packages",
+      "size": 21354,
+      "sha256": "8fe2c49b60cf83b2c2bba1a4c8aa2b1e231c10ab9a3362b9a762c12dd0f190a0",
+      "dependencies": []
+    },
+    {
+      "path": "ca-certificates_20240203_all.deb",
+      "size": 159378,
+      "sha256": "641de77d8f142cfd62a1a6f964ba67b20754d3337c480efb529d086075a06c9a",
+      "dependencies": []
+    },
+    {
+      "path": "containerd.io_1.6.33-1_arm64.deb",
+      "size": 21550096,
+      "sha256": "8a590f0eed4d8be21a799dba323e161fba317860e529bc6352caa69d88c4a1ff",
+      "dependencies": []
+    },
+    {
+      "path": "docker-buildx-plugin_0.14.1-1~ubuntu.24.04~noble_arm64.deb",
+      "size": 27172492,
+      "sha256": "f9003bb93cbd0e81ee993a5f91e57da1b155562007f65ecb7d6592346c990693",
+      "dependencies": []
+    },
+    {
+      "path": "docker-ce-cli_26.1.4-1~ubuntu.24.04~noble_arm64.deb",
+      "size": 13246276,
+      "sha256": "6b77498ac126a83681657e3ab1247191b78ca76f14f8d7d6289815e75b3e551e",
+      "dependencies": []
+    },
+    {
+      "path": "docker-ce_26.1.4-1~ubuntu.24.04~noble_arm64.deb",
+      "size": 15429864,
+      "sha256": "112e68ded712d7b5ef48edb0dcebf5ca9c4c660223e3cfbfff517e2e7d7cf59c",
+      "dependencies": []
+    },
+    {
+      "path": "docker-compose-plugin_2.27.1-1~ubuntu.24.04~noble_arm64.deb",
+      "size": 10755664,
+      "sha256": "053fd7090b363a5f1de09fe46f8f6249c4141f9ae5056d461026e56f57dd59e9",
+      "dependencies": []
+    },
+    {
+      "path": "iptables_1.8.10-3ubuntu2_arm64.deb",
+      "size": 387762,
+      "sha256": "cbaacdb34f19a9b29f569205cdbf1e5851f63fde60777c5cf539a2b46c0c2fc7",
+      "dependencies": []
+    },
+    {
+      "path": "kmod_31+20240202-2ubuntu7_arm64.deb",
+      "size": 100952,
+      "sha256": "945677b07a158c7f8beac4fde8c0acf200006631bad954c4f8ca58f8691c310c",
+      "dependencies": []
+    },
+    {
+      "path": "libip4tc2_1.8.10-3ubuntu2_arm64.deb",
+      "size": 23352,
+      "sha256": "e692da5dffee228ed346474a6e9e21511acbb7329bc304b4ae6dbbc25b2831a2",
+      "dependencies": []
+    },
+    {
+      "path": "libip6tc2_1.8.10-3ubuntu2_arm64.deb",
+      "size": 23728,
+      "sha256": "4438956b281410ee6d58ce59d1f9588e30f4abf7167e110fdb4f26a99fa5dee7",
+      "dependencies": []
+    },
+    {
+      "path": "libkmod2_31+20240202-2ubuntu7_arm64.deb",
+      "size": 51766,
+      "sha256": "4939fe4f1e3552afa6294921fe02c92dbffb636037efdc02b887c31306d730f2",
+      "dependencies": []
+    },
+    {
+      "path": "libmnl0_1.0.5-2build1_arm64.deb",
+      "size": 12372,
+      "sha256": "9442f15a4bbc6148e527045adaf85c86ae3ffe159176d6a5f3b471b49150e470",
+      "dependencies": []
+    },
+    {
+      "path": "libnetfilter-conntrack3_1.0.9-6build1_arm64.deb",
+      "size": 45596,
+      "sha256": "7b152f919dbd3ffd9ca3ac95d96fdac0cdd139656eb284a0abbc46fce6063301",
+      "dependencies": []
+    },
+    {
+      "path": "libnfnetlink0_1.0.2-2build1_arm64.deb",
+      "size": 14720,
+      "sha256": "c7c64d90793ce4d7df262aad50d99eb45ca848fa9421f1bccb22665c350bdb2f",
+      "dependencies": []
+    },
+    {
+      "path": "libnftnl11_1.2.6-2build1_arm64.deb",
+      "size": 66210,
+      "sha256": "678792e1aa102892b594e0ee13ee93b763011674bddba800a3974a68a83c6ed1",
+      "dependencies": []
+    },
+    {
+      "path": "libxtables12_1.8.10-3ubuntu2_arm64.deb",
+      "size": 35914,
+      "sha256": "72cd6add0f8eaaa45f44dd5c0903df083ab3847091d0633b4e46e8f80443718a",
+      "dependencies": []
+    },
+    {
+      "path": "netbase_6.4_all.deb",
+      "size": 13112,
+      "sha256": "8cdbc9c3dca01e660759bf9d840f72e45ac72faf5d19ca1faecacaf6a60c1a87",
+      "dependencies": []
+    },
+    {
+      "path": "openssl_3.0.13-0ubuntu3_arm64.deb",
+      "size": 983800,
+      "sha256": "9b7136b1af32fbdefc2eac61bae86f8304c603c7b9a0297b20a1e31c522b024b",
+      "dependencies": []
+    },
+    {
+      "path": "pigz_2.8-1_arm64.deb",
+      "size": 60694,
+      "sha256": "8d3bce5fd98ea04be1343dab5669c4a0b92422bf1b3c38cb4b0403b44bf66f5d",
+      "dependencies": []
+    },
+    {
+      "path": "xz-utils_5.6.1+really5.4.5-1_arm64.deb",
+      "size": 268364,
+      "sha256": "9d06fa1422724c3a4764491826e4cb9a6196e36389519aac32fa3622ba223dae",
+      "dependencies": []
+    }
+  ]
+}

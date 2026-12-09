@@ -81,6 +81,9 @@ func (s *Service) executeOperation(j *job) (completion, *ssh.Client) {
 		}
 		return completion{succeeded, "检测完成，应用已安装", status}, c
 	}
+	if j.plan.appID == "docker" {
+		return s.dockerOperation(j, c), nil
+	}
 	return s.mosquittoOperation(j, c), nil
 }
 

@@ -14,7 +14,8 @@ const component = /^[A-Za-z0-9._+@%~-]{1,120}$/;
 const reserved = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|$)/i;
 const extension = /\.(?:zip|tar\.gz|tgz|tar\.xz|tar\.bz2|7z|deb|rpm|msi|exe)$/i;
 const osVersionKey = /^[0-9]+(?:\.[0-9]+){0,3}$/;
-const systemPackageApps = new Set(['mysql', 'mariadb', 'redis', 'nginx', 'rabbitmq', 'mosquitto']);
+const systemPackageApps = new Set(['mysql', 'mariadb', 'redis', 'nginx', 'rabbitmq', 'mosquitto', 'docker']);
+const legacyBlockedCentos7Arm64Apps = new Set(['mysql', 'mariadb', 'redis', 'nginx', 'rabbitmq', 'mosquitto']);
 
 function safePath(name) {
   const parts = name.split('/');
@@ -68,7 +69,7 @@ async function generate() {
   const { applications } = JSON.parse(await readFile(new URL('../resources/catalog.json', import.meta.url), 'utf8'));
   const item = applications.find(({ id }) => id === app);
   if (!item?.versions.includes(version) || !item.platforms.includes(os) || !['amd64', 'arm64'].includes(arch) || osVersion.length > 48 || !osVersionKey.test(osVersion)) throw new Error('应用、版本、目标系统或 CPU 架构不受支持');
-  if (os === 'centos' && /^7(?:\.|$)/.test(osVersion) && arch === 'arm64' && systemPackageApps.has(app)) throw new Error('未开放该应用的 CentOS 7 ARM64 系统包');
+  if (os === 'centos' && /^7(?:\.|$)/.test(osVersion) && arch === 'arm64' && legacyBlockedCentos7Arm64Apps.has(app)) throw new Error('未开放该应用的 CentOS 7 ARM64 系统包');
   if (!source.trim() || Buffer.byteLength(source) > 256 || /[\p{Cc}\p{Cf}]/u.test(source)) throw new Error('来源必须是可读文本（最多 256 UTF-8 字节）');
   const input = resolve(dir);
   if (!(await lstat(input)).isDirectory()) throw new Error('输入必须是实际目录，不能是链接');

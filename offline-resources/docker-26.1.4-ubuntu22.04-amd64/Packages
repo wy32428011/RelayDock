@@ -1,0 +1,538 @@
+Package: ca-certificates
+Version: 20211016
+Architecture: all
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 375
+Depends: openssl (>= 1.1.1), debconf (>= 0.5) | debconf-2.0
+Enhances: openssl
+Breaks: ca-certificates-java (<< 20121112+nmu1)
+Filename: ca-certificates_20211016_all.deb
+Size: 147612
+MD5sum: 3388dd3d6da61dc244c0085dc0e5b084
+SHA1: 26048a9d17f697de9dac6fe9c021c427302b526d
+SHA256: 1eb968fb717640d4661f777a3e1ffb4c4fef956bcd24e1084ff1a7e5ee2f4a03
+Section: misc
+Priority: standard
+Multi-Arch: foreign
+Description: Common CA certificates
+ Contains the certificate authorities shipped with Mozilla's browser to allow
+ SSL-based applications to check for the authenticity of SSL connections.
+ .
+ Please note that Debian can neither confirm nor deny whether the
+ certificate authorities whose certificates are included in this package
+ have in any way been audited for trustworthiness or RFC 3647 compliance.
+ Full responsibility to assess them belongs to the local system
+ administrator.
+Original-Maintainer: Julien Cristau <jcristau@debian.org>
+
+Package: containerd.io
+Version: 1.6.33-1
+Architecture: amd64
+Maintainer: Containerd team <help@containerd.io>
+Installed-Size: 116058
+Depends: libc6 (>= 2.34), libseccomp2 (>= 2.5.0)
+Conflicts: containerd, runc
+Replaces: containerd, runc
+Provides: containerd, runc
+Filename: containerd.io_1.6.33-1_amd64.deb
+Size: 29990132
+MD5sum: 963e8df898ec4a51074ad338c1e210c9
+SHA1: 94b43a8330b7f5f91b7e6986695da71a4a05f06a
+SHA256: e745d2ea075c68f3e4233e449402a79acc338ca4df970d09ecaa6d23ca8d3383
+Section: devel
+Priority: optional
+Homepage: https://containerd.io
+Description: An open and reliable container runtime
+
+Package: docker-buildx-plugin
+Source: docker-ce (5:26.1.4-1~ubuntu.22.04~jammy)
+Version: 0.14.1-1~ubuntu.22.04~jammy
+Architecture: amd64
+Maintainer: Docker <support@docker.com>
+Installed-Size: 79272
+Enhances: docker-ce-cli
+Replaces: docker-ce-cli
+Filename: docker-buildx-plugin_0.14.1-1~ubuntu.22.04~jammy_amd64.deb
+Size: 29644404
+MD5sum: 9e87b07920d8ce8b25379d2efc54a33f
+SHA1: de7ead2e640741f35d66111ebef9b2c2c0944003
+SHA256: 91eecb8f043f69ff6996c9eb1b003ad767c3ded248ba5aa4118513c0ab61259f
+Section: admin
+Priority: optional
+Homepage: https://github.com/docker/buildx
+Description: Docker Buildx cli plugin.
+
+Package: docker-ce
+Version: 5:26.1.4-1~ubuntu.22.04~jammy
+Architecture: amd64
+Maintainer: Docker <support@docker.com>
+Installed-Size: 107077
+Depends: containerd.io (>= 1.6.24), docker-ce-cli, iptables, libseccomp2 (>= 2.3.0), libc6 (>= 2.34), libsystemd0
+Recommends: apparmor, ca-certificates, docker-ce-rootless-extras, git, libltdl7, pigz, procps, xz-utils
+Suggests: aufs-tools, cgroupfs-mount | cgroup-lite
+Conflicts: docker (<< 1.5~), docker-engine, docker.io
+Replaces: docker-engine
+Filename: docker-ce_26.1.4-1~ubuntu.22.04~jammy_amd64.deb
+Size: 25268876
+MD5sum: 99209af159b5b7fbe9d67286c0f0a32a
+SHA1: 56079385f3f7d4ca138c8df8ec86c48a9aa7e5f1
+SHA256: 7ffb43b5168ba98b871b6dadb0f0f8d904050b38e0fe795f37806f245b842563
+Section: admin
+Priority: optional
+Homepage: https://www.docker.com
+Description: Docker: the open-source application container engine
+ Docker is a product for you to build, ship and run any application as a
+ lightweight container
+ .
+ Docker containers are both hardware-agnostic and platform-agnostic. This means
+ they can run anywhere, from your laptop to the largest cloud compute instance and
+ everything in between - and they don't require you to use a particular
+ language, framework or packaging system. That makes them great building blocks
+ for deploying and scaling web apps, databases, and backend services without
+ depending on a particular stack or provider.
+
+Package: docker-ce-cli
+Source: docker-ce
+Version: 5:26.1.4-1~ubuntu.22.04~jammy
+Architecture: amd64
+Maintainer: Docker <support@docker.com>
+Installed-Size: 39371
+Depends: libc6 (>= 2.34)
+Recommends: docker-buildx-plugin, docker-compose-plugin
+Conflicts: docker (<< 1.5~), docker-engine, docker.io
+Breaks: docker-ce (<< 5:0)
+Replaces: docker-ce (<< 5:0)
+Filename: docker-ce-cli_26.1.4-1~ubuntu.22.04~jammy_amd64.deb
+Size: 14601584
+MD5sum: d4dcfc62dc0b7b969e23e57b88f3df3c
+SHA1: 1026b6df655fc3c581c11b6a3c076df511a1dac3
+SHA256: 88958bb0762de191010ce95d93288d11dbc37e1026d93bcde0e49f5ef9f362ce
+Section: admin
+Priority: optional
+Homepage: https://www.docker.com
+Description: Docker CLI: the open-source application container engine
+ Docker is a product for you to build, ship and run any application as a
+ lightweight container
+ .
+ Docker containers are both hardware-agnostic and platform-agnostic. This means
+ they can run anywhere, from your laptop to the largest cloud compute instance and
+ everything in between - and they don't require you to use a particular
+ language, framework or packaging system. That makes them great building blocks
+ for deploying and scaling web apps, databases, and backend services without
+ depending on a particular stack or provider.
+
+Package: docker-compose-plugin
+Source: docker-ce (5:26.1.4-1~ubuntu.22.04~jammy)
+Version: 2.27.1-1~ubuntu.22.04~jammy
+Architecture: amd64
+Maintainer: Docker <support@docker.com>
+Installed-Size: 61696
+Enhances: docker-ce-cli
+Filename: docker-compose-plugin_2.27.1-1~ubuntu.22.04~jammy_amd64.deb
+Size: 12480788
+MD5sum: 57f68f63ca658762f7e03903ba44c01e
+SHA1: 3c1cb5634e0358f229c8758ae6dda262d9a57f26
+SHA256: 10fd82abff581ed319b20a5ced345fa7c002d5e7e4f2f03ea473ca0de6bde2b3
+Section: admin
+Priority: optional
+Homepage: https://github.com/docker/compose
+Description: Docker Compose (V2) plugin for the Docker CLI.
+ .
+ This plugin provides the 'docker compose' subcommand.
+ .
+ The binary can also be run standalone as a direct replacement for
+ Docker Compose V1 ('docker-compose').
+
+Package: iptables
+Version: 1.8.7-1ubuntu5
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 2837
+Depends: libip4tc2 (= 1.8.7-1ubuntu5), libip6tc2 (= 1.8.7-1ubuntu5), libxtables12 (= 1.8.7-1ubuntu5), netbase (>= 6.0), libc6 (>= 2.34), libmnl0 (>= 1.0.3-4~), libnetfilter-conntrack3 (>= 1.0.6), libnfnetlink0, libnftnl11 (>= 1.1.5)
+Suggests: firewalld, kmod, nftables
+Breaks: iptables-nftables-compat (<< 1.6.2~)
+Replaces: iptables-nftables-compat (<< 1.6.2~)
+Filename: iptables_1.8.7-1ubuntu5_amd64.deb
+Size: 455292
+MD5sum: 0b0833957ee809f7f2238563eaabc08b
+SHA1: 72068a96fe27249631a2e6f429330acc51b8c19b
+SHA256: 26daf66f7a951678f08f89c2bf2b4afabd20e8b7a1978e763c8899c05820ef7f
+Section: net
+Priority: optional
+Multi-Arch: foreign
+Homepage: https://www.netfilter.org/
+Description: administration tools for packet filtering and NAT
+ The iptables/xtables framework has been replaced by nftables. You should
+ consider migrating now.
+ .
+ iptables is the userspace command line program used to configure
+ the Linux packet filtering and NAT ruleset. It is targeted towards systems
+ and networks administrators.
+ .
+ This package contains several different utilities, the most important ones:
+ .
+ iptables-nft, iptables-nft-save, iptables-nft-restore (nft-based version)
+ .
+ iptables-legacy, iptables-legacy-save, iptables-legacy-restore (legacy version)
+ .
+ ip6tables-nft, ip6tables-nft-save, ip6tables-nft-restore (nft-based version)
+ .
+ ip6tables-legacy, ip6tables-legacy-save, ip6tables-legacy-restore (legacy version)
+ .
+ arptables-nft, arptables-nft-save, arptables-nft-restore (nft-based version)
+ .
+ ebtables-nft, ebtables-nft-save, ebtables-nft-restore (nft-based version)
+Original-Maintainer: Debian Netfilter Packaging Team <pkg-netfilter-team@lists.alioth.debian.org>
+
+Package: kmod
+Version: 29-1ubuntu1
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 251
+Depends: libc6 (>= 2.34), liblzma5 (>= 5.1.1alpha+20120614), libssl3 (>= 3.0.0~~alpha1), libzstd1 (>= 1.4.0), libkmod2 (= 29-1ubuntu1), lsb-base
+Filename: kmod_29-1ubuntu1_amd64.deb
+Size: 101464
+MD5sum: ef104b28c661702023a64920195278b6
+SHA1: 7b6b13299c8fb68a28d567f9ba3d9551a4bf44e5
+SHA256: 1d4c40f5a98d293475dff61d0b1b0e30f8a8dce4f7a77cd8bd04bf140bf83895
+Section: admin
+Priority: important
+Multi-Arch: foreign
+Description: tools for managing Linux kernel modules
+ This package contains a set of programs for loading, inserting, and
+ removing kernel modules for Linux.
+ It replaces module-init-tools.
+Original-Maintainer: Marco d'Itri <md@linux.it>
+
+Package: libip4tc2
+Source: iptables
+Version: 1.8.7-1ubuntu5
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 83
+Depends: libc6 (>= 2.28)
+Filename: libip4tc2_1.8.7-1ubuntu5_amd64.deb
+Size: 19714
+MD5sum: 92e2ec24ab3b247606c497e72b7ae6ee
+SHA1: 8043a81740aa37a488327338a9fd705f91695cbf
+SHA256: e4413f8318f5ab178aef273a870a8aeadafaa5831a6107b92ef1ff6e01afc426
+Section: libs
+Priority: optional
+Multi-Arch: same
+Homepage: https://www.netfilter.org/
+Description: netfilter libip4tc library
+ The iptables/xtables framework has been replaced by nftables. You should
+ consider migrating now.
+ .
+ This package contains the user-space iptables (IPv4) C library from the
+ Netfilter xtables framework.
+ .
+ iptables IPv4 ruleset ADT and kernel interface.
+ .
+ This library has been considered private for years (and still is), in the
+ sense of changing symbols and backward compatibility not guaranteed.
+Original-Maintainer: Debian Netfilter Packaging Team <pkg-netfilter-team@lists.alioth.debian.org>
+
+Package: libip6tc2
+Source: iptables
+Version: 1.8.7-1ubuntu5
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 83
+Depends: libc6 (>= 2.28)
+Filename: libip6tc2_1.8.7-1ubuntu5_amd64.deb
+Size: 20194
+MD5sum: 7ca5b35c214deb291c1558f70d2c56ba
+SHA1: 6775fee5a6ffc255b6338d9d6ff9fe7618611faf
+SHA256: 0142fb538af97c66e00296679d4db8397cfd99fe24b6efe09393cfb49ec64304
+Section: libs
+Priority: optional
+Multi-Arch: same
+Homepage: https://www.netfilter.org/
+Description: netfilter libip6tc library
+ The iptables/xtables framework has been replaced by nftables. You should
+ consider migrating now.
+ .
+ This package contains the user-space iptables (IPv6) C library from the
+ Netfilter xtables framework.
+ .
+ iptables IPv6 ruleset ADT and kernel interface.
+ .
+ This library has been considered private for years (and still is), in the
+ sense of changing symbols and backward compatibility not guaranteed.
+Original-Maintainer: Debian Netfilter Packaging Team <pkg-netfilter-team@lists.alioth.debian.org>
+
+Package: libkmod2
+Source: kmod
+Version: 29-1ubuntu1
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 139
+Depends: libc6 (>= 2.33), liblzma5 (>= 5.1.1alpha+20120614), libssl3 (>= 3.0.0~~alpha1), libzstd1 (>= 1.4.0)
+Filename: libkmod2_29-1ubuntu1_amd64.deb
+Size: 47996
+MD5sum: e4769d901e6f63c48fc189bfd8f59f0a
+SHA1: 8e542463254a445c6fa9a450154ad3470f593fdb
+SHA256: f355cebb66405a84cc88bb313440abd39f97cf45d3f468ea9ec7ba34e11b6c8a
+Section: libs
+Priority: optional
+Multi-Arch: same
+Description: libkmod shared library
+ This library provides an API for insertion, removal, configuration and
+ listing of kernel modules.
+Original-Maintainer: Marco d'Itri <md@linux.it>
+
+Package: libmnl0
+Source: libmnl
+Version: 1.0.4-3build2
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 47
+Depends: libc6 (>= 2.14)
+Filename: libmnl0_1.0.4-3build2_amd64.deb
+Size: 13216
+MD5sum: 9652bc68e9be67ce786e2bb165e888ce
+SHA1: 50fc0f2faad334d849f1d2e6bccc0b37e21dbfb6
+SHA256: e0ed2e88526830896a9efcef75a3d019b40cdac5a56d6605c426296979708f4a
+Section: libs
+Priority: optional
+Multi-Arch: same
+Homepage: https://netfilter.org/projects/libmnl/
+Description: minimalistic Netlink communication library
+ libmnl is a minimalistic user-space library oriented to Netlink developers.
+ There are a lot of common tasks in parsing, validating, constructing of
+ both the Netlink header and TLVs that are repetitive and easy to get wrong.
+ This library aims to provide simple helpers that allows you to re-use code
+ and to avoid re-inventing the wheel.
+ .
+ The main features of this library are:
+ .
+ Small: the shared library requires around 30KB for an x86-based computer.
+ .
+ Simple: this library avoids complexity and elaborated abstractions that
+ tend to hide Netlink details.
+ .
+ Easy to use: the library simplifies the work for Netlink-wise developers.
+ It provides functions to make socket handling, message building,
+ validating, parsing and sequence tracking, easier.
+ .
+ Easy to re-use: you can use the library to build your own abstraction
+ layer on top of this library.
+ .
+ Decoupling: the interdependency of the main bricks that compose the
+ library is reduced, i.e. the library provides many helpers, but the
+ programmer is not forced to use them.
+ .
+ This package contains the shared libraries needed to run programs that use
+ the minimalistic Netlink communication library.
+Original-Maintainer: Debian Netfilter Packaging Team <pkg-netfilter-team@lists.alioth.debian.org>
+
+Package: libnetfilter-conntrack3
+Source: libnetfilter-conntrack
+Version: 1.0.9-1
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 141
+Depends: libc6 (>= 2.14), libmnl0 (>= 1.0.3-4~), libnfnetlink0
+Filename: libnetfilter-conntrack3_1.0.9-1_amd64.deb
+Size: 45344
+MD5sum: 9a0dc5470b2db4aca7b412218606985c
+SHA1: 7e05b957424b9e9a50d6308113a5dbe531839499
+SHA256: 49a31bd83385cfcb630194b9bcf119af681f08a65c86a437423e344e6b4bc806
+Section: libs
+Priority: optional
+Multi-Arch: same
+Homepage: https://www.netfilter.org/projects/libnetfilter_conntrack/
+Description: Netfilter netlink-conntrack library
+ libnetfilter_conntrack is a userspace library providing a programming
+ interface (API) to the in-kernel connection tracking state table.
+Original-Maintainer: Debian Netfilter Packaging Team <pkg-netfilter-team@lists.alioth.debian.org>
+
+Package: libnfnetlink0
+Source: libnfnetlink
+Version: 1.0.1-3build3
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 48
+Depends: libc6 (>= 2.14)
+Filename: libnfnetlink0_1.0.1-3build3_amd64.deb
+Size: 14562
+MD5sum: 6a13aa3709c41fb76065d36056c21f1d
+SHA1: 9b3f9dab36d3855328dd648eac3fe453feea12c2
+SHA256: 9c7b2e9fa8f60bd1d0a85d5082cdec10ec1aa7be3ad8c0e4265c28cc8e72ec9a
+Section: libs
+Priority: extra
+Multi-Arch: same
+Description: Netfilter netlink library
+ libnfnetlink is the low-level library for netfilter related
+ kernel/userspace communication. It provides a generic messaging
+ infrastructure for in-kernel netfilter subsystems (such as
+ nfnetlink_log, nfnetlink_queue, nfnetlink_conntrack) and their
+ respective users and/or management tools in userspace.
+Original-Maintainer: Alexander Wirt <formorer@debian.org>
+
+Package: libnftnl11
+Source: libnftnl
+Version: 1.2.1-1build1
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 227
+Depends: libc6 (>= 2.14), libmnl0 (>= 1.0.3-4~)
+Filename: libnftnl11_1.2.1-1build1_amd64.deb
+Size: 65544
+MD5sum: c255c621f8325173690950cd5a04f05f
+SHA1: 620775958cc1de14ee87304362353065b71234a7
+SHA256: a2c19952be8ca65e3464773009490701a0a49e1ef984d9140158371f909f2606
+Section: libs
+Priority: optional
+Multi-Arch: same
+Homepage: https://git.netfilter.org/libnftnl
+Description: Netfilter nftables userspace API library
+ libnftnl is the low-level library for Netfilter 4th generation
+ framework nftables.
+ .
+ Is the user-space library for low-level interaction with
+ nftables Netlink's API over libmnl.
+Original-Maintainer: Debian Netfilter Packaging Team <pkg-netfilter-team@lists.alioth.debian.org>
+
+Package: libxtables12
+Source: iptables
+Version: 1.8.7-1ubuntu5
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 114
+Depends: libc6 (>= 2.34)
+Breaks: iptables (<< 1.4.16.3-3), libxtables11 (>= 1.6.0+snapshot20161117-1)
+Replaces: iptables (<< 1.4.16.3-3), libxtables11 (>= 1.6.0+snapshot20161117-1)
+Filename: libxtables12_1.8.7-1ubuntu5_amd64.deb
+Size: 31194
+MD5sum: 5dcc3b670ac11e4f697bc239ed723654
+SHA1: 111ff55000f266d8afb238615642d5639fd27ca2
+SHA256: 85ee2abbf1609cebd97bc14ef9233c8cd7f30b07b9a74cdb492cd1d361bd26d9
+Section: libs
+Priority: optional
+Multi-Arch: same
+Homepage: https://www.netfilter.org/
+Description: netfilter xtables library
+ The iptables/xtables framework has been replaced by nftables. You should
+ consider migrating now.
+ .
+ This package contains the user-space interface to the Netfilter xtables
+ kernel framework.
+Original-Maintainer: Debian Netfilter Packaging Team <pkg-netfilter-team@lists.alioth.debian.org>
+
+Package: netbase
+Version: 6.3
+Architecture: all
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 41
+Breaks: ebtables (<< 2.0.11-2)
+Replaces: ebtables (<< 2.0.11-2)
+Filename: netbase_6.3_all.deb
+Size: 12924
+MD5sum: eeb5a4a13de6e23dc73c825e461da4d6
+SHA1: 8bd2a23fca2dbcd0fc2f09f5787a374d4abe8d43
+SHA256: 480bbd894069e5da7a25f070ea0ebaded7f64bdd34a119558cc2fe7137762a79
+Section: admin
+Priority: important
+Multi-Arch: foreign
+Description: Basic TCP/IP networking system
+ This package provides the necessary infrastructure for basic TCP/IP based
+ networking.
+ .
+ In particular, it supplies common name-to-number mappings in /etc/services,
+ /etc/rpc, /etc/protocols and /etc/ethertypes.
+Original-Maintainer: Marco d'Itri <md@linux.it>
+
+Package: openssl
+Version: 3.0.2-0ubuntu1
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 2049
+Depends: libc6 (>= 2.34), libssl3 (>= 3.0.0~~alpha1)
+Suggests: ca-certificates
+Filename: openssl_3.0.2-0ubuntu1_amd64.deb
+Size: 1186012
+MD5sum: f202e5956de18501ac667830596ce332
+SHA1: a210f91721eaaecf0dcf9de24ff869361e54cc70
+SHA256: ade3df4e82f3e13b6f0248d06d0652646c39f4dbb97b2cf470d04fbec30acb2a
+Section: utils
+Priority: optional
+Multi-Arch: foreign
+Homepage: https://www.openssl.org/
+Description: Secure Sockets Layer toolkit - cryptographic utility
+ This package is part of the OpenSSL project's implementation of the SSL
+ and TLS cryptographic protocols for secure communication over the
+ Internet.
+ .
+ It contains the general-purpose command line binary /usr/bin/openssl,
+ useful for cryptographic operations such as:
+  * creating RSA, DH, and DSA key parameters;
+  * creating X.509 certificates, CSRs, and CRLs;
+  * calculating message digests;
+  * encrypting and decrypting with ciphers;
+  * testing SSL/TLS clients and servers;
+  * handling S/MIME signed or encrypted mail.
+Original-Maintainer: Debian OpenSSL Team <pkg-openssl-devel@alioth-lists.debian.net>
+
+Package: pigz
+Version: 2.6-1
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 158
+Pre-Depends: dpkg (>= 1.15.6)
+Depends: libc6 (>= 2.33), zlib1g (>= 1:1.2.6)
+Filename: pigz_2.6-1_amd64.deb
+Size: 63592
+MD5sum: a19c0781fc3bbbe2c02d8645d544600f
+SHA1: 2d309b8d9d3e090203c31aead546643349add4d1
+SHA256: 2e35953ebac91f247455ecd91cd97eef984708356eb33689a050dced0b7172be
+Section: utils
+Priority: optional
+Homepage: http://zlib.net/pigz/
+Description: Parallel Implementation of GZip
+ pigz, which stands for Parallel Implementation of GZip, is a fully functional
+ replacement for gzip that takes advantage of multiple processors and multiple
+ cores when compressing data.
+Original-Maintainer: Eduard Bloch <blade@debian.org>
+
+Package: xz-utils
+Version: 5.2.5-2ubuntu1
+Architecture: amd64
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>
+Installed-Size: 372
+Depends: libc6 (>= 2.34), liblzma5 (>= 5.2.2)
+Conflicts: lzma (<< 9.22-1), xz-lzma
+Breaks: lzip (<< 1.8~rc2)
+Replaces: lzip (<< 1.8~rc2), xz-lzma
+Provides: lzma
+Filename: xz-utils_5.2.5-2ubuntu1_amd64.deb
+Size: 84820
+MD5sum: ce61ad8ce695bf50162d0c06a1319ae9
+SHA1: a625d6f5dbdfe5f423a237b4a33c62547e50db48
+SHA256: 6b5dff988d74cc9b52eaca0c2f843f2330dcdccf981f88d8181009dd3881a7ba
+Section: utils
+Priority: standard
+Multi-Arch: foreign
+Homepage: https://tukaani.org/xz/
+Description: XZ-format compression utilities
+ XZ is the successor to the Lempel-Ziv/Markov-chain Algorithm
+ compression format, which provides memory-hungry but powerful
+ compression (often better than bzip2) and fast, easy decompression.
+ .
+ This package provides the command line tools for working with XZ
+ compression, including xz, unxz, xzcat, xzgrep, and so on. They can
+ also handle the older LZMA format, and if invoked via appropriate
+ symlinks will emulate the behavior of the commands in the lzma
+ package.
+ .
+ The XZ format is similar to the older LZMA format but includes some
+ improvements for general use:
+ .
+  * 'file' magic for detecting XZ files;
+  * crc64 data integrity check;
+  * limited random-access reading support;
+  * improved support for multithreading (not used in xz-utils);
+  * support for flushing the encoder.
+Original-Maintainer: Jonathan Nieder <jrnieder@gmail.com>
+

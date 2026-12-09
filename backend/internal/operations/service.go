@@ -103,15 +103,17 @@ type taskDetail struct {
 }
 
 type plan struct {
-	host       state.Host
-	appID      string
-	version    string
-	kind       string
-	detect     string
-	bundle     assets.Bundle
-	parameters map[string]string
-	redact     redactor
-	summary    string
+	host        state.Host
+	appID       string
+	version     string
+	kind        string
+	detect      string
+	scriptEntry string
+	scriptFiles map[string]string
+	bundle      assets.Bundle
+	parameters  map[string]string
+	redact      redactor
+	summary     string
 }
 
 type job struct {

@@ -106,9 +106,10 @@ func osVersionValid(value string) bool {
 
 func knownOfflineCombination(appID, osName, osVersion, arch string) bool {
 	// The legacy EL7 AArch64 system-package sets lack a checked dependency
-	// closure. An archive-based app is a different capability.
+	// closure. Archive-based apps and Docker (which ships a verified EL7
+	// AArch64 RPM closure) are allowed.
 	if osName == "centos" && arch == "arm64" && (osVersion == "7" || strings.HasPrefix(osVersion, "7.")) {
-		return !usesSystemPackages(appID)
+		return appID == "docker" || !usesSystemPackages(appID)
 	}
 	return true
 }

@@ -73,7 +73,7 @@ func TestCatalogAndBuiltinScriptPlatforms(t *testing.T) {
 		"mysql": {"8.0.35", "5.7.44"}, "mariadb": {"11.4.7"}, "redis": {"7.2.3", "6.2.13"},
 		"nginx": {"1.25.3", "1.24.0"}, "elasticsearch": {"8.5.3"}, "rabbitmq": {"3.12.10", "3.11.27"},
 		"mosquitto": {"2.0.21", "2.0.22", "2.1.2", "1.6.10"}, "consul": {"1.22.6"}, "traefik": {"3.6.13"},
-		"jdk8": {"8u452b09"}, "jdk11": {"11.0.27_6"}, "jdk17": {"17.0.15_6"},
+		"jdk8": {"8u452b09"}, "jdk11": {"11.0.27_6"}, "jdk17": {"17.0.15_6"}, "docker": {"26.1.4"},
 	}
 	families := map[string]bool{}
 	if len(apps) != len(want) {
@@ -102,7 +102,7 @@ func TestCatalogAndBuiltinScriptPlatforms(t *testing.T) {
 			}
 		}
 	}
-	if len(families) != 10 || !families["JDK"] || bytes.Contains(jsonBytes(t, apps), []byte("scriptDir")) {
+	if len(families) != 11 || !families["JDK"] || !families["Docker"] || bytes.Contains(jsonBytes(t, apps), []byte("scriptDir")) {
 		t.Fatalf("invalid public catalog: %v", families)
 	}
 	apps[0].Versions[0] = "bogus"
@@ -117,6 +117,9 @@ func TestCatalogAndBuiltinScriptPlatforms(t *testing.T) {
 		{"ubuntu", "mariadb", "uninstall", "MariaDB", "uninstall_linux.sh"},
 		{"centos", "traefik", "install", "Traefik", "install_linux.sh"},
 		{"windows", "jdk17", "install", "JDK17", "install_windows.ps1"},
+		{"ubuntu", "docker", "install", "Docker", "install_ubuntu.sh"},
+		{"centos", "docker", "install", "Docker", "install_centos.sh"},
+		{"ubuntu", "docker", "uninstall", "Docker", "uninstall_linux.sh"},
 	} {
 		dir, entry, err := s.Script(target.os, target.id, "", target.kind)
 		if err != nil || entry != target.want || filepath.Base(dir) != target.folder {
@@ -131,6 +134,8 @@ func TestCatalogAndBuiltinScriptPlatforms(t *testing.T) {
 	_, _, err = s.Script("windows", "mysql", "", "install")
 	faultIs(t, err, "SCRIPT_UNAVAILABLE")
 	_, _, err = s.Script("windows", "mariadb", "", "detect")
+	faultIs(t, err, "UNSUPPORTED_PLATFORM")
+	_, _, err = s.Script("windows", "docker", "", "detect")
 	faultIs(t, err, "UNSUPPORTED_PLATFORM")
 	_, _, err = s.Script("ubuntu", "redis", "../fake", "detect")
 	faultIs(t, err, "VERSION_UNSUPPORTED")
@@ -472,4 +477,95 @@ func TestUbuntuArmPackageIndex(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDockerOfflineBundlesAndCentos7Arm64(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	t.Run("ubuntu arm64 requires valid Packages covering docker-ce", func(t *testing.T) {
+		const debFile = "docker-ce_26.1.4-1~ubuntu.24.04~noble_arm64.deb"
+		const body = "synthetic docker deb"
+		hash := sha256Hex([]byte(body))
+		pkgIndex := fmt.Sprintf(
+			"Package: docker-ce\nVersion: 5:26.1.4-1~ubuntu.24.04~noble\nArchitecture: arm64\nFilename: ./%s\nSize: %d\nSHA256: %s\n",
+			debFile, len(body), hash,
+		)
+
+		dir := t.TempDir()
+		put(t, dir, debFile, body)
+		put(t, dir, "Packages", pkgIndex)
+		m := manifest{
+			Schema: 1, AppID: "docker", Version: "26.1.4", OS: "ubuntu", OSVersion: "24.04", Arch: "arm64",
+			Source: "docker-official-and-ubuntu-ga",
+			Files:  []fileRecord{record("Packages", pkgIndex), record(debFile, body)},
+		}
+		digest := saveManifest(t, dir, m)
+		if _, err := s.inspect(ctx, dir); err != nil {
+			t.Fatalf("valid docker ubuntu arm64 bundle failed inspect: %v", err)
+		}
+		if _, err := s.importResource(ctx, dir, digest); err != nil {
+			t.Fatalf("valid docker ubuntu arm64 bundle failed import: %v", err)
+		}
+		if b, err := s.Resolve(ctx, "docker", "26.1.4", "ubuntu", "24.04", "aarch64", digest); err != nil || b.ID != digest {
+			t.Fatalf("failed resolving docker ubuntu arm64 bundle: %+v %v", b, err)
+		}
+
+		// Missing Packages index on Ubuntu ARM64 must fail.
+		noIdxDir := t.TempDir()
+		put(t, noIdxDir, debFile, body)
+		mNoIdx := m
+		mNoIdx.Files = []fileRecord{record(debFile, body)}
+		saveManifest(t, noIdxDir, mNoIdx)
+		_, err := s.inspect(ctx, noIdxDir)
+		faultIs(t, err, "RESOURCE_INVALID")
+	})
+
+	t.Run("centos 7 arm64 allowed for docker but still blocked for legacy system apps", func(t *testing.T) {
+		const rpmFile = "docker-ce-26.1.4-1.el7.aarch64.rpm"
+		const noarchFile = "container-selinux-2.119.2-1.911c772.el7_8.noarch.rpm"
+		const body = "synthetic docker rpm"
+
+		dir := t.TempDir()
+		put(t, dir, rpmFile, body)
+		put(t, dir, noarchFile, body)
+		m := manifest{
+			Schema: 1, AppID: "docker", Version: "26.1.4", OS: "centos", OSVersion: "7", Arch: "arm64",
+			Source: "docker-official-and-centos7-vault",
+			Files:  []fileRecord{record(noarchFile, body), record(rpmFile, body)},
+		}
+		digest := saveManifest(t, dir, m)
+		if _, err := s.inspect(ctx, dir); err != nil {
+			t.Fatalf("docker centos7 arm64 should be allowed: %v", err)
+		}
+		if _, err := s.importResource(ctx, dir, digest); err != nil {
+			t.Fatalf("docker centos7 arm64 import failed: %v", err)
+		}
+		if b, err := s.Resolve(ctx, "docker", "26.1.4", "centos", "7", "aarch64", digest); err != nil || b.ID != digest {
+			t.Fatalf("docker centos7 arm64 resolve failed: %+v %v", b, err)
+		}
+
+		// Wrong arch RPM inside centos 7 arm64 bundle must fail.
+		badArchDir := t.TempDir()
+		const amdRpm = "docker-ce-26.1.4-1.el7.x86_64.rpm"
+		put(t, badArchDir, amdRpm, body)
+		mBadArch := m
+		mBadArch.Files = []fileRecord{record(amdRpm, body)}
+		saveManifest(t, badArchDir, mBadArch)
+		_, err := s.inspect(ctx, badArchDir)
+		faultIs(t, err, "RESOURCE_MISMATCH")
+
+		// Legacy system-package app (mariadb) must remain blocked on centos 7 arm64.
+		legacyDir := t.TempDir()
+		const mariaRpm = "MariaDB-server-11.4.7-1.el7.aarch64.rpm"
+		put(t, legacyDir, mariaRpm, body)
+		mLegacy := manifest{
+			Schema: 1, AppID: "mariadb", Version: "11.4.7", OS: "centos", OSVersion: "7", Arch: "arm64",
+			Source: "legacy-check",
+			Files:  []fileRecord{record(mariaRpm, body)},
+		}
+		saveManifest(t, legacyDir, mLegacy)
+		_, err = s.inspect(ctx, legacyDir)
+		faultIs(t, err, "RESOURCE_MISMATCH")
+	})
 }

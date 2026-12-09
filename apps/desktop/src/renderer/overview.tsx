@@ -55,6 +55,7 @@ export function HostRoute({ host, status, ready, loading, preview, onAdd, onEdit
 const categoryNames: Record<string, string> = {
   database: '数据库', cache: '缓存', web: 'Web 服务', proxy: '代理与网关', search: '搜索',
   messaging: '消息队列', message: '消息队列', discovery: '服务发现', runtime: '运行时', middleware: '中间件',
+  container: '容器',
 };
 const categoryName = (category: string) => categoryNames[category.toLowerCase()] ?? (category || '未分类');
 const isJdk = (app: AppEntry) => app.family?.toLowerCase() === 'jdk' || /^jdk(?:[\d_-]|$)/i.test(app.id);
