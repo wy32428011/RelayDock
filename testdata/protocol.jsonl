@@ -3,3 +3,6 @@
 {"v":1,"type":"response","id":"bad-1","ok":false,"error":{"code":"BAD_PARAMS","message":"参数格式不符","retryable":false}}
 {"v":1,"type":"event","topic":"task.progress","taskId":"example","seq":1,"data":{"stage":"detecting","percent":40}}
 {"v":1,"type":"event","topic":"terminal.output","sessionId":"example-term","data":{"bytesB64":"5rWL6K+VCg=="}}
+{"v":1,"type":"request","id":"img-1","method":"image.build","params":{"requestKey":"req-img-1","sourceToken":"sample","outputToken":"sample-out","confirmed":true,"spec":{"projectKind":"java-jar","imageName":"demo/app","imageTag":"1.0.0","targetArch":"amd64","engineMode":"local","archiveFormat":"tar.gz"}}}
+{"v":1,"type":"event","topic":"image.task.progress","taskId":"img-task-1","seq":2,"data":{"stage":"building","percent":55}}
+{"v":1,"type":"event","topic":"image.task.state","taskId":"img-task-1","seq":3,"data":{"id":"img-task-1","kind":"build","state":"succeeded","stage":"succeeded","percent":100}}

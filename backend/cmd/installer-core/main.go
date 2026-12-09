@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"remoteinstaller.local/core/internal/assets"
+	"remoteinstaller.local/core/internal/imagebuild"
 	"remoteinstaller.local/core/internal/operations"
 	"remoteinstaller.local/core/internal/remote"
 	"remoteinstaller.local/core/internal/rpc"
@@ -55,15 +56,22 @@ func run() error {
 		return fmt.Errorf("无法初始化任务队列")
 	}
 	defer ops.Close()
+	img, err := imagebuild.New(st, rem, st.Dir, srv.Emit)
+	if err != nil {
+		return fmt.Errorf("无法初始化镜像打包服务")
+	}
+	defer img.Close()
 	go func() { <-ctx.Done(); _ = os.Stdin.Close() }()
 	return srv.Serve(ctx, os.Stdin, func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 		switch {
 		case method == "hello":
-			return map[string]any{"selected": rpc.Version, "version": version, "platform": runtime.GOOS, "arch": runtime.GOARCH, "capabilities": []string{"host.probe", "operation.detect", "operation.install", "operation.uninstall", "resources", "terminal", "files", "migration"}}, nil
+			return map[string]any{"selected": rpc.Version, "version": version, "platform": runtime.GOOS, "arch": runtime.GOARCH, "capabilities": []string{"host.probe", "operation.detect", "operation.install", "operation.uninstall", "resources", "terminal", "files", "migration", "image.build", "image.deploy"}}, nil
 		case method == "catalog.list" || strings.HasPrefix(method, "resource."):
 			return as.Handle(ctx, method, raw)
 		case strings.HasPrefix(method, "operation."):
 			return ops.Handle(ctx, method, raw)
+		case strings.HasPrefix(method, "image."):
+			return img.Handle(ctx, method, raw)
 		case method == "host.probe" || method == "host.save" || method == "custom.run" || strings.HasPrefix(method, "terminal.") || strings.HasPrefix(method, "files."):
 			return rem.Handle(ctx, method, raw)
 		case method == "host.list" || method == "host.delete" || strings.HasPrefix(method, "custom.") || strings.HasPrefix(method, "settings.") || strings.HasPrefix(method, "migration."):

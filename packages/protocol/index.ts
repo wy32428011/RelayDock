@@ -77,6 +77,132 @@ export interface UpdateState {
   canInstall: boolean;
   message: string;
 }
+export type ImageProjectKind =
+  | 'java-jar'
+  | 'java-war'
+  | 'java-source'
+  | 'go-source'
+  | 'go-binary'
+  | 'node-backend'
+  | 'python-backend'
+  | 'frontend-static'
+  | 'frontend-source'
+  | 'custom-dockerfile';
+export type ImageTargetArch = 'amd64' | 'arm64';
+export type ImageEngineMode = 'local' | 'remote';
+export type ImageArchiveFormat = 'tar.gz' | 'tar';
+export type ImageTaskKind = 'build' | 'deploy';
+export interface ImageEngineStatus {
+  available: boolean;
+  mode: ImageEngineMode;
+  hostId?: string;
+  clientVersion?: string;
+  serverVersion?: string;
+  daemonOS?: string;
+  daemonArch?: string;
+  buildxAvailable: boolean;
+  supportedPlatforms: string[];
+  canUseSudo?: boolean;
+  diskFreeMiB?: number;
+  message: string;
+}
+export interface ImageEnvEntry {
+  key: string;
+  value: string;
+}
+export interface ImageBuildSpec {
+  projectKind: ImageProjectKind;
+  imageName: string;
+  imageTag: string;
+  targetArch: ImageTargetArch;
+  engineMode: ImageEngineMode;
+  remoteHostId?: string;
+  archiveFormat: ImageArchiveFormat;
+  keepRemoteImage?: boolean;
+  baseImage?: string;
+  builderImage?: string;
+  port?: number;
+  workDir?: string;
+  timezone?: string;
+  javaOpts?: string;
+  catalinaOpts?: string;
+  warContextPath?: string;
+  javaBuildTool?: 'maven' | 'gradle';
+  javaPackaging?: 'jar' | 'war';
+  buildCommand?: string;
+  artifactPattern?: string;
+  goMainPath?: string;
+  goCgoEnabled?: boolean;
+  goProxy?: string;
+  packageManager?: 'npm' | 'pnpm' | 'yarn';
+  startCommand?: string;
+  startArgs?: string;
+  pythonDepsFile?: string;
+  pipIndexUrl?: string;
+  npmRegistry?: string;
+  frontendOutputDir?: string;
+  spaFallback?: boolean;
+  enableGzip?: boolean;
+  dockerfilePath?: string;
+  dockerfileTarget?: string;
+  env?: ImageEnvEntry[];
+}
+export interface ImageSourceInspection {
+  sourceName: string;
+  isDirectory: boolean;
+  detectedKind: ImageProjectKind;
+  candidateKinds: ImageProjectKind[];
+  hasDockerfile: boolean;
+  dockerfilePath?: string;
+  detectedArch?: string;
+  detectedRuntime?: string;
+  detectedEntrypoints?: string[];
+  fileCount: number;
+  estimatedBytes: number;
+  suggestedSpec: ImageBuildSpec;
+  warnings: string[];
+}
+export interface ImageBuildPreview {
+  dockerfile: string;
+  dockerignore: string;
+  nginxConf?: string;
+  dockerRun: string;
+  dockerStop: string;
+  dockerStatus: string;
+  dockerCompose: string;
+  customAppDraft: CustomApp;
+  warnings: string[];
+}
+export interface ImageTask {
+  id: string;
+  kind: ImageTaskKind;
+  state: TaskState;
+  stage: string;
+  percent: number;
+  message: string;
+  createdAt: string;
+  updatedAt: string;
+  seq: number;
+  imageRef: string;
+  targetArch: ImageTargetArch;
+  engineMode: ImageEngineMode;
+  hostId?: string;
+  sourceName?: string;
+  outputName?: string;
+  outputBytes?: number;
+  outputSha256?: string;
+  imageId?: string;
+  archiveFormat?: ImageArchiveFormat;
+  spec?: ImageBuildSpec;
+}
+export interface ImageBuildProfile {
+  id: string;
+  name: string;
+  description: string;
+  lastSourceName: string;
+  spec: ImageBuildSpec;
+  updatedAt?: string;
+}
 export interface CoreEvent {
   v: 1; type: 'event'; topic: string; taskId?: string; sessionId?: string; seq?: number; data: unknown;
 }
@@ -84,7 +210,10 @@ export type Empty = Record<string, never>;
 type HostPath = {hostId: string; path: string};
 export interface ElectronMethods {
   'core.status': [Empty, {ready: boolean; version?: string; platform: string; arch: string; detail?: string}];
-  'dialog.pick': [{purpose: 'key'|'upload'|'uploadDirectory'|'download'|'resource'|'migration'|'export'}, {token: string; name: string}|null];
+  'dialog.pick': [{
+    purpose: 'key'|'upload'|'uploadDirectory'|'download'|'resource'|'migration'|'export'|'imageSourceFile'|'imageSourceDirectory'|'imageExport'|'imageArchive';
+    defaultName?: string;
+  }, {token: string; name: string}|null];
   'dialog.export': [{token: string; text: string}, {ok: boolean}];
   'clipboard.readFiles': [Empty, {token: string; name: string; directory: boolean}[]];
   'update.status': [Empty, UpdateState];
@@ -129,6 +258,18 @@ export interface CoreMethods {
   'custom.save': [CustomApp, CustomApp];
   'custom.delete': [{id: string}, {ok: boolean}];
   'custom.run': [{hostId: string; appId: string; action: 'start'|'stop'|'restart'|'status'|'upload'|'uploadFrontend'|'uploadAndStart'; token?: string; confirmed: boolean}, {output: string}];
+  'image.engine.probe': [{mode: ImageEngineMode; hostId?: string}, ImageEngineStatus];
+  'image.inspect': [{sourceToken: string}, ImageSourceInspection];
+  'image.preview': [{spec: ImageBuildSpec; sourceToken?: string}, ImageBuildPreview];
+  'image.build': [{requestKey: string; spec: ImageBuildSpec; sourceToken: string; outputToken: string; confirmed: boolean}, {taskId: string}];
+  'image.deploy': [{requestKey: string; hostId: string; taskId?: string; archiveToken?: string; confirmed: boolean}, {taskId: string}];
+  'image.task.list': [{limit?: number; offset?: number; kind?: ImageTaskKind; state?: TaskState}, ImageTask[]];
+  'image.task.get': [{taskId: string; afterSeq?: number}, {task: ImageTask; logs: TaskLog[]; truncated?: boolean}];
+  'image.task.cancel': [{taskId: string}, {ok: boolean}];
+  'image.task.clearLogs': [{taskId: string}, {ok: boolean}];
+  'image.profile.list': [Empty, ImageBuildProfile[]];
+  'image.profile.save': [ImageBuildProfile, ImageBuildProfile];
+  'image.profile.delete': [{id: string}, {ok: boolean}];
   'settings.get': [Empty, Settings];
   'settings.save': [Settings & {repositoryToken?: string; proxyPassword?: string}, Settings];
   'settings.updateCheck': [Empty, {current: string; latest?: string; available: boolean; message: string}];
@@ -143,6 +284,9 @@ export const coreMethods = [
   'terminal.open','terminal.input','terminal.resize','terminal.close',
   'files.list','files.read','files.write','files.mkdir','files.rename','files.delete','files.upload','files.download','files.transfer','files.archive','files.extract','files.chmod',
   'custom.list','custom.save','custom.delete','custom.run',
+  'image.engine.probe','image.inspect','image.preview','image.build','image.deploy',
+  'image.task.list','image.task.get','image.task.cancel','image.task.clearLogs',
+  'image.profile.list','image.profile.save','image.profile.delete',
   'settings.get','settings.save','settings.updateCheck','migration.preview','migration.apply','migration.history',
 ] as const satisfies readonly (keyof CoreMethods)[];
 export type Methods = CoreMethods & ElectronMethods;

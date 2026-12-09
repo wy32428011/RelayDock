@@ -24,8 +24,8 @@ interface Grant extends Selection {
   expiresAt: number;
 }
 
-const writes = (purpose: Purpose) => purpose === 'export' || purpose === 'download';
-const directory = (purpose: Purpose) => purpose === 'uploadDirectory' || purpose === 'resource';
+const writes = (purpose: Purpose) => purpose === 'export' || purpose === 'download' || purpose === 'imageExport';
+const directory = (purpose: Purpose) => purpose === 'uploadDirectory' || purpose === 'resource' || purpose === 'imageSourceDirectory';
 const tokenFault = () => new BridgeError('DIALOG_TOKEN_INVALID', '文件授权已失效或不适用于此操作，请重新选择。');
 const fileChanged = () => new BridgeError('LOCAL_PATH_CHANGED', '所选文件或目录已变化，请重新选择。');
 
@@ -130,6 +130,32 @@ export class FileGrants {
         }
         if (params.token !== undefined) throw tokenFault();
         break;
+      case 'image.inspect': {
+        const source = await this.take(params.sourceToken, scope, ['imageSourceFile', 'imageSourceDirectory'], false);
+        return { ...params, sourceToken: source.file };
+      }
+      case 'image.preview': {
+        if (params.sourceToken !== undefined) {
+          const source = await this.take(params.sourceToken, scope, ['imageSourceFile', 'imageSourceDirectory'], false);
+          return { ...params, sourceToken: source.file };
+        }
+        break;
+      }
+      case 'image.build': {
+        const source = await this.take(params.sourceToken, scope, ['imageSourceFile', 'imageSourceDirectory'], false);
+        const output = await this.take(params.outputToken, scope, ['imageExport'], false);
+        // Consume both grants only after both validations succeed.
+        this.grants.delete(params.sourceToken as string);
+        this.grants.delete(params.outputToken as string);
+        return { ...params, sourceToken: source.file, outputToken: output.file };
+      }
+      case 'image.deploy': {
+        if (params.archiveToken !== undefined) {
+          const archive = await this.take(params.archiveToken, scope, ['imageArchive'], true);
+          return { ...params, archiveToken: archive.file };
+        }
+        break;
+      }
     }
     return params;
   }

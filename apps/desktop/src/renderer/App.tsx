@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Archive, CircleAlert, CircleCheck, Clock3, CodeXml, Download, Files, LayoutPanelTop, ListTodo, MoonStar,
-  RefreshCw, Server, Settings2, Sun, Terminal, Workflow,
+  Package, RefreshCw, Server, Settings2, Sun, Terminal, Workflow,
 } from 'lucide-react';
 import { VERSION } from '@relaydock/protocol';
 import type { AppEntry, Bridge, Host, Task, Theme, UpdateState } from '@relaydock/protocol';
@@ -23,6 +23,7 @@ const workPages = [
   { id: 'deploy', label: '自定义部署', icon: Workflow },
 ] as const;
 const toolPages = [
+  { id: 'images', label: '镜像打包', icon: Package },
   { id: 'resources', label: '离线资源', icon: Archive },
   { id: 'history', label: '任务历史', icon: Clock3 },
   { id: 'settings', label: '设置', icon: Settings2 },
@@ -300,6 +301,7 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
               {remotePane && !terminalMode && targetRestriction && <Notice tone="warn">{targetRestriction}。<button className="rd-button text-button" onClick={() => { if (host) setHostAction({ kind: 'edit', host }); }}>编辑 / 测试主机</button></Notice>}
               <WorkspacePane pane={page} api={api} host={remotePane && !terminalMode && targetRestriction ? undefined : host}
                 hosts={hosts} terminalOpenRequest={terminalRequest} onSelectHost={setSelectedId}
+                onOpenDeploy={() => navigate('deploy')}
                 tasks={feed.tasks} catalog={catalog} onTheme={setTheme}
                 onImport={() => setDataRevision((value) => value + 1)} />
             </> : <section className="pane-unavailable"><h2>{pageLabel}</h2><EmptyState icon={<CircleAlert size={22} />} title={statusLabel}>{offlineText}</EmptyState></section>}

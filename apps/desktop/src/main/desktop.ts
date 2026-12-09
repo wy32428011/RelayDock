@@ -123,7 +123,7 @@ function trustedContext(event: IpcMainInvokeEvent): WindowContext | undefined {
   return undefined;
 }
 
-const openOptions: Record<Exclude<Purpose, 'download' | 'export'>, OpenDialogOptions> = {
+const openOptions: Record<Exclude<Purpose, 'download' | 'export' | 'imageExport'>, OpenDialogOptions> = {
   key: { title: '选择 SSH 私钥', buttonLabel: '选择私钥', properties: ['openFile', 'showHiddenFiles'] },
   upload: { title: '选择上传文件', buttonLabel: '选择文件', properties: ['openFile'] },
   uploadDirectory: { title: '选择上传文件夹', buttonLabel: '选择文件夹', properties: ['openDirectory'] },
@@ -131,21 +131,38 @@ const openOptions: Record<Exclude<Purpose, 'download' | 'export'>, OpenDialogOpt
   migration: { title: '选择旧版数据库的只读快照', buttonLabel: '选择快照', properties: ['openFile'], filters: [
     { name: 'SQLite 快照', extensions: ['db', 'sqlite', 'sqlite3', 'bak'] }, { name: '所有文件', extensions: ['*'] },
   ] },
+  imageSourceFile: { title: '选择本地应用文件（.jar / .war / .go / 二进制）', buttonLabel: '选择文件', properties: ['openFile'], filters: [
+    { name: '应用文件', extensions: ['jar', 'war', 'go', 'py'] }, { name: '所有文件', extensions: ['*'] },
+  ] },
+  imageSourceDirectory: { title: '选择本地项目或产物目录', buttonLabel: '选择目录', properties: ['openDirectory'] },
+  imageArchive: { title: '选择本地 Docker 镜像包', buttonLabel: '选择镜像包', properties: ['openFile'], filters: [
+    { name: 'Docker 镜像归档', extensions: ['gz', 'tar', 'tgz'] }, { name: '所有文件', extensions: ['*'] },
+  ] },
 };
 
-async function pick(context: WindowContext, purpose: Purpose, stillAllowed: () => boolean): Promise<{ token: string; name: string } | null> {
+async function pick(
+  context: WindowContext,
+  purpose: Purpose,
+  stillAllowed: () => boolean,
+  defaultName?: string,
+): Promise<{ token: string; name: string } | null> {
   if (context.picking) throw new BridgeError('DIALOG_BUSY', '请先关闭其他文件选择窗口。', true);
   context.picking = true;
   const scope = context.scope;
   try {
     let path: string | undefined;
-    if (purpose === 'download' || purpose === 'export') {
+    if (purpose === 'download' || purpose === 'export' || purpose === 'imageExport') {
       const exporting = purpose === 'export';
+      const imageExporting = purpose === 'imageExport';
       const result = await dialog.showSaveDialog(context.window, {
-        title: exporting ? '选择导出位置' : '保存远端文件',
-        buttonLabel: exporting ? '导出' : '保存',
-        defaultPath: exporting ? 'RelayDock.log' : '远端文件',
-        ...(exporting ? { filters: [{ name: '日志和文本', extensions: ['log', 'txt'] }, { name: '所有文件', extensions: ['*'] }] } : {}),
+        title: imageExporting ? '选择 Docker 镜像包导出位置' : exporting ? '选择导出位置' : '保存远端文件',
+        buttonLabel: imageExporting ? '导出镜像包' : exporting ? '导出' : '保存',
+        defaultPath: imageExporting ? (defaultName || 'app-image.tar.gz') : exporting ? (defaultName || 'RelayDock.log') : (defaultName || '远端文件'),
+        ...(imageExporting
+          ? { filters: [{ name: 'Docker 镜像包 (.tar.gz / .tar)', extensions: ['tar.gz', 'gz', 'tar'] }, { name: '所有文件', extensions: ['*'] }] }
+          : exporting
+            ? { filters: [{ name: '日志和文本', extensions: ['log', 'txt', 'yml', 'yaml'] }, { name: '所有文件', extensions: ['*'] }] }
+            : {}),
       });
       if (!result.canceled) path = result.filePath;
     } else {
@@ -230,7 +247,8 @@ function registerCalls(): void {
       const scope = context.scope;
       const stillAllowed = () => !quitting && context.scope === scope && trustedContext(event) === context;
       if (method === 'dialog.pick') {
-        return { ok: true, result: await pick(context, input.purpose as Purpose, stillAllowed) };
+        const defaultName = typeof input.defaultName === 'string' ? input.defaultName : undefined;
+        return { ok: true, result: await pick(context, input.purpose as Purpose, stillAllowed, defaultName) };
       }
       if (method === 'dialog.export') {
         const text = input.text as string;
@@ -256,9 +274,17 @@ async function quitWarning(): Promise<string | undefined> {
   if (!core.status.ready) return coreWasReady ? '无法确认是否仍有任务。' : undefined;
   if (core.hasPendingRequests) return '本地核心仍在处理请求。';
   try {
-    const lists = await Promise.all(activeStates.map(state => core.call('operation.list', { state, limit: 1 }, 1500)));
-    if (lists.some(list => !Array.isArray(list))) return '无法确认是否仍有任务。';
-    return lists.some(list => list.length > 0) ? '仍有任务在等待或运行。' : undefined;
+    const [opLists, imgLists] = await Promise.all([
+      Promise.all(activeStates.map(state => core.call('operation.list', { state, limit: 1 }, 1500))),
+      Promise.all(activeStates.map(state => core.call('image.task.list', { state, limit: 1 }, 1500))),
+    ]);
+    if (opLists.some(list => !Array.isArray(list)) || imgLists.some(list => !Array.isArray(list))) return '无法确认是否仍有任务。';
+    const hasOps = opLists.some(list => list.length > 0);
+    const hasImgs = imgLists.some(list => list.length > 0);
+    if (hasOps && hasImgs) return '仍有部署与镜像打包任务在等待或运行。';
+    if (hasImgs) return '仍有镜像打包或分发任务在等待或运行。';
+    if (hasOps) return '仍有任务在等待或运行。';
+    return undefined;
   } catch {
     return '无法确认是否仍有任务。';
   }

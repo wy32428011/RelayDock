@@ -52,10 +52,25 @@ const messages: Readonly<Record<string, string>> = {
   UNSUPPORTED_PLATFORM: '尚不支持选定的远端系统或架构。',
   VERSION_MISMATCH: '桌面应用与本地核心不兼容，请使用同一版本的安装包。',
   VERSION_UNSUPPORTED: '应用目录不包含选定的版本。',
+  DOCKER_UNAVAILABLE: '未检测到可用的 Docker 引擎或服务未启动，请启动本机 Docker 或切换为远端 SSH Docker 主机。',
+  DOCKER_PERMISSION_DENIED: '当前账号缺少访问 Docker 守护进程的权限，请检查用户组或无密码 sudo 权限。',
+  ARCH_BUILD_UNSUPPORTED: '当前构建引擎不支持所选目标架构（ARM64 不会自动回退 x64），请启用 Buildx 跨平台构建或切换同架构构建机。',
+  ARCH_MISMATCH: '镜像包架构与目标主机架构不匹配（ARM64 绝不回退 x64），请改选同架构镜像或重新构建。',
+  BINARY_PLATFORM_INVALID: '所选文件不是匹配目标架构的 Linux ELF 可执行文件，请改选源码目录或提供对应架构的 Linux 二进制。',
+  IMAGE_SOURCE_UNSUPPORTED: '所选本地文件或目录不受支持、体积超限或包含不安全符号链接，请检查后重新选择。',
+  IMAGE_ARCHIVE_INVALID: '所选文件不是有效的 Docker 镜像归档（.tar / .tar.gz）或已发生变化，请重新核对。',
+  IMAGE_BUILD_FAILED: 'Docker 镜像构建或导出未完成，请查看任务日志排查原因。',
+  IMAGE_DEPLOY_FAILED: '镜像包分发或远端导入未完成，请查看任务日志并复查远端镜像列表。',
+  IMAGE_PROFILE_CONFLICT: '已存在同名的镜像构建方案，请更换名称。',
+  IMAGE_PROFILE_NOT_FOUND: '找不到该镜像构建方案，请刷新列表。',
+  IMAGE_TASK_NOT_FOUND: '找不到该镜像任务记录，请刷新列表。',
+  REQUEST_CONFLICT: '请求标识冲突或已用于另一项任务，请重新提交。',
 };
 
 function safeMessage(code: string): string {
   if (Object.hasOwn(messages, code)) return messages[code];
+  if (code.startsWith('IMAGE_')) return '镜像打包或分发操作未完成，请检查输入参数、构建环境与任务日志。';
+  if (code.startsWith('DOCKER_')) return 'Docker 引擎操作未完成，请检查本机或远端 Docker 状态与权限。';
   if (code.startsWith('RESOURCE_')) return '无法使用选定的离线资源，请检查格式、完整性和适用平台。';
   if (code.startsWith('MIGRATION_')) return '无法完成迁移，请检查快照一致性、访问权限和预览结果。';
   if (code.startsWith('SSH_')) return 'SSH 操作未完成，请检查地址、凭据和连接状态。';

@@ -3,6 +3,7 @@ import type { AppEntry, Bridge, Host, Task, Theme } from '@relaydock/protocol';
 import { DeployWorkspace } from './deploy-workspace';
 import { FileWorkspace } from './file-workspace';
 import { HistoryWorkspace } from './history-workspace';
+import { ImageWorkspace } from './image-workspace';
 import { ResourceWorkspace } from './resource-workspace';
 import { SettingsWorkspace } from './settings-workspace';
 import { lazy, Suspense } from 'react';
@@ -14,12 +15,13 @@ import type { TerminalOpenRequest } from './terminal';
 const TerminalPane = lazy(() => import('./terminal').then(module => ({ default: module.TerminalPane })));
 
 export interface WorkspacePaneProps {
-  pane: 'terminal' | 'files' | 'scripts' | 'resources' | 'history' | 'deploy' | 'settings';
+  pane: 'terminal' | 'files' | 'scripts' | 'images' | 'resources' | 'history' | 'deploy' | 'settings';
   api: Bridge;
   host?: Host;
   hosts?: Host[];
   terminalOpenRequest?: TerminalOpenRequest;
   onSelectHost?: (id: string) => void;
+  onOpenDeploy?: () => void;
   tasks: Task[];
   catalog: AppEntry[];
   onTheme: (theme: Theme) => void;
@@ -32,7 +34,7 @@ const remotePanes = {
   scripts: { title: '脚本与配置', icon: FileCode2 },
 };
 
-export function WorkspacePane({ pane, api, host, hosts, terminalOpenRequest, onSelectHost, tasks, catalog, onTheme, onImport }: WorkspacePaneProps) {
+export function WorkspacePane({ pane, api, host, hosts, terminalOpenRequest, onSelectHost, onOpenDeploy, tasks, catalog, onTheme, onImport }: WorkspacePaneProps) {
   // Re-key remote state even when an existing host is edited in place.
   const hostScope = host ? JSON.stringify([host.id, host.address, host.port, host.username, host.auth, host.fingerprint, host.credentialReady]) : '';
   if ((pane === 'files' || pane === 'scripts') && !canConnect(host)) {
@@ -47,6 +49,7 @@ export function WorkspacePane({ pane, api, host, hosts, terminalOpenRequest, onS
       <TerminalPane api={api} host={host} hosts={hosts} openRequest={terminalOpenRequest} onSelectHost={onSelectHost} />
     </Suspense>}
     {(pane === 'files' || pane === 'scripts') && canConnect(host) && <FileWorkspace key={`${pane}:${hostScope}`} api={api} host={host} mode={pane} />}
+    {pane === 'images' && <ImageWorkspace api={api} hosts={hosts ?? []} onOpenDeploy={onOpenDeploy} />}
     {pane === 'resources' && <ResourceWorkspace api={api} host={host} catalog={catalog} />}
     {pane === 'history' && <HistoryWorkspace api={api} host={host} tasks={tasks} catalog={catalog} />}
     {pane === 'deploy' && <DeployWorkspace key={hostScope} api={api} host={host} />}

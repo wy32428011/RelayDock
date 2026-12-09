@@ -4,6 +4,24 @@
 
 ---
 
+## v0.1.11（2026-12-09）
+
+### 变更内容：新增本地应用「镜像打包」功能（双引擎构建、多架构校验与远端一键分发）
+
+1. **新增跨进程 IPC 镜像协议契约与 Electron 安全授权边界**
+   - 在 `packages/protocol/index.ts` 新增 `image.engine.probe`、`image.inspect`、`image.preview`、`image.build`、`image.deploy`、`image.task.*`、`image.profile.*` 等 12 个受控方法及 `imageSourceFile` / `imageSourceDirectory` / `imageExport` / `imageArchive` 选择器用途，并同步补充共享契约夹具与测试（`testdata/protocol.jsonl`、`rpc_test.go`、`boundary.test.ts`）。
+   - 在 Electron 主进程（`validation.ts`、`file-grants.ts`、`desktop.ts`、`faults.ts`）补齐参数防注入校验、不透明文件授权令牌翻译、应用退出前活跃镜像任务拦截提示与安全错误码脱敏映射。
+2. **新增 Go 核心 `imagebuild` 业务域（10 类项目识别、双构建引擎与多架构强校验）**
+   - 在 `backend/internal/imagebuild/` 实现 `.jar`、`.war`、Java Maven/Gradle 源码、`.go`/Go 模块、已编译 Linux ELF 二进制、Node.js 后端、Python 后端、前端 `dist` 静态产物、前端源码（Vue/React/Vite）及已有 `Dockerfile` 项目的自动探测与模板生成（含 `Dockerfile`、`.dockerignore`、`nginx.conf`、`docker run` / `docker-compose.yml` 与「自定义部署」预填草稿）。
+   - 实现「本机 Docker / Buildx」与「远端 SSH Docker 主机」双构建引擎，严格校验 `linux/amd64` / `linux/arm64` 目标架构（ARM64 绝不回退 x64），支持隔离上下文流式打包、`.tar`/`.tar.gz` 原子导出与 `SHA-256` 校验、SQLite 持久化方案与任务历史、实时日志脱敏及重启中断恢复。
+   - 实现远端一键分发管线（本地镜像包架构与完整性核验 → SFTP 流式上传 → `docker load -i` → `docker image inspect` 独立复查 → 清理远端临时目录），并接入 `installer-core/main.go` 与全套单元测试及真实 Go stdio 冒烟测试。
+3. **新增「镜像打包」全局工作区页面与「自定义部署」联动**
+   - 在左侧「全局工具」新增独立「镜像打包」工作区（`App.tsx`、`widgets/index.tsx`、`image-workspace.tsx`、`image-spec-form.tsx`、`image-tasks-panel.tsx`），提供来源自动识别、引擎探测、动态项目参数配置、生成文件预览、实时任务日志、架构受控多机分发、构建方案复用以及一键填入「自定义部署」能力，并补齐前端组件与桌面冒烟测试。
+4. **同步升级版本号至 `0.1.11`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 版本号为 `0.1.11`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.10（2026-12-09）
 
 ### 变更内容：新增 Docker CE 26.1.4 多平台离线安装支持与完整离线依赖包

@@ -133,3 +133,77 @@ test('file grants expire, bind to a document and purpose, and exports never use 
   grants.revoke(scope);
   await assert.rejects(grants.translate('files.download', { token: download.token }, scope), code('DIALOG_TOKEN_INVALID'));
 }));
+
+test('image builder validation and FileGrants enforce token scope, reuse, and strict parameter shapes', () => fixture(async root => {
+  assert.equal(isMethod('image.engine.probe'), true);
+  assert.equal(isMethod('image.inspect'), true);
+  assert.equal(isMethod('image.preview'), true);
+  assert.equal(isMethod('image.build'), true);
+  assert.equal(isMethod('image.deploy'), true);
+  assert.equal(isMethod('image.task.list'), true);
+  assert.equal(isMethod('image.profile.save'), true);
+
+  assert.doesNotThrow(() => validate('dialog.pick', { purpose: 'imageExport', defaultName: 'demo-1.0.0-arm64.tar.gz' }));
+  assert.throws(() => validate('dialog.pick', { purpose: 'imageExport', defaultName: '../escape.tar.gz' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.pick', { purpose: 'imageExport', defaultName: 'a/b.tar.gz' }), code('BAD_PARAMS'));
+  assert.doesNotThrow(() => validate('image.engine.probe', { mode: 'local' }));
+  assert.throws(() => validate('image.engine.probe', { mode: 'local', hostId: 'h1' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.engine.probe', { mode: 'remote' }), code('BAD_PARAMS'));
+  assert.doesNotThrow(() => validate('image.engine.probe', { mode: 'remote', hostId: 'h1' }));
+  assert.throws(() => validate('image.deploy', { requestKey: 'r1', hostId: 'h1', confirmed: true }), code('BAD_PARAMS'));
+  assert.doesNotThrow(() => validate('image.deploy', { requestKey: 'r1', hostId: 'h1', taskId: 't1', confirmed: true }));
+
+  const jar = join(root, 'demo.jar');
+  const archive = join(root, 'existing.tar.gz');
+  const exportPath = join(root, 'out-arm64.tar.gz');
+  await Promise.all([writeFile(jar, 'jar-bytes'), writeFile(archive, 'tar-bytes')]);
+
+  const scope = {};
+  const grants = new FileGrants(() => 0);
+  const srcGrant = await grants.issue(scope, 'imageSourceFile', jar);
+  const outGrant = await grants.issue(scope, 'imageExport', exportPath);
+  const arcGrant = await grants.issue(scope, 'imageArchive', archive);
+
+  const spec = {
+    projectKind: 'java-jar' as const,
+    imageName: 'demo/app',
+    imageTag: '1.0.0',
+    targetArch: 'arm64' as const,
+    engineMode: 'local' as const,
+    archiveFormat: 'tar.gz' as const,
+  };
+  assert.doesNotThrow(() => validate('image.build', {
+    requestKey: 'req-1', spec, sourceToken: srcGrant.token, outputToken: outGrant.token, confirmed: true,
+  }));
+  assert.throws(() => validate('image.deploy', {
+    requestKey: 'req-2', hostId: 'h1', taskId: 't1', archiveToken: arcGrant.token, confirmed: true,
+  }), code('BAD_PARAMS'));
+
+  // image.inspect and image.preview do not consume sourceToken.
+  assert.deepEqual(await grants.translate('image.inspect', { sourceToken: srcGrant.token }, scope), { sourceToken: jar });
+  assert.deepEqual(await grants.translate('image.preview', { spec, sourceToken: srcGrant.token }, scope), { spec, sourceToken: jar });
+
+  // Wrong purpose rejected for image.build outputToken; sourceToken remains intact when outputToken fails.
+  await assert.rejects(
+    grants.translate('image.build', { requestKey: 'req-1', spec, sourceToken: srcGrant.token, outputToken: arcGrant.token, confirmed: true }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // Valid image.build consumes both tokens.
+  assert.deepEqual(
+    await grants.translate('image.build', { requestKey: 'req-1', spec, sourceToken: srcGrant.token, outputToken: outGrant.token, confirmed: true }, scope),
+    { requestKey: 'req-1', spec, sourceToken: jar, outputToken: exportPath, confirmed: true },
+  );
+  await assert.rejects(grants.translate('image.inspect', { sourceToken: srcGrant.token }, scope), code('DIALOG_TOKEN_INVALID'));
+
+  // image.deploy consumes archiveToken.
+  assert.deepEqual(
+    await grants.translate('image.deploy', { requestKey: 'req-3', hostId: 'h1', archiveToken: arcGrant.token, confirmed: true }, scope),
+    { requestKey: 'req-3', hostId: 'h1', archiveToken: archive, confirmed: true },
+  );
+  await assert.rejects(
+    grants.translate('image.deploy', { requestKey: 'req-4', hostId: 'h1', archiveToken: arcGrant.token, confirmed: true }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+}));
+
