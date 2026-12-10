@@ -112,4 +112,7 @@
    - `mysql-*-ubuntu*-arm64`、`mysql-5.7.44-ubuntu*`：MySQL 官方未提供 Ubuntu ARM64 8.0.35 / Ubuntu 22.04+ 5.7.44 离线包。
    - `rabbitmq-*-centos7-amd64`：CentOS 7 系统包源已 EOL，缺少 Erlang 25/26 + RabbitMQ 3.11/3.12 的 CentOS 7 离线 RPM 依赖闭包。
    - **CentOS 7 ARM64 系统包**：`backend/internal/assets/manifest.go` 与 `scripts/import-legacy-resources.mjs` 对旧版六类系统包（MySQL/MariaDB/Redis/Nginx/RabbitMQ/Mosquitto）保持 CentOS 7 ARM64 禁止规则；归档型应用（JDK 8/11/17、Consul、Traefik、Elasticsearch）以及已验证完整 28 RPM 依赖闭环的 **Docker CE `26.1.4`** 均已提供 CentOS 7 ARM64 离线包。
-5. **如何使用**：在 RelayDock 桌面端的资源管理中，选择 `C:\projects\远程安装应用升级版\offline-resources\<目标包目录>` 进行导入（主进程会调用 `resource.inspect` / `resource.import` 校验并写入本地缓存），随后即可在无外网环境下执行远端安装。
+5. **如何使用与发布独立下载链接**：
+   - **有网在线下载与更新**：在 RelayDock 桌面端「离线资源」页点击「获取在线资源目录」，可按应用、系统、架构或当前选中主机平台筛选并一键下载/更新到本地缓存（默认读取 GitHub Release `resources-v1` 索引，也可在「设置 → 离线资源索引地址」切换为自建静态 HTTP/OSS 源）；断网后直接用于离线安装。
+   - **独立直链与纯内网搬运**：可在「离线资源」页复制单包下载直链（或打开 `resources-v1` Release 的 `DOWNLOADS.md`）在有网机下载 `.zip`，拷入纯内网工作站后直接点击「导入资源压缩包」验签入库；亦保留原有「选择资源目录」导入 `offline-resources/<目标包目录>` 的方式。
+   - **本机打包与发布**：在持有实体离线包的开发机执行 `npm run resources:pack` 生成全部 `.zip`、`resources-index.json`、`SHA256SUMS.txt` 与 `DOWNLOADS.md`，执行 `npm run resources:publish` 增量上传到 `resources-v1`（强制 `--latest=false`，不触发客户端发布与 Gitee 同步）。

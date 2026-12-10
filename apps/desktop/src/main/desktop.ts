@@ -3,7 +3,7 @@ import type { IpcMainInvokeEvent, OpenDialogOptions, Session } from 'electron';
 import { lstatSync, mkdirSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { activeStates, MAX_FRAME } from '@relaydock/protocol';
+import { activeDownloadStates, activeStates, MAX_FRAME } from '@relaydock/protocol';
 import type { CoreEvent, CoreMethods, Result } from '@relaydock/protocol';
 import { CALL_CHANNEL, EVENT_CHANNEL } from '../preload/channels';
 import { readClipboardFilePaths } from './clipboard-files';
@@ -128,6 +128,9 @@ const openOptions: Record<Exclude<Purpose, 'download' | 'export' | 'imageExport'
   upload: { title: '选择上传文件', buttonLabel: '选择文件', properties: ['openFile'] },
   uploadDirectory: { title: '选择上传文件夹', buttonLabel: '选择文件夹', properties: ['openDirectory'] },
   resource: { title: '选择离线资源目录', buttonLabel: '选择目录', properties: ['openDirectory'] },
+  resourceArchive: { title: '选择离线资源压缩包（.zip / .tar.gz）', buttonLabel: '选择压缩包', properties: ['openFile'], filters: [
+    { name: '离线资源压缩包', extensions: ['zip', 'gz', 'tgz'] }, { name: '所有文件', extensions: ['*'] },
+  ] },
   migration: { title: '选择旧版数据库的只读快照', buttonLabel: '选择快照', properties: ['openFile'], filters: [
     { name: 'SQLite 快照', extensions: ['db', 'sqlite', 'sqlite3', 'bak'] }, { name: '所有文件', extensions: ['*'] },
   ] },
@@ -274,16 +277,23 @@ async function quitWarning(): Promise<string | undefined> {
   if (!core.status.ready) return coreWasReady ? '无法确认是否仍有任务。' : undefined;
   if (core.hasPendingRequests) return '本地核心仍在处理请求。';
   try {
-    const [opLists, imgLists] = await Promise.all([
+    const [opLists, imgLists, dlList] = await Promise.all([
       Promise.all(activeStates.map(state => core.call('operation.list', { state, limit: 1 }, 1500))),
       Promise.all(activeStates.map(state => core.call('image.task.list', { state, limit: 1 }, 1500))),
+      core.call('resource.download.list', {}, 1500),
     ]);
-    if (opLists.some(list => !Array.isArray(list)) || imgLists.some(list => !Array.isArray(list))) return '无法确认是否仍有任务。';
+    if (opLists.some(list => !Array.isArray(list)) || imgLists.some(list => !Array.isArray(list)) || !Array.isArray(dlList)) {
+      return '无法确认是否仍有任务。';
+    }
     const hasOps = opLists.some(list => list.length > 0);
     const hasImgs = imgLists.some(list => list.length > 0);
-    if (hasOps && hasImgs) return '仍有部署与镜像打包任务在等待或运行。';
-    if (hasImgs) return '仍有镜像打包或分发任务在等待或运行。';
-    if (hasOps) return '仍有任务在等待或运行。';
+    const hasDls = dlList.some(item => activeDownloadStates.includes(item.state));
+    const activeLabels = [
+      ...(hasOps ? ['部署'] : []),
+      ...(hasImgs ? ['镜像打包/分发'] : []),
+      ...(hasDls ? ['离线资源下载/校验'] : []),
+    ];
+    if (activeLabels.length > 0) return `仍有${activeLabels.join('与')}任务在等待或运行。`;
     return undefined;
   } catch {
     return '无法确认是否仍有任务。';

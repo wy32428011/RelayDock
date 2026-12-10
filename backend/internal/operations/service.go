@@ -467,6 +467,22 @@ func (s *Service) Close() {
 	s.wg.Wait()
 }
 
+// UsesResource reports whether any queued or running operation references the
+// specified offline resource digest.
+func (s *Service) UsesResource(digest string) bool {
+	if digest == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, j := range s.jobs {
+		if j != nil && active(j.task.State) && j.plan.bundle.Digest == digest {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) phase(j *job, state string, percent float64, message string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

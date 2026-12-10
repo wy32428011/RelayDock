@@ -4,6 +4,25 @@
 
 ---
 
+## v0.1.12（2026-12-10）
+
+### 变更内容：离线资源独立下载链接、应用内在线下载/更新、归档直导与缓存管理
+
+1. **新增独立离线资源静态索引规范与本机打包发布脚本**
+   - 新增 `scripts/publish-offline-resources.mjs` 及 `package.json` 快捷脚本（`resources:pack`、`resources:publish`），支持将本机 `offline-resources/` 各组件目录流式打包为确定性 `.zip` 归档（已压缩二进制使用无二次压缩 `STORE` 模式，文本索引使用 `DEFLATE` 模式），自动拦截未拉取实体的 Git LFS 指针与客户端版本号格式 `vX.Y.Z`。
+   - 生成机器可读的 `resources-index.json`（相对路径直链，零改写兼容 GitHub Release、OSS、Nginx 与内网静态镜像源）、`SHA256SUMS.txt` 与按应用分组的人工下载清单 `DOWNLOADS.md`，支持 `--filter` 增量打包与发布到独立 GitHub Release（默认 `resources-v1`，强制 `--latest=false`，不覆盖客户端 `Latest` 标签、不触发客户端构建与 Gitee 同步）。
+2. **扩展跨进程 IPC 协议与 Electron 主进程安全边界**
+   - 在 `packages/protocol/index.ts` 为 `Settings` 新增 `resourceIndexUrl` 字段，为 `dialog.pick` 新增 `resourceArchive` 用途，并新增 `resource.delete`、`resource.remote.list`、`resource.download.start`、`resource.download.list`、`resource.download.cancel`、`resource.download.clear` 共 6 个受控核心方法与下载进度/状态事件类型，同步补齐 `testdata/protocol.jsonl` 共享契约夹具。
+   - 在 Electron 主进程（`validation.ts`、`file-grants.ts`、`desktop.ts`、`faults.ts`、`updater.ts`）补齐参数防注入校验、`resourceArchive` 不透明文件授权翻译、退出应用前活跃下载/校验任务拦截提醒、稳定中文错误码映射，以及客户端更新器对非语义化标签（如 `resources-v1`）的防御性隔离。
+3. **打通 Go 核心离线资源在线下载、更新替换、归档导入与删除保护**
+   - 在 `backend/internal/assets/` 新增 `archive.go`、`remote.go`、`downloader.go` 并扩展 `store.go`：支持 `.zip` / `.tar.gz` / `.tgz` 安全解压（防路径穿越、符号链接与炸弹）并 100% 复用既有 `manifest.json` + 全文件 SHA-256 + Ubuntu ARM64 `Packages` 索引强校验；支持按默认官方索引或自定义 `resourceIndexUrl` 联网拉取目录（沿用系统代理与同源 HTTPS 仓库令牌，跨源重定向自动剥离认证头）；支持串行 FIFO 队列流式下载、归档 SHA-256 核验、原子提交缓存、取消即时清理临时文件。
+   - 联动 `operations.Service.UsesResource` 与 `state.Store.ResourceNetworkConfig`：更新同目标离线包时自动扣除可回收旧包配额并清理被替代的旧缓存，避免 `RESOURCE_AMBIGUOUS` 歧义；删除或替换时保护正在被活跃安装任务占用的资源（返回 `RESOURCE_IN_USE` 或暂留旧包不中断安装）。
+4. **升级「离线资源」与「设置」工作区界面并同步升级版本号至 `0.1.12`**
+   - 在「离线资源」页（`resource-workspace.tsx`、`widgets.css`）新增在线资源目录浏览与更新检测、按应用/系统/架构/状态与当前选中主机平台筛选、一键选中主机所需并批量下载/一键更新全部、单包复制独立直链、实时下载校验队列、「导入资源压缩包（.zip / .tar.gz）」、本地缓存占用进度条与二次确认删除缓存功能；在「设置」页（`settings-workspace.tsx`）新增「离线资源索引地址」配置项。
+   - 同步更新 `resources/README.md`、`offline-resources/INVENTORY.md` 与配套单元/集成测试，并统一升级 `package.json`、`apps/desktop/package.json`、`package-lock.json`、`backend/internal/state/store.go` 版本号至 `0.1.12`。
+
+---
+
 ## v0.1.11（2026-12-09）
 
 ### 变更内容：新增本地应用「镜像打包」功能（双引擎构建、多架构校验与远端一键分发）

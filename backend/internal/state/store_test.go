@@ -474,3 +474,27 @@ func TestOpenDoesNotClaimUnrelatedDatabase(t *testing.T) {
 		t.Fatal("unrelated database was modified")
 	}
 }
+
+func TestResourceIndexURLAndNetworkConfig(t *testing.T) {
+	s, _ := testStore(t)
+	cfg := defaultSettings()
+	cfg.RepositoryURL = "https://mirror.example.invalid"
+	cfg.ResourceIndexURL = "https://mirror.example.invalid/offline"
+	token := "SYNTHETIC-RESOURCE-TOKEN"
+	saved := call[Settings](t, s, "settings.save", settingsInput{Settings: cfg, RepositoryToken: &token})
+	if saved.ResourceIndexURL != "https://mirror.example.invalid/offline" {
+		t.Fatalf("unexpected saved ResourceIndexURL: %q", saved.ResourceIndexURL)
+	}
+	netCfg, err := s.ResourceNetworkConfig(t.Context())
+	if err != nil {
+		t.Fatalf("ResourceNetworkConfig failed: %v", err)
+	}
+	if netCfg.ResourceIndexURL != "https://mirror.example.invalid/offline" || netCfg.RepositoryToken != token {
+		t.Fatalf("unexpected ResourceNetworkConfig: %+v", netCfg)
+	}
+	bad := cfg
+	bad.ResourceIndexURL = "https://user:pass@mirror.example.invalid/offline"
+	_, err = callRaw(t, s, "settings.save", settingsInput{Settings: bad})
+	assertFault(t, err, "BAD_PARAMS")
+	assertNoSecrets(t, s, token)
+}

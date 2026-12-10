@@ -6,3 +6,8 @@
 {"v":1,"type":"request","id":"img-1","method":"image.build","params":{"requestKey":"req-img-1","sourceToken":"sample","outputToken":"sample-out","confirmed":true,"spec":{"projectKind":"java-jar","imageName":"demo/app","imageTag":"1.0.0","targetArch":"amd64","engineMode":"local","archiveFormat":"tar.gz"}}}
 {"v":1,"type":"event","topic":"image.task.progress","taskId":"img-task-1","seq":2,"data":{"stage":"building","percent":55}}
 {"v":1,"type":"event","topic":"image.task.state","taskId":"img-task-1","seq":3,"data":{"id":"img-task-1","kind":"build","state":"succeeded","stage":"succeeded","percent":100}}
+{"v":1,"type":"request","id":"res-remote-1","method":"resource.remote.list","params":{"forceRefresh":true}}
+{"v":1,"type":"request","id":"res-dl-1","method":"resource.download.start","params":{"keys":["docker-26.1.4-ubuntu24.04-arm64"],"replaceOld":true}}
+{"v":1,"type":"request","id":"res-del-1","method":"resource.delete","params":{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","confirmed":true}}
+{"v":1,"type":"event","topic":"resource.download.progress","taskId":"dl-task-1","seq":1,"data":{"id":"dl-task-1","key":"docker-26.1.4-ubuntu24.04-arm64","state":"downloading","stage":"downloading","downloadedBytes":1024,"totalBytes":2048,"percent":50}}
+{"v":1,"type":"event","topic":"resource.download.state","taskId":"dl-task-1","seq":2,"data":{"id":"dl-task-1","key":"docker-26.1.4-ubuntu24.04-arm64","state":"succeeded","stage":"succeeded","downloadedBytes":2048,"totalBytes":2048,"percent":100}}

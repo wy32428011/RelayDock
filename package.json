@@ -1,7 +1,7 @@
 {
   "name": "relaydock",
   "productName": "RelayDock",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "description": "RelayDock 远程安装工作台",
   "private": true,
   "license": "MIT",
@@ -23,7 +23,9 @@
     "test:e2e:local": "node tests/desktop-smoke.mjs",
     "build": "node scripts/build-app.mjs",
     "build:core": "node scripts/build-core.mjs",
-    "package:local": "node scripts/package.mjs"
+    "package:local": "node scripts/package.mjs",
+    "resources:pack": "node scripts/publish-offline-resources.mjs",
+    "resources:publish": "node scripts/publish-offline-resources.mjs --publish-github"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

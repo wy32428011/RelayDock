@@ -44,11 +44,26 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("无法读取随客户端发布的应用目录")
 	}
+	defer as.Close()
 	as.SetCacheQuotaProvider(func(ctx context.Context) (int, error) {
 		cfg, err := st.Settings(ctx)
 		return cfg.CacheLimitMiB, err
 	})
+	as.SetNetworkConfigProvider(func(ctx context.Context) (assets.NetworkConfig, error) {
+		cfg, err := st.ResourceNetworkConfig(ctx)
+		if err != nil {
+			return assets.NetworkConfig{}, err
+		}
+		return assets.NetworkConfig{
+			ResourceIndexURL: cfg.ResourceIndexURL,
+			RepositoryURL:    cfg.RepositoryURL,
+			ProxyURL:         cfg.ProxyURL,
+			RepositoryToken:  cfg.RepositoryToken,
+			TokenError:       cfg.TokenError,
+		}, nil
+	})
 	srv := rpc.New(os.Stdout)
+	as.SetEmitter(srv.Emit)
 	rem := remote.New(st, srv.Emit)
 	defer rem.Close()
 	ops, err := operations.New(st, as, rem, srv.Emit)
@@ -56,6 +71,7 @@ func run() error {
 		return fmt.Errorf("无法初始化任务队列")
 	}
 	defer ops.Close()
+	as.SetInUseChecker(ops.UsesResource)
 	img, err := imagebuild.New(st, rem, st.Dir, srv.Emit)
 	if err != nil {
 		return fmt.Errorf("无法初始化镜像打包服务")
@@ -65,7 +81,7 @@ func run() error {
 	return srv.Serve(ctx, os.Stdin, func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 		switch {
 		case method == "hello":
-			return map[string]any{"selected": rpc.Version, "version": version, "platform": runtime.GOOS, "arch": runtime.GOARCH, "capabilities": []string{"host.probe", "operation.detect", "operation.install", "operation.uninstall", "resources", "terminal", "files", "migration", "image.build", "image.deploy"}}, nil
+			return map[string]any{"selected": rpc.Version, "version": version, "platform": runtime.GOOS, "arch": runtime.GOARCH, "capabilities": []string{"host.probe", "operation.detect", "operation.install", "operation.uninstall", "resources", "resources.remote", "terminal", "files", "migration", "image.build", "image.deploy"}}, nil
 		case method == "catalog.list" || strings.HasPrefix(method, "resource."):
 			return as.Handle(ctx, method, raw)
 		case strings.HasPrefix(method, "operation."):

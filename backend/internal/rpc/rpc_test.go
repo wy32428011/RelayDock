@@ -47,7 +47,7 @@ func TestSharedProtocolFixture(t *testing.T) {
 		}
 		count++
 	}
-	if scanner.Err() != nil || count != 8 {
+	if scanner.Err() != nil || count != 13 {
 		t.Fatal(count, scanner.Err())
 	}
 }

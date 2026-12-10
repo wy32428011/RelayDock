@@ -207,3 +207,32 @@ test('image builder validation and FileGrants enforce token scope, reuse, and st
   );
 }));
 
+test('remote offline resources validation and resourceArchive grants enforce strict parameter shapes', () => fixture(async root => {
+  assert.equal(isMethod('resource.delete'), true);
+  assert.equal(isMethod('resource.remote.list'), true);
+  assert.equal(isMethod('resource.download.start'), true);
+  assert.equal(isMethod('resource.download.list'), true);
+  assert.equal(isMethod('resource.download.cancel'), true);
+  assert.equal(isMethod('resource.download.clear'), true);
+
+  assert.doesNotThrow(() => validate('dialog.pick', { purpose: 'resourceArchive' }));
+  assert.doesNotThrow(() => validate('resource.remote.list', { forceRefresh: true }));
+  assert.doesNotThrow(() => validate('resource.download.start', { keys: ['docker-26.1.4-ubuntu24.04-arm64'], replaceOld: true }));
+  assert.throws(() => validate('resource.download.start', { keys: [] }), code('BAD_PARAMS'));
+  assert.throws(() => validate('resource.download.start', { keys: ['../escape'] }), code('BAD_PARAMS'));
+  assert.doesNotThrow(() => validate('resource.delete', { id: 'a'.repeat(64), confirmed: true }));
+  assert.throws(() => validate('resource.delete', { id: 'not-a-sha256', confirmed: true }), code('BAD_PARAMS'));
+  assert.doesNotThrow(() => validate('resource.download.cancel', { taskId: 'dl-123' }));
+  assert.doesNotThrow(() => validate('resource.download.list', {}));
+  assert.doesNotThrow(() => validate('resource.download.clear', {}));
+
+  const zipPath = join(root, 'docker-26.1.4-ubuntu24.04-arm64.zip');
+  await writeFile(zipPath, 'synthetic-zip');
+  const scope = {};
+  const grants = new FileGrants();
+  const arc = await grants.issue(scope, 'resourceArchive', zipPath);
+  assert.deepEqual(await grants.translate('resource.inspect', { token: arc.token }, scope), { token: zipPath });
+  assert.deepEqual(await grants.translate('resource.import', { token: arc.token, digest: 'a'.repeat(64) }, scope), { token: zipPath, digest: 'a'.repeat(64) });
+  await assert.rejects(grants.translate('resource.import', { token: arc.token, digest: 'a'.repeat(64) }, scope), code('DIALOG_TOKEN_INVALID'));
+}));
+

@@ -35,9 +35,12 @@ test('真实 Go 进程通过标准流处理握手、目录、设置与本机样�
     const hello=await call('hello',{supported:[1]}); assert.equal(hello.selected,1); assert.match(hello.version,/^\d+\.\d+\.\d+/);
     assert.ok(hello.capabilities.includes('image.build'));
     assert.ok(hello.capabilities.includes('image.deploy'));
+    assert.ok(hello.capabilities.includes('resources.remote'));
     assert.deepEqual(await call('host.list'),[]);
     const catalog=await call('catalog.list'); assert.equal(catalog.length,13); assert.ok(catalog.some(app=>app.id==='mosquitto')); assert.ok(catalog.some(app=>app.id==='docker'));
     assert.deepEqual(await call('resource.list'),[]);
+    assert.deepEqual(await call('resource.download.list'),[]);
+    assert.equal((await frame('resource.delete',{id:'a'.repeat(64),confirmed:true})).error.code,'RESOURCE_NOT_FOUND');
     assert.deepEqual(await call('operation.list',{limit:4}),[]);
     assert.deepEqual(await call('image.task.list',{limit:4}),[]);
     const imgProfile=await call('image.profile.save',{id:'',name:'合成镜像方案',description:'stdio 冒烟测试',lastSourceName:'demo.jar',spec:{projectKind:'java-jar',imageName:'demo/smoke',imageTag:'1.0.0',targetArch:'arm64',engineMode:'local',archiveFormat:'tar.gz',port:8080}});
@@ -47,9 +50,11 @@ test('真实 Go 进程通过标准流处理握手、目录、设置与本机样�
     assert.ok(imgPreview.dockerCompose.includes('demo/smoke:1.0.0'));
     assert.equal((await call('image.profile.delete',{id:imgProfile.id})).ok,true);
     const settings=await call('settings.get'); assert.ok(['dark','light','system'].includes(settings.theme));
-    const settingKeys=['theme','connectionTimeoutSeconds','retryCount','retryIntervalSeconds','maxConcurrentHosts','repositoryUrl','updateCheckUrl','proxyUrl','cacheLimitMiB'];
+    const settingKeys=['theme','connectionTimeoutSeconds','retryCount','retryIntervalSeconds','maxConcurrentHosts','repositoryUrl','updateCheckUrl','proxyUrl','resourceIndexUrl','cacheLimitMiB'];
     const allowed=Object.fromEntries(settingKeys.map(k=>[k,settings[k]]));
-    const saved=await call('settings.save',{...allowed,theme:'light'}); assert.equal(saved.theme,'light');
+    const saved=await call('settings.save',{...allowed,theme:'light',resourceIndexUrl:'https://mirror.example.invalid/resources'});
+    assert.equal(saved.theme,'light');
+    assert.equal(saved.resourceIndexUrl,'https://mirror.example.invalid/resources');
     const custom=await call('custom.save', {id:'',name:'合成部署定义',kind:'CUSTOM',description:'本机测试，不运行',directory:'/tmp/demo',frontendDirectory:'',configPath:'',startCommand:'',stopCommand:'',statusCommand:'',logsPath:'',enabled:true});
     assert.ok(custom.id); assert.ok((await call('custom.list')).some(x=>x.id===custom.id));
     assert.equal((await call('custom.delete',{id:custom.id})).ok,true);

@@ -9,7 +9,7 @@ export function isMethod(value: unknown): value is keyof Methods {
 }
 
 export const purposes = [
-  'key', 'upload', 'uploadDirectory', 'download', 'resource', 'migration', 'export',
+  'key', 'upload', 'uploadDirectory', 'download', 'resource', 'resourceArchive', 'migration', 'export',
   'imageSourceFile', 'imageSourceDirectory', 'imageExport', 'imageArchive',
 ] as const satisfies readonly ElectronMethods['dialog.pick'][0]['purpose'][];
 export type Purpose = typeof purposes[number];
@@ -135,6 +135,12 @@ const terminalBytes: Rule = (value, budget) => {
   return bytes.length <= 16_384 && bytes.toString('base64') === value;
 };
 
+const sha256Id: Rule = value => typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value);
+const resourceKey: Rule = (value, budget) => str(128, 1)(value, budget) &&
+  typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(value);
+const resourceKeys: Rule = (value, budget) => Array.isArray(value) && value.length > 0 && value.length <= 128 &&
+  Array.from(value).every(entry => resourceKey(entry, budget));
+
 const schemas = {
   'core.status': empty,
   'dialog.pick': shape({ purpose: oneOf(purposes) }, { defaultName: safeFileName }),
@@ -164,6 +170,12 @@ const schemas = {
   'resource.list': empty,
   'resource.inspect': shape({ token }),
   'resource.import': shape({ token, digest: str(256, 1) }),
+  'resource.delete': shape({ id: sha256Id, confirmed: bool }),
+  'resource.remote.list': shape({}, { forceRefresh: bool }),
+  'resource.download.start': shape({ keys: resourceKeys }, { replaceOld: bool }),
+  'resource.download.list': empty,
+  'resource.download.cancel': shape(taskId),
+  'resource.download.clear': empty,
   'terminal.open': shape({ hostId: id, ...dimensions }),
   'terminal.input': shape({ sessionId: id, bytesB64: terminalBytes }),
   'terminal.resize': shape({ sessionId: id, ...dimensions }),
@@ -205,7 +217,7 @@ const schemas = {
   'settings.save': shape({ theme: oneOf(['dark', 'light', 'system']), connectionTimeoutSeconds: num(1, 86400),
     retryCount: num(0, 100), retryIntervalSeconds: num(0, 86400), maxConcurrentHosts: num(1, 1000),
     repositoryUrl: str(8192), updateCheckUrl: str(8192), proxyUrl: str(8192), cacheLimitMiB: num(0, Number.MAX_SAFE_INTEGER),
-  }, { repositoryTokenSet: bool, proxyPasswordSet: bool, repositoryToken: str(65536), proxyPassword: str(65536) }),
+  }, { resourceIndexUrl: str(8192), repositoryTokenSet: bool, proxyPasswordSet: bool, repositoryToken: str(65536), proxyPassword: str(65536) }),
   'settings.updateCheck': empty,
   'migration.preview': shape({ token }),
   'migration.apply': shape({ previewId: id }, { hostsOnly: bool, acceptUpdates: bool }),

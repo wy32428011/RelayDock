@@ -15,6 +15,7 @@ export type Probe = { state: 'trust'; fingerprint: string; changed: boolean } |
 export interface Settings {
   theme: Theme; connectionTimeoutSeconds: number; retryCount: number; retryIntervalSeconds: number;
   maxConcurrentHosts: number; repositoryUrl: string; updateCheckUrl: string; proxyUrl: string;
+  resourceIndexUrl?: string;
   cacheLimitMiB: number; repositoryTokenSet?: boolean; proxyPasswordSet?: boolean;
 }
 export interface AppParameter {
@@ -44,6 +45,26 @@ export interface Operation {
 export interface OfflineResource {
   id: string; appId: string; version: string; os: string; osVersion: string; arch: string;
   source: string; bytes: number; fileCount: number; digest: string; trust: 'reviewed' | 'signed';
+}
+export type RemoteResourceStatus = 'not_downloaded' | 'up_to_date' | 'update_available';
+export interface RemoteResource {
+  key: string; appId: string; version: string; os: string; osVersion: string; arch: string;
+  source: string; fileCount: number; unpackedBytes: number; manifestDigest: string;
+  archiveName: string; archiveBytes: number; archiveSha256: string; downloadUrl: string;
+  updatedAt?: string; status: RemoteResourceStatus; installedDigests: string[];
+}
+export interface RemoteResourceCatalog {
+  sourceUrl: string; sourceName: string; releaseTag?: string; generatedAt?: string;
+  fetchedAt: string; bundles: RemoteResource[];
+}
+export type ResourceDownloadState = 'queued' | 'downloading' | 'verifying' | 'committing' | 'succeeded' | 'failed' | 'cancelled';
+export const activeDownloadStates: readonly ResourceDownloadState[] = ['queued', 'downloading', 'verifying', 'committing'];
+export interface ResourceDownloadTask {
+  id: string; key: string; appId: string; version: string; os: string; osVersion: string; arch: string;
+  manifestDigest: string; archiveName: string; state: ResourceDownloadState; stage: string;
+  downloadedBytes: number; totalBytes: number; percent: number; message: string;
+  replaceOld: boolean; replacedDigests?: string[]; errorCode?: string;
+  createdAt: string; updatedAt: string; seq: number;
 }
 export interface FileEntry { name: string; path: string; size: number; directory: boolean; modifiedAt?: string; link?: boolean; mode?: number }
 export interface CustomApp {
@@ -211,7 +232,7 @@ type HostPath = {hostId: string; path: string};
 export interface ElectronMethods {
   'core.status': [Empty, {ready: boolean; version?: string; platform: string; arch: string; detail?: string}];
   'dialog.pick': [{
-    purpose: 'key'|'upload'|'uploadDirectory'|'download'|'resource'|'migration'|'export'|'imageSourceFile'|'imageSourceDirectory'|'imageExport'|'imageArchive';
+    purpose: 'key'|'upload'|'uploadDirectory'|'download'|'resource'|'resourceArchive'|'migration'|'export'|'imageSourceFile'|'imageSourceDirectory'|'imageExport'|'imageArchive';
     defaultName?: string;
   }, {token: string; name: string}|null];
   'dialog.export': [{token: string; text: string}, {ok: boolean}];
@@ -238,6 +259,12 @@ export interface CoreMethods {
   'resource.list': [Empty, OfflineResource[]];
   'resource.inspect': [{token: string}, OfflineResource];
   'resource.import': [{token: string; digest: string}, OfflineResource];
+  'resource.delete': [{id: string; confirmed: boolean}, {ok: boolean; freedBytes: number}];
+  'resource.remote.list': [{forceRefresh?: boolean}, RemoteResourceCatalog];
+  'resource.download.start': [{keys: string[]; replaceOld?: boolean}, {tasks: ResourceDownloadTask[]}];
+  'resource.download.list': [Empty, ResourceDownloadTask[]];
+  'resource.download.cancel': [{taskId: string}, {ok: boolean}];
+  'resource.download.clear': [Empty, {ok: boolean}];
   'terminal.open': [{hostId: string; rows: number; cols: number}, {sessionId: string}];
   'terminal.input': [{sessionId: string; bytesB64: string}, {ok: boolean}];
   'terminal.resize': [{sessionId: string; rows: number; cols: number}, {ok: boolean}];
@@ -280,7 +307,8 @@ export interface CoreMethods {
 export const coreMethods = [
   'host.list','host.probe','host.save','host.delete','catalog.list',
   'operation.validate','operation.start','operation.batch','operation.list','operation.get','operation.cancel','operation.clearLogs',
-  'resource.list','resource.inspect','resource.import',
+  'resource.list','resource.inspect','resource.import','resource.delete',
+  'resource.remote.list','resource.download.start','resource.download.list','resource.download.cancel','resource.download.clear',
   'terminal.open','terminal.input','terminal.resize','terminal.close',
   'files.list','files.read','files.write','files.mkdir','files.rename','files.delete','files.upload','files.download','files.transfer','files.archive','files.extract','files.chmod',
   'custom.list','custom.save','custom.delete','custom.run',

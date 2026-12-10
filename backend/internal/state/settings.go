@@ -21,9 +21,20 @@ type Settings struct {
 	RepositoryURL            string `json:"repositoryUrl"`
 	UpdateCheckURL           string `json:"updateCheckUrl"`
 	ProxyURL                 string `json:"proxyUrl"`
+	ResourceIndexURL         string `json:"resourceIndexUrl"`
 	CacheLimitMiB            int    `json:"cacheLimitMiB"`
 	RepositoryTokenSet       bool   `json:"repositoryTokenSet"`
 	ProxyPasswordSet         bool   `json:"proxyPasswordSet"`
+}
+
+// ResourceNetworkConfig exposes sanitized network settings for offline resource
+// index fetching and bundle downloads without leaking credentials into logs.
+type ResourceNetworkConfig struct {
+	ResourceIndexURL string
+	RepositoryURL    *url.URL
+	ProxyURL         *url.URL
+	RepositoryToken  string
+	TokenError       string
 }
 
 type settingsInput struct {
@@ -36,7 +47,7 @@ const repoSecret = "repositoryToken"
 const proxySecret = "proxyPassword"
 
 var preferenceKeys = []string{"theme", "connectionTimeoutSeconds", "retryCount", "retryIntervalSeconds",
-	"maxConcurrentHosts", "repositoryUrl", "updateCheckUrl", "proxyUrl", "cacheLimitMiB"}
+	"maxConcurrentHosts", "repositoryUrl", "updateCheckUrl", "proxyUrl", "resourceIndexUrl", "cacheLimitMiB"}
 
 func defaultSettings() Settings {
 	return Settings{Theme: "dark", ConnectionTimeoutSeconds: 60, RetryCount: 3, RetryIntervalSeconds: 5, MaxConcurrentHosts: 3, CacheLimitMiB: 5000}
@@ -47,7 +58,8 @@ func settingsValues(s Settings) map[string]string {
 		"theme": s.Theme, "connectionTimeoutSeconds": strconv.Itoa(s.ConnectionTimeoutSeconds),
 		"retryCount": strconv.Itoa(s.RetryCount), "retryIntervalSeconds": strconv.Itoa(s.RetryIntervalSeconds),
 		"maxConcurrentHosts": strconv.Itoa(s.MaxConcurrentHosts), "repositoryUrl": s.RepositoryURL,
-		"updateCheckUrl": s.UpdateCheckURL, "proxyUrl": s.ProxyURL, "cacheLimitMiB": strconv.Itoa(s.CacheLimitMiB),
+		"updateCheckUrl": s.UpdateCheckURL, "proxyUrl": s.ProxyURL, "resourceIndexUrl": s.ResourceIndexURL,
+		"cacheLimitMiB": strconv.Itoa(s.CacheLimitMiB),
 	}
 }
 
@@ -97,7 +109,7 @@ func (s *Store) Settings(ctx context.Context) (Settings, error) {
 			*dst, _ = strconv.Atoi(v[k])
 		}
 	}
-	cfg.RepositoryURL, cfg.UpdateCheckURL, cfg.ProxyURL = v["repositoryUrl"], v["updateCheckUrl"], v["proxyUrl"]
+	cfg.RepositoryURL, cfg.UpdateCheckURL, cfg.ProxyURL, cfg.ResourceIndexURL = v["repositoryUrl"], v["updateCheckUrl"], v["proxyUrl"], v["resourceIndexUrl"]
 	return cfg, nil
 }
 
@@ -225,7 +237,11 @@ func (s *Store) saveSettings(ctx context.Context, input settingsInput) (Settings
 	if err != nil {
 		return Settings{}, err
 	}
-	cfg.RepositoryURL, cfg.UpdateCheckURL, cfg.ProxyURL = urlString(repoURL), urlString(updateURL), urlString(proxyURL)
+	resourceIndexURL, err := normalizeURL(cfg.ResourceIndexURL, false)
+	if err != nil {
+		return Settings{}, err
+	}
+	cfg.RepositoryURL, cfg.UpdateCheckURL, cfg.ProxyURL, cfg.ResourceIndexURL = urlString(repoURL), urlString(updateURL), urlString(proxyURL), urlString(resourceIndexURL)
 	if input.RepositoryToken != nil {
 		v := strings.TrimSpace(*input.RepositoryToken)
 		if v != "" && (repoURL == nil || repoURL.Scheme != "https" || !validText(v, 4096, false) || strings.ContainsAny(v, " \t")) {
@@ -315,4 +331,57 @@ func (s *Store) saveSettings(ctx context.Context, input settingsInput) (Settings
 	v, err = s.readSecret(newRefs[proxySecret])
 	cfg.ProxyPasswordSet = err == nil && v != ""
 	return cfg, nil
+}
+
+// ResourceNetworkConfig loads the configured offline resource index URL,
+// optional proxy credentials, and optional repository bearer token.
+func (s *Store) ResourceNetworkConfig(ctx context.Context) (ResourceNetworkConfig, error) {
+	if err := acquire(ctx, s.secretGate); err != nil {
+		return ResourceNetworkConfig{}, err
+	}
+	defer func() { <-s.secretGate }()
+	cfg, err := s.Settings(ctx)
+	if err != nil {
+		return ResourceNetworkConfig{}, err
+	}
+	repo, repoErr := normalizeURL(cfg.RepositoryURL, false)
+	if repoErr != nil {
+		repo = nil
+	}
+	idxURL, idxErr := normalizeURL(cfg.ResourceIndexURL, false)
+	if idxErr != nil {
+		return ResourceNetworkConfig{}, rpc.Error("RESOURCE_REMOTE_UNAVAILABLE", "离线资源索引地址无效，请检查系统设置")
+	}
+	proxy, err := normalizeURL(cfg.ProxyURL, true)
+	if err != nil {
+		return ResourceNetworkConfig{}, rpc.Error("RESOURCE_REMOTE_UNAVAILABLE", "代理地址无效，请检查系统设置")
+	}
+	refs, err := loadKV(ctx, s.DB, `SELECT key,ref FROM preference_credentials`)
+	if err != nil {
+		return ResourceNetworkConfig{}, err
+	}
+	out := ResourceNetworkConfig{
+		ResourceIndexURL: urlString(idxURL),
+		RepositoryURL:    repo,
+		ProxyURL:         proxy,
+	}
+	if refs[proxySecret] != "" {
+		if proxy == nil || proxy.Scheme != "https" || proxy.User == nil {
+			return ResourceNetworkConfig{}, rpc.Error("RESOURCE_REMOTE_UNAVAILABLE", "已保存的代理密码与当前代理不匹配，请重新录入")
+		}
+		password, err := s.readSecret(refs[proxySecret])
+		if err != nil || password == "" {
+			return ResourceNetworkConfig{}, rpc.Error("RESOURCE_REMOTE_UNAVAILABLE", "代理密码不可用，请解锁系统凭据库或重新录入")
+		}
+		proxy.User = url.UserPassword(proxy.User.Username(), password)
+	}
+	if repo != nil && repo.Scheme == "https" && refs[repoSecret] != "" {
+		token, err := s.readSecret(refs[repoSecret])
+		if err != nil || token == "" || !validText(token, 4096, false) || strings.ContainsAny(token, " \t") {
+			out.TokenError = "仓库令牌不可用，请解锁系统凭据库或重新录入"
+		} else {
+			out.RepositoryToken = token
+		}
+	}
+	return out, nil
 }

@@ -49,6 +49,7 @@ function SettingsForm({ api, initial, onTheme, onDirty, onBusy }: { api: Bridge;
   const dirty = JSON.stringify(saved) !== JSON.stringify(form) || numberFields.some(({ key }) => numbers[key] !== String(saved[key])) || !!repoToken || !!proxyPassword || clearToken || clearPassword;
   const invalidRepo = endpointIssue(form.repositoryUrl, false);
   const invalidUpdate = endpointIssue(form.updateCheckUrl, false);
+  const invalidResourceIndex = endpointIssue(form.resourceIndexUrl ?? '', false);
   const invalidProxy = endpointIssue(form.proxyUrl, true);
 
   useEffect(() => { onDirty(dirty); }, [dirty, onDirty]);
@@ -60,10 +61,11 @@ function SettingsForm({ api, initial, onTheme, onDirty, onBusy }: { api: Bridge;
     setRepoToken(''); setProxyPassword(''); setClearToken(false); setClearPassword(false);
   }
   function save() {
-    if (invalidRepo || invalidUpdate || invalidProxy || !dirty || action.busy) return;
-    const { theme, repositoryUrl, updateCheckUrl, proxyUrl } = form;
+    if (invalidRepo || invalidUpdate || invalidResourceIndex || invalidProxy || !dirty || action.busy) return;
+    const { theme, repositoryUrl, updateCheckUrl, proxyUrl, resourceIndexUrl } = form;
     const data: Methods['settings.save'][0] = {
       theme, repositoryUrl: repositoryUrl.trim(), updateCheckUrl: updateCheckUrl.trim(), proxyUrl: proxyUrl.trim(),
+      resourceIndexUrl: (resourceIndexUrl ?? '').trim(),
       connectionTimeoutSeconds: Number(numbers.connectionTimeoutSeconds), retryCount: Number(numbers.retryCount),
       retryIntervalSeconds: Number(numbers.retryIntervalSeconds), maxConcurrentHosts: Number(numbers.maxConcurrentHosts), cacheLimitMiB: Number(numbers.cacheLimitMiB),
       ...(clearToken ? { repositoryToken: '' } : repoToken ? { repositoryToken: repoToken } : {}),
@@ -100,12 +102,14 @@ function SettingsForm({ api, initial, onTheme, onDirty, onBusy }: { api: Bridge;
           value={numbers[key]} onChange={event => { setNumbers(old => ({ ...old, [key]: event.target.value })); }} /></Field>)}
       </div>
     </Card>
-    <Card title="仓库、代理与凭据" subtitle="仍可离线启动；只有显式检查更新或操作需要时才使用配置好的服务。">
+    <Card title="仓库、代理与凭据" subtitle="仍可离线启动；只有显式检查更新、刷新在线离线资源或操作需要时才使用配置好的服务。">
       <div className="rd-w-form-grid">
         <Field label="仓库地址" hint={invalidRepo || '填写 HTTP(S) 仓库地址；不要在地址中填写凭据。'}><input inputMode="url" autoComplete="off" spellCheck={false} value={form.repositoryUrl} disabled={action.busy}
           onChange={event => change('repositoryUrl', event.target.value)} aria-invalid={!!invalidRepo} maxLength={2048} /></Field>
         <Field label="更新检查地址" hint={invalidUpdate || '留空时使用已保存仓库地址下的 /api/version。'}><input inputMode="url" autoComplete="off" spellCheck={false} value={form.updateCheckUrl} disabled={action.busy}
           onChange={event => change('updateCheckUrl', event.target.value)} aria-invalid={!!invalidUpdate} maxLength={2048} /></Field>
+        <Field label="离线资源索引地址" wide hint={invalidResourceIndex || '留空时使用官方 GitHub Release（resources-v1）离线资源索引；可填自建 HTTP(S) 静态目录或 resources-index.json 地址。'}><input inputMode="url" autoComplete="off" spellCheck={false} value={form.resourceIndexUrl ?? ''} disabled={action.busy}
+          onChange={event => change('resourceIndexUrl', event.target.value)} aria-invalid={!!invalidResourceIndex} maxLength={2048} /></Field>
         <Field label="代理地址" hint={invalidProxy || '如需代理密码，请使用带用户名的 HTTPS 代理。'}><input inputMode="url" autoComplete="off" spellCheck={false} value={form.proxyUrl} disabled={action.busy}
           onChange={event => change('proxyUrl', event.target.value)} aria-invalid={!!invalidProxy} maxLength={2048} /></Field>
         <Field label="仓库令牌" hint={saved.repositoryTokenSet ? '已配置，不回显；留空表示不主动更换。' : '可选，设置令牌需使用 HTTPS 仓库。'}><input type="password" autoComplete="new-password" value={repoToken} disabled={action.busy || clearToken} maxLength={4096}
@@ -119,7 +123,7 @@ function SettingsForm({ api, initial, onTheme, onDirty, onBusy }: { api: Bridge;
       </div>
       <Notice value={action.notice} />
       <div className="rd-w-actions">
-        <Button type="submit" variant="primary" disabled={action.busy || !dirty || !!(invalidRepo || invalidUpdate || invalidProxy)}><Save aria-hidden="true" size={16} />{action.busy ? '正在保存' : '保存设置'}</Button>
+        <Button type="submit" variant="primary" disabled={action.busy || !dirty || !!(invalidRepo || invalidUpdate || invalidResourceIndex || invalidProxy)}><Save aria-hidden="true" size={16} />{action.busy ? '正在保存' : '保存设置'}</Button>
         <Button disabled={action.busy || !dirty} onClick={() => reset(saved)}>撤销未保存的修改</Button>
       </div>
     </Card>

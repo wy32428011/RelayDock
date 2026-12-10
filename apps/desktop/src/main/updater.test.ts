@@ -202,3 +202,30 @@ test('AppUpdater silent check keeps idle state on network errors while manual ch
     });
   });
 });
+
+test('AppUpdater rejects non-semver release tags such as resources-v1', async () => {
+  await withTempDir(async dir => {
+    await withMockServer(() => ({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        tag_name: 'resources-v1',
+        name: 'RelayDock 官方离线资源库 (resources-v1)',
+        assets: [],
+      }),
+    }), async baseUrl => {
+      const updater = new AppUpdater({
+        currentVersion: '0.1.11',
+        platform: 'win32',
+        arch: 'x64',
+        updatesDir: join(dir, 'updates'),
+        publish: () => undefined,
+        apiUrl: `${baseUrl}/releases/latest`,
+        allowLoopbackHttp: true,
+      });
+      const result = await updater.check({ silent: false });
+      assert.equal(result.status, 'error');
+      assert.match(result.message, /客户端版本号/u);
+    });
+  });
+});

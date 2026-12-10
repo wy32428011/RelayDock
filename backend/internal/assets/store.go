@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,10 +35,24 @@ type Store struct {
 	catalog []catalogItem
 	byID    map[string]int
 
-	mu         sync.Mutex
-	previews   map[string]preview
-	cacheQuota func(context.Context) (int, error)
-	imports    chan struct{}
+	mu              sync.Mutex
+	previews        map[string]preview
+	cacheQuota      func(context.Context) (int, error)
+	netConfig       func(context.Context) (NetworkConfig, error)
+	inUse           func(string) bool
+	emit            rpc.Emit
+	transport       http.RoundTripper
+	remoteCache     *cachedRemoteIndex
+	imports         chan struct{}
+	dlCtx           context.Context
+	dlStop          context.CancelFunc
+	dlWg            sync.WaitGroup
+	dlWake          chan struct{}
+	dlWorkerStarted bool
+	dlQueue         []*downloadJob
+	dlTasks         map[string]*downloadJob
+	dlOrder         []string
+	closed          bool
 }
 
 func New(root, userDir string) (*Store, error) {
@@ -74,8 +89,21 @@ func New(root, userDir string) (*Store, error) {
 	if err != nil {
 		return nil, storageErr
 	}
+	cleanOrphanTempEntries(cache)
 	cache.Close()
-	s := &Store{root: absRoot, cache: filepath.Join(data, cacheDirName), catalog: c, byID: make(map[string]int, len(c)), previews: map[string]preview{}, imports: make(chan struct{}, 1)}
+	dlCtx, dlStop := context.WithCancel(context.Background())
+	s := &Store{
+		root:     absRoot,
+		cache:    filepath.Join(data, cacheDirName),
+		catalog:  c,
+		byID:     make(map[string]int, len(c)),
+		previews: map[string]preview{},
+		imports:  make(chan struct{}, 1),
+		dlCtx:    dlCtx,
+		dlStop:   dlStop,
+		dlWake:   make(chan struct{}, 1),
+		dlTasks:  make(map[string]*downloadJob),
+	}
 	for i, entry := range c {
 		s.byID[entry.ID] = i
 	}
@@ -91,19 +119,68 @@ func (s *Store) SetCacheQuotaProvider(provider func(context.Context) (int, error
 	s.cacheQuota = provider
 }
 
+// SetEmitter configures the RPC event sink for download progress and state updates.
+func (s *Store) SetEmitter(emit rpc.Emit) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.emit = emit
+}
+
+// SetNetworkConfigProvider attaches the network settings provider used by remote
+// offline resource indexing and downloads.
+func (s *Store) SetNetworkConfigProvider(provider func(context.Context) (NetworkConfig, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.netConfig = provider
+}
+
+// SetInUseChecker attaches a callback that reports whether any active operation
+// currently depends on a cached offline resource digest.
+func (s *Store) SetInUseChecker(checker func(string) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inUse = checker
+}
+
+// Close cancels queued or active offline resource downloads and cleans up temp files.
+func (s *Store) Close() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		for _, j := range s.dlQueue {
+			j.cancel()
+		}
+		s.dlQueue = nil
+		s.dlStop()
+	}
+	s.mu.Unlock()
+	s.dlWg.Wait()
+	if cache, err := s.openCache(); err == nil {
+		cleanOrphanTempEntries(cache)
+		cache.Close()
+	}
+}
+
 func (s *Store) Handle(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	switch method {
-	case "catalog.list", "resource.list":
+	case "catalog.list", "resource.list", "resource.download.list", "resource.download.clear":
 		if err := rpc.Decode(raw, &struct{}{}); err != nil {
 			return nil, err
 		}
-		if method == "catalog.list" {
+		switch method {
+		case "catalog.list":
 			return s.apps(), nil
+		case "resource.list":
+			return s.list(ctx)
+		case "resource.download.list":
+			return s.listDownloads(), nil
+		default:
+			s.clearFinishedDownloads()
+			return map[string]bool{"ok": true}, nil
 		}
-		return s.list(ctx)
 	case "resource.inspect":
 		var p struct {
 			Token string `json:"token"`
@@ -121,25 +198,108 @@ func (s *Store) Handle(ctx context.Context, method string, raw json.RawMessage) 
 			return nil, err
 		}
 		return s.importResource(ctx, p.Token, p.Digest)
+	case "resource.delete":
+		var p struct {
+			ID        string `json:"id"`
+			Confirmed bool   `json:"confirmed"`
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.deleteResource(ctx, p.ID, p.Confirmed)
+	case "resource.remote.list":
+		var p struct {
+			ForceRefresh bool `json:"forceRefresh"`
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.listRemote(ctx, p.ForceRefresh)
+	case "resource.download.start":
+		var p struct {
+			Keys       []string `json:"keys"`
+			ReplaceOld *bool    `json:"replaceOld"`
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		replaceOld := true
+		if p.ReplaceOld != nil {
+			replaceOld = *p.ReplaceOld
+		}
+		tasks, err := s.startDownloads(ctx, p.Keys, replaceOld)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"tasks": tasks}, nil
+	case "resource.download.cancel":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		if err := s.cancelDownload(p.TaskID); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
 	default:
 		return nil, rpc.Error("UNKNOWN_METHOD", "不支持的资源操作")
 	}
 }
 
 // In the private core pipe the shell replaces only a validated resource
-// directory grant with its absolute path. The renderer never receives or
-// supplies this path; the subsequent digest adds a check on reviewed content.
+// directory or archive grant with its absolute path. The renderer never receives
+// or supplies this path; the subsequent digest adds a check on reviewed content.
 func grantedDirectory(token string) (string, error) {
 	if !localAbsolute(token) {
-		return "", rpc.Error("RESOURCE_GRANT_REQUIRED", "请通过本机目录选择器授权资源目录")
+		return "", rpc.Error("RESOURCE_GRANT_REQUIRED", "请通过本机选择器授权资源目录或压缩包")
 	}
 	return filepath.Clean(token), nil
+}
+
+func (s *Store) recordPreview(name, digest string) error {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for dir, entry := range s.previews {
+		if !entry.expires.After(now) {
+			delete(s.previews, dir)
+		}
+	}
+	if _, exists := s.previews[name]; !exists && len(s.previews) >= maxPreviews {
+		return rpc.Retry("BUSY", "待确认资源过多，请完成已有导入或稍后再试")
+	}
+	s.previews[name] = preview{digest: digest, expires: now.Add(previewTTL)}
+	return nil
 }
 
 func (s *Store) inspect(ctx context.Context, token string) (Bundle, error) {
 	name, err := grantedDirectory(token)
 	if err != nil {
 		return Bundle{}, err
+	}
+	if _, isFile := isRegularFile(name); isFile {
+		if !isArchivePath(name) {
+			return Bundle{}, rpc.Error("RESOURCE_INVALID", "所选文件不是受支持的离线资源压缩包（.zip / .tar.gz / .tgz）")
+		}
+		cache, err := s.openCache()
+		if err != nil {
+			return Bundle{}, err
+		}
+		defer cache.Close()
+		stageDir, _, plan, err := s.stageArchive(ctx, cache, name)
+		if err != nil {
+			return Bundle{}, err
+		}
+		_ = cache.RemoveAll(stageDir)
+		if err := ctx.Err(); err != nil {
+			return Bundle{}, err
+		}
+		if err := s.recordPreview(name, plan.bundle.Digest); err != nil {
+			return Bundle{}, err
+		}
+		return publicBundle(plan.bundle), nil
 	}
 	root, err := openDirectory(name)
 	if err != nil {
@@ -156,18 +316,9 @@ func (s *Store) inspect(ctx context.Context, token string) (Bundle, error) {
 	if err := ctx.Err(); err != nil {
 		return Bundle{}, err
 	}
-	now := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for dir, entry := range s.previews {
-		if !entry.expires.After(now) {
-			delete(s.previews, dir)
-		}
+	if err := s.recordPreview(name, plan.bundle.Digest); err != nil {
+		return Bundle{}, err
 	}
-	if _, exists := s.previews[name]; !exists && len(s.previews) >= maxPreviews {
-		return Bundle{}, rpc.Retry("BUSY", "待确认资源过多，请完成已有导入或稍后再试")
-	}
-	s.previews[name] = preview{digest: plan.bundle.Digest, expires: now.Add(previewTTL)}
 	return publicBundle(plan.bundle), nil
 }
 
@@ -202,7 +353,10 @@ func (s *Store) importResource(ctx context.Context, token, digest string) (Bundl
 		return Bundle{}, rpc.Retry("BUSY", "已有资源正在导入，请稍后再试")
 	}
 	if !hashString(digest) || !s.takePreview(name, digest) {
-		return Bundle{}, rpc.Error("RESOURCE_CONFIRM_REQUIRED", "请先检查资源，并确认同一目录的清单摘要后导入")
+		return Bundle{}, rpc.Error("RESOURCE_CONFIRM_REQUIRED", "请先检查资源，并确认同一来源的清单摘要后导入")
+	}
+	if _, isFile := isRegularFile(name); isFile {
+		return s.importArchiveResource(ctx, name, digest)
 	}
 	src, err := openDirectory(name)
 	if err != nil {
@@ -275,6 +429,93 @@ func (s *Store) importResource(ctx context.Context, token, digest string) (Bundl
 	return publicBundle(plan.bundle), nil
 }
 
+func (s *Store) importArchiveResource(ctx context.Context, archivePath, digest string) (Bundle, error) {
+	if !isArchivePath(archivePath) {
+		return Bundle{}, rpc.Error("RESOURCE_CHANGED", "所选资源压缩包已变化，请重新检查")
+	}
+	cache, err := s.openCache()
+	if err != nil {
+		return Bundle{}, err
+	}
+	defer cache.Close()
+	stageDir, bundleRel, plan, err := s.stageArchive(ctx, cache, archivePath)
+	if err != nil {
+		return Bundle{}, err
+	}
+	defer cache.RemoveAll(stageDir)
+	if plan.bundle.Digest != digest {
+		return Bundle{}, rpc.Error("RESOURCE_CHANGED", "资源清单在确认后发生变化，请重新检查")
+	}
+	_, existingErr := cache.Lstat(digest)
+	if existingErr == nil {
+		b, err := s.resolveCached(ctx, cache, digest, plan.bundle)
+		return publicBundle(b), err
+	}
+	if !errors.Is(existingErr, fs.ErrNotExist) {
+		return Bundle{}, rpc.Error("RESOURCE_STORAGE", "无法查询离线资源缓存")
+	}
+	ids, err := cacheIDs(ctx, cache)
+	if err != nil {
+		return Bundle{}, err
+	}
+	if len(ids) >= maxResources {
+		return Bundle{}, rpc.Error("RESOURCE_LIMIT", "离线资源缓存已达到资源数量上限")
+	}
+	if err := s.checkQuota(ctx, cache, ids, plan.bundle.Bytes); err != nil {
+		return Bundle{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Bundle{}, err
+	}
+	if cache.Rename(bundleRel, digest) != nil {
+		if b, err := s.resolveCached(ctx, cache, digest, plan.bundle); err == nil {
+			return publicBundle(b), nil
+		}
+		return Bundle{}, rpc.Error("RESOURCE_STORAGE", "离线资源提交失败，已保留原缓存")
+	}
+	return publicBundle(plan.bundle), nil
+}
+
+func (s *Store) deleteResource(ctx context.Context, id string, confirmed bool) (map[string]any, error) {
+	if !confirmed {
+		return nil, rpc.Error("CONFIRM_REQUIRED", "请确认后再删除离线资源")
+	}
+	if !hashString(id) {
+		return nil, rpc.Error("BAD_PARAMS", "无效的离线资源 ID")
+	}
+	select {
+	case s.imports <- struct{}{}:
+		defer func() { <-s.imports }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+		return nil, rpc.Retry("BUSY", "已有资源正在导入或提交，请稍后再试")
+	}
+	if s.isResourceInUse(id) {
+		return nil, rpc.Error("RESOURCE_IN_USE", "该离线资源正被运行中的安装任务使用，请等待任务结束后再删除")
+	}
+	cache, err := s.openCache()
+	if err != nil {
+		return nil, err
+	}
+	defer cache.Close()
+	if _, err := cache.Lstat(id); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, rpc.Error("RESOURCE_NOT_FOUND", "离线资源不存在或已被删除")
+		}
+		return nil, rpc.Error("RESOURCE_STORAGE", "无法查询离线资源缓存")
+	}
+	var freedBytes int64
+	if root, plan, err := s.openCached(cache, id); err == nil {
+		freedBytes = plan.bundle.Bytes
+		root.Close()
+	}
+	if err := cache.RemoveAll(id); err != nil {
+		return nil, rpc.Error("RESOURCE_STORAGE", "删除离线资源缓存失败，请检查文件是否被占用")
+	}
+	return map[string]any{"ok": true, "freedBytes": freedBytes}, nil
+}
+
 func writeManifest(root *os.Root, contents []byte) error {
 	f, err := root.OpenFile(manifestName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -285,6 +526,10 @@ func writeManifest(root *os.Root, contents []byte) error {
 }
 
 func (s *Store) checkQuota(ctx context.Context, cache *os.Root, ids []string, newBytes int64) error {
+	return s.checkQuotaWithReclaim(ctx, cache, ids, newBytes, 0)
+}
+
+func (s *Store) checkQuotaWithReclaim(ctx context.Context, cache *os.Root, ids []string, newBytes, reclaimBytes int64) error {
 	s.mu.Lock()
 	provider := s.cacheQuota
 	s.mu.Unlock()
@@ -298,8 +543,12 @@ func (s *Store) checkQuota(ctx context.Context, cache *os.Root, ids []string, ne
 	if err != nil || mib < 1 || mib > 1024*1024 {
 		return rpc.Error("RESOURCE_STORAGE", "无法读取离线资源缓存上限")
 	}
-	limit := rpc.Error("RESOURCE_LIMIT", "导入将超过离线资源缓存上限，请检查设置或释放空间")
-	left := (int64(mib) << 20) - newBytes
+	limit := rpc.Error("RESOURCE_LIMIT", "导入或下载将超过离线资源缓存上限，请检查设置或释放空间")
+	maxAllowed := int64(mib) << 20
+	if newBytes > maxAllowed {
+		return limit
+	}
+	left := maxAllowed + reclaimBytes - newBytes
 	if left < 0 {
 		return limit
 	}

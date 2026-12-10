@@ -65,4 +65,30 @@
 - 保存上限：清单 2 MiB、单个 `Packages` 索引 16 MiB、单文件 2 GiB、单包合计 8 GiB、每包 4,096 个文件、缓存 512 个资源；另按设置的缓存上限核对总包体字节数。调低缓存上限只限制新导入，不自动删除资源。路径最长 240 个字符、最深 16 层；仅允许 ASCII 文件名字符 `A–Z a–z 0–9 . _ + @ % ~ -`，目录分隔符用 `/`。
 - 当前无受信发布公钥和签名验证流程，资源只能标为 `reviewed`（用户确认），不能自行声明 `signed`。散列只是核对清单与文件，不证明发布者身份。
 
+## 独立下载链接、在线下载与更新（静态索引协议 v1）
+
+除本地文件夹导入外，客户端还支持**独立归档压缩包导入（`.zip` / `.tar.gz` / `.tgz`）**以及**有网环境按需在线下载与更新**：
+
+1. **官方默认分发方式（独立 GitHub Release `resources-v1`）**：
+   - 离线包与客户端安装包（`v*`）严格解耦，托管于独立的 `resources-v1` Release（发布脚本强制 `--latest=false`，不覆盖客户端 `Latest` 标签，也不触发客户端构建或 Gitee 同步）。
+   - 每个离线包打包为确定性 `.zip` 归档（已压缩二进制使用无二次压缩 `STORE` 模式，文本索引使用 `DEFLATE`），根目录平铺 `manifest.json` 与所声明文件，同时输出 `resources-index.json`、`SHA256SUMS.txt` 与人工直链清单 `DOWNLOADS.md`。
+2. **本机打包与发布命令**（在本机已有实体 `offline-resources/` 的环境执行，自动拦截 Git LFS 指针且不消耗 GitHub LFS 流量）：
+
+   ```bash
+   # 仅在本地打包并生成 resources-index.json、SHA256SUMS.txt、DOWNLOADS.md
+   npm run resources:pack
+
+   # 增量重打包指定前缀目录并合并已有索引
+   node scripts/publish-offline-resources.mjs --filter docker- --base-index artifacts/offline-resources-dist/resources-index.json
+
+   # 打包并增量上传到 GitHub Release resources-v1（强制 --latest=false，按 SHA-256 跳过未变更包）
+   npm run resources:publish
+   ```
+
+3. **自建内网 / OSS 静态镜像源**：
+   - `resources-index.json` 中的单包 `url` 默认使用相对文件名（例如 `"docker-26.1.4-ubuntu24.04-arm64.zip"`），将 `artifacts/offline-resources-dist/` 原样部署到任意 HTTP(S) 静态服务器、OSS、MinIO 或内网 Nginx 后，在客户端「设置 → 离线资源索引地址」填入该目录或 `resources-index.json` 完整地址即可生效，并自动复用代理与同源 HTTPS 仓库令牌配置。
+4. **在线下载、更新与删除保护**：
+   - 仅在用户手动点击「获取/刷新在线资源目录」或「下载/更新」时发起网络请求；下载任务串行排队，先验归档 SHA-256，再安全解压并复走 `manifest.json` + 全文件 SHA-256 + Ubuntu ARM64 `Packages` 校验后原子入库；
+   - 更新同目标包时默认扣除可回收空间并自动清理被替代的旧缓存；若旧缓存正被活动中的安装任务使用，会返回 `RESOURCE_IN_USE` 阻止删除或保留旧包不中断安装。
+
 本地验证：从 `backend/` 运行 `go test ./internal/assets`。用例仅使用打包脚本文本与微型合成包，不执行远端脚本或读取用户凭据。

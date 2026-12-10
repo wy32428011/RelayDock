@@ -504,6 +504,117 @@ describe('RelayDock 工作区 · 合成桥接', () => {
     await waitFor(() => expect(call).toHaveBeenCalledWith('update.install', {}));
   });
 
+  it('在线离线资源支持获取目录、按主机筛选、批量下载、进度更新、压缩包导入与删除本地缓存', async () => {
+    const newDigest = 'c'.repeat(64);
+    const localEntry: OfflineResource = {
+      id: oldDigest, appId: 'sample', version: '1.0', os: 'ubuntu', osVersion: '24.04', arch: 'arm64',
+      source: 'local-old', bytes: 2048, fileCount: 2, digest: oldDigest, trust: 'reviewed',
+    };
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    let currentLocal: OfflineResource[] = [localEntry];
+    const { api, call, emit } = fixture({
+      'settings.get': () => settings,
+      'resource.list': () => currentLocal,
+      'resource.download.list': () => [],
+      'resource.remote.list': () => ({
+        sourceUrl: 'https://github.com/wy32428011/RelayDock/releases/download/resources-v1/resources-index.json',
+        sourceName: 'RelayDock 官方离线资源库',
+        releaseTag: 'resources-v1',
+        fetchedAt: '2026-12-10T06:00:00Z',
+        bundles: [
+          {
+            key: 'sample-1.0-ubuntu24.04-arm64', appId: 'sample', version: '1.0', os: 'ubuntu', osVersion: '24.04', arch: 'arm64',
+            source: 'official-v2', fileCount: 2, unpackedBytes: 4096, manifestDigest: newDigest,
+            archiveName: 'sample-1.0-ubuntu24.04-arm64.zip', archiveBytes: 4200, archiveSha256: 'd'.repeat(64),
+            downloadUrl: 'https://github.com/wy32428011/RelayDock/releases/download/resources-v1/sample-1.0-ubuntu24.04-arm64.zip',
+            status: 'update_available', installedDigests: [oldDigest],
+          },
+          {
+            key: 'sample-1.0-centos7-amd64', appId: 'sample', version: '1.0', os: 'centos', osVersion: '7', arch: 'amd64',
+            source: 'official', fileCount: 1, unpackedBytes: 1024, manifestDigest: 'e'.repeat(64),
+            archiveName: 'sample-1.0-centos7-amd64.zip', archiveBytes: 1200, archiveSha256: 'f'.repeat(64),
+            downloadUrl: 'https://github.com/wy32428011/RelayDock/releases/download/resources-v1/sample-1.0-centos7-amd64.zip',
+            status: 'not_downloaded', installedDigests: [],
+          },
+        ],
+      }),
+      'resource.download.start': () => ({
+        tasks: [{
+          id: 'dl-1', key: 'sample-1.0-ubuntu24.04-arm64', appId: 'sample', version: '1.0', os: 'ubuntu', osVersion: '24.04', arch: 'arm64',
+          manifestDigest: newDigest, archiveName: 'sample-1.0-ubuntu24.04-arm64.zip', state: 'queued', stage: 'queued',
+          downloadedBytes: 0, totalBytes: 4200, percent: 0, message: '已加入下载队列', replaceOld: true,
+          createdAt: '2026-12-10T06:00:00Z', updatedAt: '2026-12-10T06:00:00Z', seq: 1,
+        }],
+      }),
+      'resource.delete': () => {
+        currentLocal = [];
+        return { ok: true, freedBytes: 2048 };
+      },
+      'dialog.pick': params => (params as Methods['dialog.pick'][0]).purpose === 'resourceArchive'
+        ? { token: 'picked-archive', name: 'sample.zip' }
+        : null,
+      'resource.inspect': () => ({ ...localEntry, id: newDigest, digest: newDigest }),
+    });
+
+    render(pane(api, 'resources'));
+    await screen.findByText(/本机离线缓存/);
+
+    fireEvent.click(button('获取在线资源目录'));
+    await screen.findByText(/已获取 2 个在线离线资源/);
+    expect(call).toHaveBeenCalledWith('resource.remote.list', { forceRefresh: true });
+    const remoteTable = screen.getByRole('table', { name: '在线可下载离线资源目录' });
+    expect(within(remoteTable).getByText('有更新可用')).toBeTruthy();
+
+    const copyButtons = screen.getAllByRole('button', { name: '复制链接' });
+    fireEvent.click(copyButtons[0]);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('https://github.com/wy32428011/RelayDock/releases/download/resources-v1/sample-1.0-ubuntu24.04-arm64.zip'));
+
+    fireEvent.click(button('选中当前主机所需（1）'));
+    fireEvent.click(button('下载 / 更新所选（1）'));
+    await screen.findByText('下载与校验队列');
+    expect(call).toHaveBeenCalledWith('resource.download.start', { keys: ['sample-1.0-ubuntu24.04-arm64'], replaceOld: true });
+
+    currentLocal = [{ ...localEntry, id: newDigest, digest: newDigest }];
+    act(() => {
+      emit({
+        v: 1, type: 'event', topic: 'resource.download.state', taskId: 'dl-1', seq: 2,
+        data: {
+          id: 'dl-1', key: 'sample-1.0-ubuntu24.04-arm64', appId: 'sample', version: '1.0', os: 'ubuntu', osVersion: '24.04', arch: 'arm64',
+          manifestDigest: newDigest, archiveName: 'sample-1.0-ubuntu24.04-arm64.zip', state: 'succeeded', stage: 'succeeded',
+          downloadedBytes: 4200, totalBytes: 4200, percent: 100, message: '已完成更新入库', replaceOld: true,
+          createdAt: '2026-12-10T06:00:00Z', updatedAt: '2026-12-10T06:00:05Z', seq: 2,
+        },
+      });
+    });
+    await screen.findByText('已完成更新入库');
+
+    fireEvent.click(button('导入资源压缩包'));
+    await screen.findByText('sample.zip');
+    expect(call).toHaveBeenCalledWith('dialog.pick', { purpose: 'resourceArchive' });
+
+    fireEvent.click(button('删除'));
+    expect(call.mock.calls.some(([method]) => method === 'resource.delete')).toBe(false);
+    accept('确认删除');
+    await screen.findByText(/已删除本地缓存资源/);
+    expect(call).toHaveBeenCalledWith('resource.delete', { id: newDigest, confirmed: true });
+  });
+
+  it('设置页支持保存自定义离线资源索引地址', async () => {
+    const { api, call } = fixture({
+      'settings.get': () => ({ ...settings, resourceIndexUrl: '' }),
+      'settings.save': params => params as Settings,
+    });
+    render(pane(api, 'settings'));
+    const input = await screen.findByLabelText(/^离线资源索引地址/);
+    fireEvent.change(input, { target: { value: 'https://mirror.corp.invalid/relaydock-resources' } });
+    fireEvent.click(button('保存设置'));
+    await screen.findByText('工作台设置已保存。');
+    expect(call).toHaveBeenCalledWith('settings.save', expect.objectContaining({
+      resourceIndexUrl: 'https://mirror.corp.invalid/relaydock-resources',
+    }));
+  });
+
   it('保留远端卷根与文本换行，并处理已知脱敏格式', () => {
     expect(parentRemotePath('/C:/Users')).toBe('/C:/');
     expect(parentRemotePath('/C:/')).toBe('/C:/');

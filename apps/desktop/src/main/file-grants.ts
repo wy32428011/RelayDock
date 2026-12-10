@@ -119,8 +119,8 @@ export class FileGrants {
         }
         break;
       }
-      case 'resource.inspect': return local(['resource'], false);
-      case 'resource.import': return local(['resource']);
+      case 'resource.inspect': return local(['resource', 'resourceArchive'], false);
+      case 'resource.import': return local(['resource', 'resourceArchive']);
       case 'migration.preview': return local(['migration'], false);
       case 'files.upload': return local(['upload', 'uploadDirectory']);
       case 'files.download': return local(['download']);

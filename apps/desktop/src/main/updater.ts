@@ -286,6 +286,9 @@ export class AppUpdater {
       if (!isRecord(payload) || typeof payload.tag_name !== 'string') {
         throw new BridgeError('UPDATE_INVALID_PAYLOAD', 'GitHub 发布信息格式无效。', true);
       }
+      if (!parseSemver(payload.tag_name)) {
+        throw new BridgeError('UPDATE_INVALID_PAYLOAD', '最新 GitHub 发布标签不是有效的客户端版本号。', true);
+      }
       const latestVersion = normalizeVersion(payload.tag_name);
       const releaseName = typeof payload.name === 'string' && payload.name.trim() ? payload.name.trim() : `v${latestVersion}`;
       const rawNotes = typeof payload.body === 'string' ? payload.body.trim() : '';
