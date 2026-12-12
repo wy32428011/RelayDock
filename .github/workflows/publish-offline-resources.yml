@@ -1,0 +1,75 @@
+name: Publish Offline Resources
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '独立离线资源 Release 标签（默认 resources-v1，禁止使用 vX.Y.Z 客户端版本标签）'
+        required: true
+        default: 'resources-v1'
+        type: string
+      filter:
+        description: '可选：仅增量重打包并更新指定目录名前缀（逗号分隔，例如 docker-,mosquitto-；留空发布全部 86 个包）'
+        required: false
+        default: ''
+        type: string
+      force_upload:
+        description: '是否强制重新上传已存在且未变更的 .zip 资产'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-offline-resources-${{ inputs.release_tag || 'resources-v1' }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ inputs.release_tag || 'resources-v1' }}
+      FILTER_PREFIXES: ${{ inputs.filter }}
+      FORCE_UPLOAD: ${{ inputs.force_upload }}
+    steps:
+      - name: Checkout repository without pulling LFS blobs upfront
+        uses: actions/checkout@v5
+        with:
+          lfs: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.0'
+      - name: Verify Git LFS and disk space
+        run: |
+          git lfs version
+          git lfs install --local
+          df -h .
+      - name: Pull per-bundle LFS objects, verify SHA-256, package and publish to Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARGS=(
+            scripts/publish-offline-resources.mjs
+            --publish-github
+            --pull-lfs
+            --clean-after-upload
+            --repo "${{ github.repository }}"
+            --release-tag "${RELEASE_TAG}"
+          )
+          if [ -n "${FILTER_PREFIXES}" ]; then
+            ARGS+=(--filter "${FILTER_PREFIXES}")
+          fi
+          if [ "${FORCE_UPLOAD}" = "true" ]; then
+            ARGS+=(--force-upload)
+          fi
+          node "${ARGS[@]}"
+      - name: Verify published Release assets and latest tag isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "${RELEASE_TAG}" --repo "${{ github.repository }}" --json tagName,assets --jq '{tag: .tagName, assetCount: (.assets | length)}'
+          gh release list --repo "${{ github.repository }}" --limit 5

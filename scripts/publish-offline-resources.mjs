@@ -136,8 +136,16 @@ async function collectDirectoryFiles(dirRoot) {
 async function writeChunk(stream, buf) {
   if (!stream.write(buf)) {
     await new Promise((resolvePromise, reject) => {
-      stream.once('drain', resolvePromise);
-      stream.once('error', reject);
+      const onDrain = () => {
+        stream.off('error', onError);
+        resolvePromise();
+      };
+      const onError = error => {
+        stream.off('drain', onDrain);
+        reject(error);
+      };
+      stream.once('drain', onDrain);
+      stream.once('error', onError);
     });
   }
 }
@@ -407,69 +415,83 @@ function renderDownloadsMarkdown(index, baseUrl, catalogMap) {
   return `${lines.join('\n')}\n`;
 }
 
-function runGh(args, { allowFail = false } = {}) {
-  const res = spawnSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  if (res.error) throw new Error(`无法执行 gh 命令：${res.error.message}`);
+function runCmd(cmd, args, { allowFail = false, env } = {}) {
+  const res = spawnSync(cmd, args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: env ? { ...process.env, ...env } : process.env,
+  });
+  if (res.error) throw new Error(`无法执行 ${cmd} 命令：${res.error.message}`);
   if (res.status !== 0 && !allowFail) {
-    throw new Error(`gh ${args.join(' ')} 失败（退出码 ${res.status}）：${(res.stderr || res.stdout || '').trim()}`);
+    throw new Error(`${cmd} ${args.join(' ')} 失败（退出码 ${res.status}）：${(res.stderr || res.stdout || '').trim()}`);
   }
   return res;
 }
 
-function publishToGitHub({ repo, tag, sourceName, outDir, index, builtArchiveNames, forceUpload }) {
-  runGh(['auth', 'status']);
-  const exists = runGh(['release', 'view', tag, '--repo', repo], { allowFail: true }).status === 0;
-  const remoteShaByArchive = new Map();
+function runGh(args, options = {}) {
+  return runCmd('gh', args, options);
+}
 
-  if (exists && !forceUpload) {
-    const tmpIndex = join(outDir, '.remote-index.json');
-    const dl = runGh(['release', 'download', tag, '--repo', repo, '--pattern', 'resources-index.json', '--output', tmpIndex, '--clobber'], { allowFail: true });
-    if (dl.status === 0 && existsSync(tmpIndex)) {
-      try {
-        const remote = JSON.parse(readFileSync(tmpIndex, 'utf8'));
-        for (const b of remote.bundles ?? []) {
-          if (b.archiveName && b.archiveSha256) remoteShaByArchive.set(b.archiveName, b.archiveSha256);
-        }
-      } catch {
-        // Ignore malformed remote index and upload all built archives.
-      }
-    }
+async function uploadWithRetry(tag, repo, filePath, label) {
+  let lastErr = '';
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const res = runGh(['release', 'upload', tag, filePath, '--repo', repo, '--clobber'], { allowFail: true });
+    if (res.status === 0) return;
+    lastErr = (res.stderr || res.stdout || '').trim();
+    process.stderr.write(`[重试 ${attempt}/4] 上传 ${label} 失败：${lastErr}\n`);
+    if (attempt < 4) await new Promise(r => setTimeout(r, attempt * 3000));
   }
+  throw new Error(`上传 ${label} 连续失败：${lastErr}`);
+}
 
-  const notesFile = join(outDir, 'DOWNLOADS.md');
-  if (!exists) {
+function prepareGitHubRelease({ repo, tag, sourceName, outDir, forceUpload }) {
+  runGh(['auth', 'status']);
+  const view = runGh(['release', 'view', tag, '--repo', repo, '--json', 'assets'], { allowFail: true });
+  const existingSizes = new Map();
+  const remoteShaByArchive = new Map();
+  let remoteIndex = null;
+
+  if (view.status !== 0) {
     process.stdout.write(`正在创建独立离线资源 Release ${tag}（强制 --latest=false，不影响客户端最新版）...\n`);
     runGh([
       'release', 'create', tag,
       '--repo', repo,
       '--title', `${sourceName} (${tag})`,
-      '--notes-file', notesFile,
+      '--notes', `${sourceName}（${tag}）正在上传离线资源包，请稍候刷新。`,
       '--latest=false',
     ]);
-  }
-
-  let uploaded = 0;
-  let skipped = 0;
-  for (const bundle of index.bundles) {
-    if (!builtArchiveNames.has(bundle.archiveName)) continue;
-    const archivePath = join(outDir, bundle.archiveName);
-    if (!forceUpload && remoteShaByArchive.get(bundle.archiveName) === bundle.archiveSha256) {
-      skipped++;
-      continue;
+  } else {
+    try {
+      const parsed = JSON.parse(view.stdout);
+      for (const a of parsed.assets ?? []) {
+        if (a.name && typeof a.size === 'number') existingSizes.set(a.name, a.size);
+      }
+    } catch {
+      // Ignore malformed JSON.
     }
-    process.stdout.write(`正在上传 ${bundle.archiveName}（${formatMiB(bundle.archiveBytes)}）到 ${repo}@${tag}...\n`);
-    runGh(['release', 'upload', tag, archivePath, '--repo', repo, '--clobber']);
-    uploaded++;
+    const tmpIndex = join(outDir, '.remote-index.json');
+    const dl = runGh(['release', 'download', tag, '--repo', repo, '--pattern', 'resources-index.json', '--output', tmpIndex, '--clobber'], { allowFail: true });
+    if (dl.status === 0 && existsSync(tmpIndex)) {
+      try {
+        remoteIndex = JSON.parse(readFileSync(tmpIndex, 'utf8'));
+        if (!forceUpload) {
+          for (const b of remoteIndex.bundles ?? []) {
+            if (b.archiveName && b.archiveSha256) remoteShaByArchive.set(b.archiveName, b.archiveSha256);
+          }
+        }
+      } catch {
+        remoteIndex = null;
+      }
+    }
   }
+  return { existingSizes, remoteShaByArchive, remoteIndex };
+}
 
+async function finalizeGitHubRelease({ repo, tag, sourceName, outDir, uploaded, skipped }) {
+  const notesFile = join(outDir, 'DOWNLOADS.md');
   process.stdout.write(`正在上传 resources-index.json 与 SHA256SUMS.txt 并更新 Release 说明...\n`);
-  runGh([
-    'release', 'upload', tag,
-    join(outDir, 'resources-index.json'),
-    join(outDir, 'SHA256SUMS.txt'),
-    '--repo', repo,
-    '--clobber',
-  ]);
+  await uploadWithRetry(tag, repo, join(outDir, 'resources-index.json'), 'resources-index.json');
+  await uploadWithRetry(tag, repo, join(outDir, 'SHA256SUMS.txt'), 'SHA256SUMS.txt');
   runGh([
     'release', 'edit', tag,
     '--repo', repo,
@@ -492,6 +514,8 @@ async function main() {
       'source-name': { type: 'string' },
       'base-url': { type: 'string' },
       'publish-github': { type: 'boolean', default: false },
+      'pull-lfs': { type: 'boolean', default: false },
+      'clean-after-upload': { type: 'boolean', default: false },
       'force-upload': { type: 'boolean', default: false },
       help: { type: 'boolean', default: false },
     },
@@ -510,6 +534,10 @@ async function main() {
   const sourceName = (values['source-name'] ?? DEFAULT_SOURCE_NAME).trim();
   const baseUrl = (values['base-url'] ?? `https://github.com/${repo}/releases/download/${releaseTag}`).replace(/\/+$/u, '');
   const filters = (values.filter ?? '').split(',').map(s => s.trim()).filter(Boolean);
+  const publish = Boolean(values['publish-github']);
+  const pullLfs = Boolean(values['pull-lfs']);
+  const cleanAfterUpload = Boolean(values['clean-after-upload']);
+  const forceUpload = Boolean(values['force-upload']);
 
   if (!/^[A-Za-z0-9._-]+$/u.test(releaseTag) || /^v\d+\.\d+\.\d+/i.test(releaseTag)) {
     throw new Error(`release-tag "${releaseTag}" 无效：离线资源标签禁止使用客户端版本号格式 vX.Y.Z`);
@@ -535,6 +563,11 @@ async function main() {
     throw new Error(`在 ${canonicalSource} 中未找到匹配的离线资源目录`);
   }
 
+  let ghState = null;
+  if (publish) {
+    ghState = prepareGitHubRelease({ repo, tag: releaseTag, sourceName, outDir, forceUpload });
+  }
+
   const generatedAt = new Date().toISOString().replace(/\.\d{3}Z$/u, 'Z');
   const merged = new Map();
   if (values['base-index']) {
@@ -542,15 +575,47 @@ async function main() {
     for (const item of baseDoc.bundles ?? []) {
       if (item && typeof item.key === 'string') merged.set(item.key, item);
     }
+  } else if (filters.length > 0 && ghState?.remoteIndex?.bundles) {
+    for (const item of ghState.remoteIndex.bundles) {
+      if (item && typeof item.key === 'string') merged.set(item.key, item);
+    }
   }
 
-  const builtArchiveNames = new Set();
+  let uploaded = 0;
+  let skipped = 0;
   for (const dirName of entries) {
+    if (pullLfs) {
+      process.stdout.write(`正在拉取 LFS 实体：offline-resources/${dirName}/* ...\n`);
+      runCmd('git', ['lfs', 'pull', `--include=offline-resources/${dirName}/*`]);
+    }
     const dirAbs = join(canonicalSource, dirName);
     const bundle = await verifyAndPackageBundle(dirName, dirAbs, outDir, catalogMap, generatedAt);
     merged.set(bundle.key, bundle);
-    builtArchiveNames.add(bundle.archiveName);
     process.stdout.write(`已打包 ${bundle.archiveName}（${bundle.fileCount} 文件，${formatMiB(bundle.archiveBytes)}，sha256=${bundle.archiveSha256.slice(0, 12)}）\n`);
+
+    if (publish && ghState) {
+      const archivePath = join(outDir, bundle.archiveName);
+      const alreadyVerifiedSha = ghState.remoteShaByArchive.get(bundle.archiveName) === bundle.archiveSha256;
+      const alreadySameSizeNoIndex = !ghState.remoteIndex && ghState.existingSizes.get(bundle.archiveName) === bundle.archiveBytes;
+      if (!forceUpload && (alreadyVerifiedSha || alreadySameSizeNoIndex)) {
+        skipped++;
+        process.stdout.write(`跳过未变化资源包 ${bundle.archiveName}\n`);
+      } else {
+        process.stdout.write(`正在上传 ${bundle.archiveName}（${formatMiB(bundle.archiveBytes)}）到 ${repo}@${releaseTag}...\n`);
+        await uploadWithRetry(releaseTag, repo, archivePath, bundle.archiveName);
+        uploaded++;
+      }
+      if (cleanAfterUpload) {
+        await rm(archivePath, { force: true });
+      }
+    }
+    if (pullLfs && cleanAfterUpload) {
+      // Restore working tree files back to lightweight LFS pointers while keeping deduplicated .git/lfs/objects.
+      runCmd('git', ['checkout', '--', `offline-resources/${dirName}`], {
+        allowFail: true,
+        env: { GIT_LFS_SKIP_SMUDGE: '1' },
+      });
+    }
   }
 
   const bundles = Array.from(merged.values()).sort((a, b) => a.key.localeCompare(b.key));
@@ -578,16 +643,8 @@ async function main() {
   process.stdout.write(`\n已生成 ${bundles.length} 个离线资源包索引至：${outDir}\n`);
   process.stdout.write(`- resources-index.json\n- SHA256SUMS.txt\n- DOWNLOADS.md\n`);
 
-  if (values['publish-github']) {
-    publishToGitHub({
-      repo,
-      tag: releaseTag,
-      sourceName,
-      outDir,
-      index,
-      builtArchiveNames,
-      forceUpload: Boolean(values['force-upload']),
-    });
+  if (publish) {
+    await finalizeGitHubRelease({ repo, tag: releaseTag, sourceName, outDir, uploaded, skipped });
   }
 }
 
