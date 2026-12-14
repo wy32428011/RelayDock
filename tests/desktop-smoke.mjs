@@ -105,7 +105,9 @@ try {
         try {
           await webClipboard.writeText(`${sample}-web`);
           const webRead = await webClipboard.readText();
-          webClipboardStatus = webRead === `${sample}-web` ? 'ok' : `mismatch:${webRead}`;
+          webClipboardStatus = webRead.replace(/\r\n/gu, '\n') === `${sample}-web`
+            ? 'ok'
+            : `mismatch:${JSON.stringify(webRead)}`;
         } catch (error) {
           webClipboardStatus = `error:${error?.name ?? 'Error'}:${error?.message ?? ''}`;
         }
@@ -123,7 +125,7 @@ try {
   const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
   if (!clipboardCheck.unavailable || !headlessLinux) {
     assert.equal(clipboardCheck.ok, true, 'clipboard.writeText 应写入成功');
-    assert.equal(clipboardCheck.text, clipboardSample, 'clipboard.readText 应读回已写入的文本');
+    assert.equal(clipboardCheck.text.replace(/\r\n/gu, '\n'), clipboardSample, 'clipboard.readText 应读回已写入的文本');
     assert.ok(
       clipboardCheck.webClipboardStatus === 'skipped' || clipboardCheck.webClipboardStatus === 'ok',
       `navigator.clipboard 应在受信任窗口可用（${clipboardCheck.webClipboardStatus}）`,
