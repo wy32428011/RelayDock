@@ -4,6 +4,24 @@
 
 ---
 
+## v0.1.14（2026-12-14）
+
+### 变更内容：修复远程终端复制粘贴失效问题并完善跨平台快捷键与右键菜单
+
+1. **新增 Electron 主进程受控文本剪贴板 IPC 并收窄会话剪贴板权限白名单**
+   - 在 `packages/protocol/index.ts` 与 `apps/desktop/src/preload/channels.ts` 新增受控桌面方法 `clipboard.readText`（`{} -> { text: string }`）与 `clipboard.writeText`（`{ text: string } -> { ok: boolean }`），在 `apps/desktop/src/main/validation.ts` 与 `apps/desktop/src/main/desktop.ts` 补齐基于 UTF-8 字节长度（`<= MAX_FRAME`）的严格校验、受信任窗口来源校验与 Electron 45 异步 `clipboard` 读写实现，全程不记录任何剪贴板内容。
+   - 在 `apps/desktop/src/main/validation.ts` 与 `desktop.ts` 抽出 `isSessionPermissionAllowed`，将 `secureSession` 原先全拒绝策略调整为仅对受信任主窗口 `rendererEntry` 主框架放行 `clipboard-read` 与 `clipboard-sanitized-write`（其余权限与子帧/非受信任来源保持严格拒绝），同时恢复应用内其他 `navigator.clipboard` 复制入口并保留 macOS 原生编辑菜单角色。
+2. **修复远程终端选区复制、粘贴快捷键、右键菜单与焦点交互体验**
+   - 新增共享渲染层剪贴板助手 `apps/desktop/src/renderer/lib/clipboard.ts`（优先调用主进程受控 IPC，并在浏览器预览/测试环境回退至 `navigator.clipboard` 与离屏 `execCommand('copy')`），接入 `apps/desktop/src/renderer/widgets/terminal.tsx` 与 `terminal-files.tsx`。
+   - 完善 `terminal.tsx` 跨平台快捷键识别（`classifyTerminalShortcut`，兼容 IME `Process`/`event.code` 并忽略 `Alt` 组合）：Windows/Linux 下 `Ctrl+C` 有选区时复制并清除选区、无选区发送 `SIGINT`（`\x03`），支持 `Ctrl+Shift+C`/`Ctrl+Insert` 复制与 `Ctrl+V`/`Ctrl+Shift+V`/`Shift+Insert` 粘贴；macOS 下 `⌘C`/`⌘V` 与 `Ctrl+Shift+C/V` 负责复制粘贴、保留原生 `Ctrl+C` 中断与 `Ctrl+V` 透传，并补充重复按键抑制、捕获阶段 120ms 粘贴去重、断开会话仍可复制以及工具栏聚焦时原生 `copy` 事件兜底。
+   - 新增终端右键菜单（复制、粘贴、全选、清屏，支持视口边界防溢出与快捷键/外部点击关闭）、防止工具栏按钮抢夺焦点与清空选区、用不触发终端高度变化与远端 PTY `SIGWINCH` 的按钮内瞬时「已复制」状态替代横幅提示、补充失焦选区高亮并更新底栏快捷键说明。
+3. **补齐主进程边界单测、前端组件单测与 Electron 桌面冒烟验证**
+   - 在 `apps/desktop/src/main/boundary.test.ts` 补齐 `clipboard.readText`/`clipboard.writeText` 参数与字节上限校验及 `isSessionPermissionAllowed` 权限边界单测；在 `apps/desktop/src/renderer/lib/clipboard.test.tsx` 与 `widgets.test.tsx` 补齐剪贴板助手与终端快捷键/右键菜单/跨平台交互单测；在 `tests/desktop-smoke.mjs` 增加真实 Electron 剪贴板往返与非法参数拦截检查。
+4. **同步升级版本号至 `0.1.14`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 版本号为 `0.1.14`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.13（2026-12-14）
 
 ### 变更内容：「镜像打包」功能新增多端口映射支持（TCP/UDP、宿主机端口自定义与旧方案兼容）

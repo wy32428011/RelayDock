@@ -4,9 +4,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Bridge, CoreEvent, CustomApp, Host, Methods, MigrationPreview, OfflineResource, Settings, Task } from '@relaydock/protocol';
 import { WorkspacePane } from './index';
 import type { WorkspacePaneProps } from './index';
+import { classifyTerminalShortcut } from './terminal';
 import { parentRemotePath, redactExport, restoreNewlines } from './text';
 
-const termMock = vi.hoisted(() => ({ write: vi.fn(), typed: undefined as ((value: string) => void) | undefined }));
+const termMock = vi.hoisted(() => ({
+  write: vi.fn(),
+  focus: vi.fn(),
+  paste: vi.fn(),
+  clear: vi.fn(),
+  clearSelection: vi.fn(),
+  selectAll: vi.fn(),
+  typed: undefined as ((value: string) => void) | undefined,
+  keyHandler: undefined as ((event: KeyboardEvent) => boolean) | undefined,
+  selectionText: '',
+  allText: 'line-1\nline-2',
+  selectionListener: undefined as (() => void) | undefined,
+  setSelection(text: string) {
+    this.selectionText = text;
+    this.selectionListener?.();
+  },
+}));
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
     static strings = { promptLabel: '', tooMuchOutput: '' };
@@ -15,13 +32,36 @@ vi.mock('@xterm/xterm', () => ({
     options = { disableStdin: true };
     loadAddon() { /* No browser canvas in these bridge tests. */ }
     open() { /* No browser canvas in these bridge tests. */ }
-    onData(listener: (value: string) => void) { termMock.typed = listener; return { dispose() { termMock.typed = undefined; } }; }
+    onData(listener: (value: string) => void) {
+      termMock.typed = listener;
+      return { dispose() { if (termMock.typed === listener) termMock.typed = undefined; } };
+    }
     onBinary() { return { dispose() { /* Not exercised here. */ } }; }
-    onSelectionChange() { return { dispose() { /* Not exercised here. */ } }; }
-    attachCustomKeyEventHandler() { /* No browser canvas in these bridge tests. */ }
+    onSelectionChange(listener: () => void) {
+      termMock.selectionListener = listener;
+      return { dispose() { if (termMock.selectionListener === listener) termMock.selectionListener = undefined; } };
+    }
+    attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) { termMock.keyHandler = handler; }
+    hasSelection() { return termMock.selectionText.length > 0; }
+    getSelection() { return termMock.selectionText; }
+    clearSelection() {
+      termMock.clearSelection();
+      termMock.selectionText = '';
+      termMock.selectionListener?.();
+    }
+    selectAll() {
+      termMock.selectAll();
+      termMock.selectionText = termMock.allText;
+      termMock.selectionListener?.();
+    }
+    clear() { termMock.clear(); }
+    paste(text: string) {
+      termMock.paste(text);
+      if (!this.options.disableStdin) termMock.typed?.(text.replace(/\r?\n/g, '\r'));
+    }
     write(...args: unknown[]) { termMock.write(...args); }
-    focus() { /* No browser canvas in these bridge tests. */ }
-    reset() { /* No browser canvas in these bridge tests. */ }
+    focus() { termMock.focus(); }
+    reset() { termMock.selectionText = ''; }
     dispose() { /* No browser canvas in these bridge tests. */ }
   },
 }));
@@ -58,13 +98,27 @@ function accept(label: string) { fireEvent.click(within(modal()).getByRole('butt
 
 beforeEach(() => {
   termMock.write.mockClear();
+  termMock.focus.mockClear();
+  termMock.paste.mockClear();
+  termMock.clear.mockClear();
+  termMock.clearSelection.mockClear();
+  termMock.selectAll.mockClear();
+  termMock.typed = undefined;
+  termMock.keyHandler = undefined;
+  termMock.selectionText = '';
+  termMock.allText = 'line-1\nline-2';
+  termMock.selectionListener = undefined;
   vi.stubGlobal('ResizeObserver', class { observe() { /* Fixed synthetic size. */ } disconnect() { /* Nothing registered. */ } });
   if (!HTMLDialogElement.prototype.showModal) {
     Object.defineProperty(HTMLDialogElement.prototype, 'showModal', { configurable: true, value(this: HTMLDialogElement) { this.setAttribute('open', ''); } });
     Object.defineProperty(HTMLDialogElement.prototype, 'close', { configurable: true, value(this: HTMLDialogElement) { this.removeAttribute('open'); } });
   }
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+});
 
 describe('RelayDock 工作区 · 合成桥接', () => {
   it('只向匹配的 PTY 发送字节，主机移除后关闭旧会话', async () => {
@@ -324,6 +378,312 @@ describe('RelayDock 工作区 · 合成桥接', () => {
       ['files.upload', { hostId: host.id, path: '/mnt/disk02/webapp/index.html', token: 'clip-file-token', overwrite: true, confirmed: true }],
       ['files.upload', { hostId: host.id, path: '/mnt/disk02/webapp/static', token: 'clip-dir-token', overwrite: true, confirmed: true }],
     ]));
+  });
+
+  it('终端快捷键支持 Ctrl+C 选区复制与无选区中断、Ctrl+Shift+C / Ctrl+Insert / Cmd+C 复制及 Alt 透传', async () => {
+    const { api, call } = fixture({
+      'terminal.open': () => ({ sessionId: 'pty-copy' }),
+      'terminal.close': () => ({ ok: true }),
+      'terminal.input': () => ({ ok: true }),
+      'files.list': () => ({ path: '/opt', entries: [] }),
+      'clipboard.writeText': () => ({ ok: true }),
+    });
+    render(pane(api, 'terminal', { host, hosts: [host] }));
+    fireEvent.click(await screen.findByRole('button', { name: '建立会话' }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.open', expect.objectContaining({ hostId: host.id })));
+
+    const dispatchKey = (init: KeyboardEventInit, type = 'keydown') => {
+      const event = new KeyboardEvent(type, { cancelable: true, ...init });
+      const handled = termMock.keyHandler?.(event);
+      return { event, handled };
+    };
+
+    // Ctrl+C without selection passes through to xterm (SIGINT).
+    expect(dispatchKey({ key: 'c', ctrlKey: true }).handled).toBe(true);
+    expect(call.mock.calls.some(([m]) => m === 'clipboard.writeText')).toBe(false);
+
+    // Ctrl+C with selection copies via IPC, clears selection, and shows non-layout-shifting button feedback.
+    act(() => termMock.setSelection('selected output'));
+    const ctrlC = dispatchKey({ key: 'c', ctrlKey: true });
+    expect(ctrlC.handled).toBe(false);
+    expect(ctrlC.event.defaultPrevented).toBe(true);
+    await waitFor(() => expect(call).toHaveBeenCalledWith('clipboard.writeText', { text: 'selected output' }));
+    await waitFor(() => expect(termMock.clearSelection).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole('button', { name: '已复制' })).toBeTruthy();
+    expect(screen.queryByText('已复制终端选区。')).toBeNull();
+
+    // Key-repeat while holding Ctrl+C stays suppressed; releasing C or Control resets suppression so next Ctrl+C passes through.
+    expect(dispatchKey({ key: 'c', ctrlKey: true, repeat: true }).handled).toBe(false);
+    expect(dispatchKey({ key: 'c', ctrlKey: true }, 'keyup').handled).toBe(false);
+    expect(dispatchKey({ key: 'c', ctrlKey: true }).handled).toBe(true);
+
+    // Releasing Control before C also clears suppressCtrlC (ctrlKey is false on keyup).
+    act(() => termMock.setSelection('release ctrl first'));
+    expect(dispatchKey({ key: 'c', ctrlKey: true }).handled).toBe(false);
+    await waitFor(() => expect(termMock.clearSelection).toHaveBeenCalledTimes(2));
+    expect(dispatchKey({ key: 'Control', ctrlKey: false }, 'keyup').handled).toBe(true);
+    expect(dispatchKey({ key: 'c', ctrlKey: false }, 'keyup').handled).toBe(true);
+    expect(dispatchKey({ key: 'c', ctrlKey: true, repeat: true }).handled).toBe(true);
+
+    // Ctrl+Shift+C, Ctrl+Insert, Cmd+C, and IME Process+KeyC copy without clearing selection.
+    act(() => termMock.setSelection('keep highlighted'));
+    for (const init of [
+      { key: 'C', ctrlKey: true, shiftKey: true },
+      { key: 'Insert', code: 'Insert', ctrlKey: true },
+      { key: 'c', metaKey: true },
+      { key: 'Process', code: 'KeyC', ctrlKey: true, shiftKey: true },
+    ]) {
+      const res = dispatchKey(init);
+      expect(res.handled).toBe(false);
+      expect(res.event.defaultPrevented).toBe(true);
+    }
+    await waitFor(() => expect(call.mock.calls.filter(([m]) => m === 'clipboard.writeText')).toHaveLength(6));
+    expect(termMock.clearSelection).toHaveBeenCalledTimes(2);
+    expect(termMock.selectionText).toBe('keep highlighted');
+
+    // Ctrl+Shift+C / Ctrl+Insert / Cmd+C with empty selection still return false (never send ^C or escape sequences).
+    act(() => termMock.setSelection(''));
+    expect(dispatchKey({ key: 'C', ctrlKey: true, shiftKey: true }).handled).toBe(false);
+    expect(dispatchKey({ key: 'Insert', code: 'Insert', ctrlKey: true }).handled).toBe(false);
+    expect(dispatchKey({ key: 'c', metaKey: true }).handled).toBe(false);
+
+    // Alt combinations pass through to xterm.
+    expect(dispatchKey({ key: 'c', altKey: true }).handled).toBe(true);
+    expect(dispatchKey({ key: 'c', ctrlKey: true, altKey: true }).handled).toBe(true);
+  });
+
+  it('终端粘贴快捷键支持 Ctrl+V / Ctrl+Shift+V / Shift+Insert / Cmd+V、防重复粘贴与空剪贴板处理', async () => {
+    let clipboardValue = 'echo hello\n';
+    const { api, call } = fixture({
+      'terminal.open': () => ({ sessionId: 'pty-paste' }),
+      'terminal.close': () => ({ ok: true }),
+      'terminal.input': () => ({ ok: true }),
+      'files.list': () => ({ path: '/opt', entries: [] }),
+      'clipboard.readText': () => ({ text: clipboardValue }),
+    });
+    const { container } = render(pane(api, 'terminal', { host, hosts: [host] }));
+    fireEvent.click(await screen.findByRole('button', { name: '建立会话' }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.open', expect.objectContaining({ hostId: host.id })));
+
+    const dispatchKey = (init: KeyboardEventInit) => {
+      const event = new KeyboardEvent('keydown', { cancelable: true, ...init });
+      const handled = termMock.keyHandler?.(event);
+      return { event, handled };
+    };
+
+    for (const init of [
+      { key: 'v', ctrlKey: true },
+      { key: 'V', ctrlKey: true, shiftKey: true },
+      { key: 'Insert', code: 'Insert', shiftKey: true },
+      { key: 'v', metaKey: true },
+    ]) {
+      const res = dispatchKey(init);
+      expect(res.handled).toBe(false);
+      expect(res.event.defaultPrevented).toBe(true);
+    }
+
+    await waitFor(() => expect(termMock.paste).toHaveBeenCalledTimes(4));
+    expect(termMock.paste).toHaveBeenCalledWith('echo hello\n');
+    await waitFor(() => expect(call.mock.calls.some(([m]) => m === 'terminal.input')).toBe(true));
+
+    // A native DOM paste event arriving right after shortcut keydown is suppressed (no double paste).
+    const xtermContainer = container.querySelector('.rd-w-xterm')!;
+    const dupPaste = new Event('paste', { bubbles: true, cancelable: true });
+    xtermContainer.dispatchEvent(dupPaste);
+    expect(dupPaste.defaultPrevented).toBe(true);
+
+    // Empty clipboard string from IPC does not show an error notice or paste empty string.
+    clipboardValue = '';
+    termMock.paste.mockClear();
+    dispatchKey({ key: 'v', ctrlKey: true });
+    await waitFor(() => expect(call.mock.calls.filter(([m]) => m === 'clipboard.readText')).toHaveLength(5));
+    expect(termMock.paste).not.toHaveBeenCalled();
+    expect(screen.queryByText(/系统未允许主动读取剪贴板/)).toBeNull();
+  });
+
+  it('终端工具栏按钮、断开状态复制、右键菜单（复制/粘贴/全选/清屏）与文件面板路径复制正常工作', async () => {
+    const { api, call } = fixture({
+      'terminal.open': () => ({ sessionId: 'pty-ctx' }),
+      'terminal.close': () => ({ ok: true }),
+      'terminal.input': () => ({ ok: true }),
+      'files.list': () => ({
+        path: '/opt',
+        entries: [{ name: 'nginx.conf', path: '/opt/nginx.conf', size: 128, directory: false }],
+      }),
+      'clipboard.writeText': () => ({ ok: true }),
+      'clipboard.readText': () => ({ text: 'pwd\n' }),
+    });
+    const { container } = render(pane(api, 'terminal', { host, hosts: [host] }));
+    const fileCell = await screen.findByText('nginx.conf');
+
+    const copyBtn = screen.getByRole<HTMLButtonElement>('button', { name: '复制选区' });
+    const pasteBtn = screen.getByRole<HTMLButtonElement>('button', { name: '粘贴' });
+    expect(copyBtn.disabled).toBe(true);
+    expect(pasteBtn.disabled).toBe(true);
+
+    // Disconnected terminal still allows copying selected output via toolbar, keyboard, and context menu.
+    act(() => termMock.setSelection('offline log line'));
+    expect(copyBtn.disabled).toBe(false);
+
+    // Toolbar buttons preventDefault on mousedown so xterm focus/selection is preserved.
+    const copyMouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    copyBtn.dispatchEvent(copyMouseDown);
+    expect(copyMouseDown.defaultPrevented).toBe(true);
+
+    termMock.focus.mockClear();
+    fireEvent.click(copyBtn);
+    await waitFor(() => expect(call).toHaveBeenCalledWith('clipboard.writeText', { text: 'offline log line' }));
+    expect(termMock.focus).toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '已复制' })).toBeTruthy();
+    expect(screen.queryByText('已复制终端选区。')).toBeNull();
+
+    // Right-click context menu on disconnected terminal: copy enabled, paste disabled.
+    const termView = container.querySelector('.rd-w-terminal-view')!;
+    fireEvent.contextMenu(termView, { clientX: 120, clientY: 140 });
+    const disconnectedMenu = screen.getByRole('menu', { name: '终端操作菜单' });
+    expect(within(disconnectedMenu).getByRole<HTMLButtonElement>('menuitem', { name: /复制/ }).disabled).toBe(false);
+    expect(within(disconnectedMenu).getByRole<HTMLButtonElement>('menuitem', { name: /粘贴/ }).disabled).toBe(true);
+
+    // Escape closes context menu.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('menu', { name: '终端操作菜单' })).toBeNull();
+
+    // Connect terminal, then test context menu 复制 / 粘贴 / 全选 / 清屏.
+    fireEvent.click(button('建立会话'));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.open', expect.objectContaining({ hostId: host.id })));
+    expect(pasteBtn.disabled).toBe(false);
+
+    const pasteMouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    pasteBtn.dispatchEvent(pasteMouseDown);
+    expect(pasteMouseDown.defaultPrevented).toBe(true);
+
+    fireEvent.contextMenu(termView, { clientX: 100, clientY: 120 });
+    const menu1 = screen.getByRole('menu', { name: '终端操作菜单' });
+    fireEvent.click(within(menu1).getByRole('menuitem', { name: '全选' }));
+    expect(termMock.selectAll).toHaveBeenCalledTimes(1);
+    expect(termMock.selectionText).toBe('line-1\nline-2');
+
+    fireEvent.contextMenu(termView, { clientX: 100, clientY: 120 });
+    const menu2 = screen.getByRole('menu', { name: '终端操作菜单' });
+    const copyMenuItem = within(menu2).getByRole('menuitem', { name: /复制/ });
+    const itemMouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    copyMenuItem.dispatchEvent(itemMouseDown);
+    expect(itemMouseDown.defaultPrevented).toBe(true);
+    fireEvent.click(copyMenuItem);
+    await waitFor(() => expect(call).toHaveBeenCalledWith('clipboard.writeText', { text: 'line-1\nline-2' }));
+
+    fireEvent.contextMenu(termView, { clientX: 100, clientY: 120 });
+    const menu3 = screen.getByRole('menu', { name: '终端操作菜单' });
+    fireEvent.click(within(menu3).getByRole('menuitem', { name: /粘贴/ }));
+    await waitFor(() => expect(termMock.paste).toHaveBeenCalledWith('pwd\n'));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.input', {
+      sessionId: 'pty-ctx',
+      bytesB64: bytes64('pwd\r'),
+    }));
+
+    fireEvent.contextMenu(termView, { clientX: 100, clientY: 120 });
+    const menu4 = screen.getByRole('menu', { name: '终端操作菜单' });
+    fireEvent.click(within(menu4).getByRole('menuitem', { name: '清屏' }));
+    expect(termMock.clear).toHaveBeenCalledTimes(1);
+    expect(termMock.selectionText).toBe('');
+
+    // Outside click also closes context menu.
+    fireEvent.contextMenu(termView, { clientX: 100, clientY: 120 });
+    expect(screen.getByRole('menu', { name: '终端操作菜单' })).toBeTruthy();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole('menu', { name: '终端操作菜单' })).toBeNull();
+
+    // File panel copy full path uses shared clipboard.writeText IPC.
+    fireEvent.contextMenu(fileCell);
+    const fileMenu = screen.getByRole('menu', { name: '文件操作菜单' });
+    fireEvent.click(within(fileMenu).getByRole('menuitem', { name: '更多' }));
+    const moreMenu = screen.getByRole('menu', { name: '更多文件操作' });
+    fireEvent.click(within(moreMenu).getByRole('menuitem', { name: '复制完整路径' }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('clipboard.writeText', { text: '/opt/nginx.conf' }));
+  });
+
+  it('剪贴板写入或读取彻底受拒时显示提示并保留终端选区', async () => {
+    const { api, call } = fixture({
+      'terminal.open': () => ({ sessionId: 'pty-denied' }),
+      'terminal.close': () => ({ ok: true }),
+      'files.list': () => ({ path: '/opt', entries: [] }),
+      'clipboard.writeText': () => { throw new Error('denied'); },
+      'clipboard.readText': () => { throw new Error('denied'); },
+    });
+    render(pane(api, 'terminal', { host, hosts: [host] }));
+    fireEvent.click(await screen.findByRole('button', { name: '建立会话' }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.open', expect.objectContaining({ hostId: host.id })));
+
+    act(() => termMock.setSelection('keep on copy error'));
+    const ctrlC = new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, cancelable: true });
+    expect(termMock.keyHandler?.(ctrlC)).toBe(false);
+    expect(await screen.findByText('系统未允许写入剪贴板。')).toBeTruthy();
+    expect(termMock.clearSelection).not.toHaveBeenCalled();
+    expect(termMock.selectionText).toBe('keep on copy error');
+
+    fireEvent.click(screen.getByRole('button', { name: '粘贴' }));
+    expect(await screen.findByText('系统未允许主动读取剪贴板。请使用系统粘贴快捷键。')).toBeTruthy();
+  });
+
+  it('macOS 与 Windows/Linux 快捷键分类一致，终端容器支持重复键防抖与焦点在工具栏时的原生 copy 事件回退', async () => {
+    const keyEv = (init: KeyboardEventInit) => new KeyboardEvent('keydown', init);
+
+    // macOS: plain Ctrl+C and plain Ctrl+V pass through to PTY (^C / ^V); Cmd+C/V and Ctrl+Shift+C/V copy/paste.
+    expect(classifyTerminalShortcut(keyEv({ key: 'c', ctrlKey: true }), true)).toBe('none');
+    expect(classifyTerminalShortcut(keyEv({ key: 'v', ctrlKey: true }), true)).toBe('none');
+    expect(classifyTerminalShortcut(keyEv({ key: 'c', metaKey: true }), true)).toBe('copy');
+    expect(classifyTerminalShortcut(keyEv({ key: 'C', ctrlKey: true, shiftKey: true }), true)).toBe('copy');
+    expect(classifyTerminalShortcut(keyEv({ key: 'Insert', code: 'Insert', ctrlKey: true }), true)).toBe('copy');
+    expect(classifyTerminalShortcut(keyEv({ key: 'v', metaKey: true }), true)).toBe('paste');
+    expect(classifyTerminalShortcut(keyEv({ key: 'V', ctrlKey: true, shiftKey: true }), true)).toBe('paste');
+    expect(classifyTerminalShortcut(keyEv({ key: 'Insert', code: 'Insert', shiftKey: true }), true)).toBe('paste');
+
+    // Non-macOS (Windows/Linux): plain Ctrl+C copies when selected, plain Ctrl+V pastes.
+    expect(classifyTerminalShortcut(keyEv({ key: 'c', ctrlKey: true }), false)).toBe('copy-if-selected');
+    expect(classifyTerminalShortcut(keyEv({ key: 'v', ctrlKey: true }), false)).toBe('paste');
+    expect(classifyTerminalShortcut(keyEv({ key: 'C', ctrlKey: true, shiftKey: true }), false)).toBe('copy');
+    expect(classifyTerminalShortcut(keyEv({ key: 'V', ctrlKey: true, shiftKey: true }), false)).toBe('paste');
+
+    const { api, call } = fixture({
+      'terminal.open': () => ({ sessionId: 'pty-sec' }),
+      'terminal.close': () => ({ ok: true }),
+      'files.list': () => ({ path: '/opt', entries: [] }),
+      'clipboard.writeText': () => ({ ok: true }),
+    });
+    render(pane(api, 'terminal', { host, hosts: [host] }));
+    fireEvent.click(await screen.findByRole('button', { name: '建立会话' }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.open', expect.objectContaining({ hostId: host.id })));
+
+    const disconnectBtn = screen.getByRole('button', { name: '断开会话' });
+    disconnectBtn.focus();
+    act(() => termMock.setSelection('toolbar focus text'));
+
+    // Section keydown copies once on initial press and ignores repeat events (no duplicate IPC calls).
+    fireEvent.keyDown(disconnectBtn, { key: 'C', ctrlKey: true, shiftKey: true, repeat: false });
+    fireEvent.keyDown(disconnectBtn, { key: 'C', ctrlKey: true, shiftKey: true, repeat: true });
+    fireEvent.keyDown(disconnectBtn, { key: 'C', ctrlKey: true, shiftKey: true, repeat: true });
+    await waitFor(() => expect(call.mock.calls.filter(([m]) => m === 'clipboard.writeText')).toHaveLength(1));
+    expect(call).toHaveBeenCalledWith('clipboard.writeText', { text: 'toolbar focus text' });
+
+    // Native DOM copy event fired while focus is on a toolbar button writes xterm selection into clipboardData.
+    act(() => termMock.setSelection('mac menu copy'));
+    const setData = vi.fn();
+    const copyEvent = new Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(copyEvent, 'clipboardData', { value: { setData } });
+    fireEvent(disconnectBtn, copyEvent);
+    expect(copyEvent.defaultPrevented).toBe(true);
+    expect(setData).toHaveBeenCalledWith('text/plain', 'mac menu copy');
+    expect(screen.getByRole('button', { name: '已复制' })).toBeTruthy();
+
+    // Native DOM copy is NOT hijacked when browser DOM selection is active.
+    const getSelectionSpy = vi.spyOn(window, 'getSelection').mockReturnValue({ toString: () => 'notice dom text' } as Selection);
+    const setDataDom = vi.fn();
+    const domCopyEvent = new Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(domCopyEvent, 'clipboardData', { value: { setData: setDataDom } });
+    fireEvent(disconnectBtn, domCopyEvent);
+    expect(domCopyEvent.defaultPrevented).toBe(false);
+    expect(setDataDom).not.toHaveBeenCalled();
+    getSelectionSpy.mockRestore();
   });
 
   it('文本写入提交原摘要并保留 CRLF；远端冲突后保留草稿', async () => {

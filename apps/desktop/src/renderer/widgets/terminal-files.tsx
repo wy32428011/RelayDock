@@ -5,6 +5,7 @@ import {
   Link2, LocateFixed, MoreHorizontal, Pencil, RefreshCw, Scissors, Search, Send, Shield, Trash2, Upload, X,
 } from 'lucide-react';
 import type { Bridge, FileEntry, Host, Methods } from '@relaydock/protocol';
+import { writeClipboardText } from '../lib/clipboard';
 import { Button, Empty, Notice, canConnect, faultText, formatBytes, formatDate, remoteTarget, requireOk, useAction, useConfirmation } from './ui';
 import { joinRemotePath, parentRemotePath, validLeaf } from './text';
 
@@ -974,7 +975,7 @@ export function TerminalFilePanel({
 
   async function copyText(text: string, label: string) {
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboardText(api, text);
       action.setNotice({ tone: 'info', text: `已复制${label}：${text}` });
     } catch {
       action.setNotice({ tone: 'info', text: `${label}：${text}` });

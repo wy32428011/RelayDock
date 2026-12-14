@@ -243,6 +243,8 @@ export interface ElectronMethods {
   }, {token: string; name: string}|null];
   'dialog.export': [{token: string; text: string}, {ok: boolean}];
   'clipboard.readFiles': [Empty, {token: string; name: string; directory: boolean}[]];
+  'clipboard.readText': [Empty, {text: string}];
+  'clipboard.writeText': [{text: string}, {ok: boolean}];
   'update.status': [Empty, UpdateState];
   'update.check': [Empty, UpdateState];
   'update.download': [Empty, UpdateState];

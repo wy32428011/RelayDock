@@ -1,5 +1,5 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, session } from 'electron';
-import type { IpcMainInvokeEvent, OpenDialogOptions, Session } from 'electron';
+import type { IpcMainInvokeEvent, OpenDialogOptions, Session, WebContents } from 'electron';
 import { lstatSync, mkdirSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -12,8 +12,8 @@ import { BridgeError, publicFault } from './faults';
 import { FileGrants } from './file-grants';
 import type { GrantScope } from './file-grants';
 import { isRecord } from './protocol';
-import { isMethod, validate } from './validation';
-import type { Purpose } from './validation';
+import { isMethod, isSessionPermissionAllowed, validate } from './validation';
+import type { Purpose, SessionPermissionContext } from './validation';
 import { APP_ID, PRODUCT_NAME, corePaths, rendererPath, rendererRequestAllowed, userDataPath } from './paths';
 import { AppUpdater } from './updater';
 
@@ -49,9 +49,38 @@ function publish(event: CoreEvent): void {
 }
 const core = new CoreProcess(publish);
 
+function trustedPermissionContext(
+  contents: WebContents | null | undefined,
+  details?: { isMainFrame?: boolean; requestingUrl?: string },
+): SessionPermissionContext {
+  const current = workspace;
+  const trustedWindow = Boolean(
+    current && !current.window.isDestroyed() && contents && !contents.isDestroyed() && contents === current.window.webContents,
+  );
+  let mainFrameUrl: string | undefined;
+  if (trustedWindow && contents) {
+    try {
+      mainFrameUrl = contents.mainFrame.url;
+    } catch {
+      mainFrameUrl = undefined;
+    }
+  }
+  return {
+    trustedWindow,
+    mainFrameUrl,
+    expectedEntry: rendererEntry,
+    isMainFrame: details?.isMainFrame,
+    requestingUrl: details?.requestingUrl,
+  };
+}
+
 function secureSession(ui: Session): void {
-  ui.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
-  ui.setPermissionCheckHandler(() => false);
+  ui.setPermissionRequestHandler((contents, permission, callback, details) => {
+    callback(isSessionPermissionAllowed(permission, trustedPermissionContext(contents, details)));
+  });
+  ui.setPermissionCheckHandler((contents, permission, _origin, details) => (
+    isSessionPermissionAllowed(permission, trustedPermissionContext(contents, details))
+  ));
   ui.setDevicePermissionHandler(() => false);
   ui.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   ui.on('will-download', event => event.preventDefault());
@@ -261,6 +290,24 @@ function registerCalls(): void {
       }
       if (method === 'clipboard.readFiles') {
         return { ok: true, result: await readClipboardFiles(scope, stillAllowed) };
+      }
+      if (method === 'clipboard.readText') {
+        try {
+          const text = await clipboard.readText();
+          if (!stillAllowed()) throw new BridgeError('BAD_SENDER', '当前窗口授权已失效，请重新操作。');
+          return { ok: true, result: { text: typeof text === 'string' ? text : '' } };
+        } catch (error) {
+          if (error instanceof BridgeError) throw error;
+          throw new BridgeError('CLIPBOARD_UNAVAILABLE', '无法读取系统剪贴板，请重试或使用系统粘贴快捷键。', true);
+        }
+      }
+      if (method === 'clipboard.writeText') {
+        try {
+          await clipboard.writeText(input.text as string);
+          return { ok: true, result: { ok: true } };
+        } catch {
+          throw new BridgeError('CLIPBOARD_UNAVAILABLE', '无法写入系统剪贴板，请稍后重试。', true);
+        }
       }
       if (!core.status.ready) throw new BridgeError('CORE_UNAVAILABLE', core.status.detail ?? '本地核心尚未就绪。');
       const params = await fileGrants.translate(method, input, scope);

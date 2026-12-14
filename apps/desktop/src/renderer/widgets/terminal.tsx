@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { PointerEvent as ReactPointerEvent } from 'react';
+import type {
+  ClipboardEvent as ReactClipboardEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
-  ChevronLeft, ChevronRight, ClipboardPaste, Copy, FolderOpen, Plug, PlugZap, Plus, SquareTerminal, X,
+  Check, ChevronLeft, ChevronRight, ClipboardPaste, Copy, Eraser, FolderOpen, Plug, PlugZap, Plus, SquareTerminal, TextSelect, X,
 } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import type { Bridge, CoreEvent, Host } from '@relaydock/protocol';
+import { readClipboardText, writeClipboardText } from '../lib/clipboard';
 import { Button, Empty, Notice, canConnect, faultText, remoteTarget, requireOk } from './ui';
 import type { NoticeValue } from './ui';
 import { TerminalFilePanel, type FileClipboard } from './terminal-files';
@@ -15,6 +21,11 @@ const INPUT_CHUNK = 4096;
 const MAX_INPUT_QUEUE = 256 * 1024;
 const MAX_EARLY_OUTPUT = 256 * 1024;
 const MAX_OUTPUT_BLOCK = 64 * 1024;
+const COPY_FEEDBACK_MS = 1500;
+const PASTE_DEDUPE_MS = 120;
+const COPY_ERROR_TEXT = '系统未允许写入剪贴板。';
+const PASTE_ERROR_TEXT = '系统未允许主动读取剪贴板。请使用系统粘贴快捷键。';
+const isMacPlatform = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 const encoder = new TextEncoder();
 
 Terminal.strings.promptLabel = '远程终端输入，Shift+Tab 返回操作区';
@@ -43,10 +54,44 @@ interface Session {
 interface Runtime {
   open: () => void;
   close: () => void;
-  copy: () => void;
+  copy: (options?: { clearSelection?: boolean }) => boolean;
+  getSelection: () => string;
+  markCopied: () => void;
   paste: () => void;
+  selectAll: () => void;
+  clear: () => void;
+  focus: () => void;
   fitAndFocus: () => void;
   sendInput: (text: string) => boolean;
+}
+
+export type TerminalShortcut = 'copy-if-selected' | 'copy' | 'paste' | 'none';
+
+function matchesKey(event: KeyboardEvent, letter: string, code: string): boolean {
+  const key = event.key.toLowerCase();
+  return key === letter || (event.key === 'Process' && event.code === code);
+}
+
+export function classifyTerminalShortcut(event: KeyboardEvent, isMac = isMacPlatform): TerminalShortcut {
+  if (event.altKey) return 'none';
+  const keyC = matchesKey(event, 'c', 'KeyC');
+  const keyV = matchesKey(event, 'v', 'KeyV');
+  const keyInsert = event.key === 'Insert' || event.code === 'Insert';
+
+  if ((event.ctrlKey && event.shiftKey && !event.metaKey && keyC) ||
+      (event.metaKey && !event.ctrlKey && !event.shiftKey && keyC) ||
+      (event.ctrlKey && !event.shiftKey && !event.metaKey && keyInsert)) {
+    return 'copy';
+  }
+  if (!isMac && event.ctrlKey && !event.shiftKey && !event.metaKey && keyC) {
+    return 'copy-if-selected';
+  }
+  if (((!isMac || event.shiftKey) && event.ctrlKey && !event.metaKey && keyV) ||
+      (event.metaKey && !event.ctrlKey && !event.shiftKey && keyV) ||
+      (!event.ctrlKey && event.shiftKey && !event.metaKey && keyInsert)) {
+    return 'paste';
+  }
+  return 'none';
 }
 
 function buildCdCommand(targetPath: string, os?: string): string | undefined {
@@ -102,6 +147,10 @@ function TerminalSessionView({ api, host, active, autoConnect, onStatusChange, o
   const [notice, setNotice] = useState<NoticeValue>();
   const [dimensions, setDimensions] = useState<Dimensions>();
   const [hasSelection, setHasSelection] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [menu, setMenu] = useState<{ x: number; y: number }>();
+  const menuRef = useRef<HTMLDivElement>(null);
+  const copiedTimer = useRef<number | undefined>(undefined);
 
   const updateStatus = useCallback((next: Status) => {
     setStatus(next);
@@ -112,7 +161,13 @@ function TerminalSessionView({ api, host, active, autoConnect, onStatusChange, o
     const element = container.current;
     if (!element) return;
     const terminal = new Terminal({
-      theme: { background: '#0B1422', foreground: '#E7EDF6', cursor: '#91CAFA', selectionBackground: '#35577F' },
+      theme: {
+        background: '#0B1422',
+        foreground: '#E7EDF6',
+        cursor: '#91CAFA',
+        selectionBackground: '#35577F',
+        selectionInactiveBackground: '#2A4566',
+      },
       fontFamily: 'Cascadia Mono, Consolas, "Microsoft YaHei UI", monospace', fontSize: 14, lineHeight: 1.2,
       scrollback: 3000, cursorBlink: true, disableStdin: true,
       // Remote output can contain OSC links. Never navigate outside the workbench from a PTY.
@@ -130,9 +185,15 @@ function TerminalSessionView({ api, host, active, autoConnect, onStatusChange, o
     let early: CoreEvent[] = [];
     let earlySize = 0;
     let earlyTruncated = false;
+    let suppressCtrlC = false;
+    let lastShortcutPasteAt = 0;
+    window.clearTimeout(copiedTimer.current);
+    copiedTimer.current = undefined;
     updateStatus('idle');
     setNotice(undefined);
     setHasSelection(false);
+    setCopied(false);
+    setMenu(undefined);
 
     function dropQueue(target: Session) {
       window.clearTimeout(target.inputTimer);
@@ -297,44 +358,129 @@ function TerminalSessionView({ api, host, active, autoConnect, onStatusChange, o
       setDimensions(old => old?.rows === next.rows && old.cols === next.cols ? old : next);
     }
 
-    async function copy() {
+    function syncSelection() {
       if (disposed) return;
-      const selected = terminal.getSelection();
-      if (!selected) return;
-      try {
-        await navigator.clipboard.writeText(selected);
-        if (!disposed) setNotice({ tone: 'success', text: '已复制终端选区。' });
-      } catch {
-        if (!disposed) setNotice({ tone: 'info', text: '系统未允许写入剪贴板。' });
+      const next = terminal.getSelection().length > 0;
+      setHasSelection(next);
+      if (next) {
+        window.clearTimeout(copiedTimer.current);
+        copiedTimer.current = undefined;
+        setCopied(false);
       }
+    }
+
+    function markCopied() {
+      if (disposed) return;
+      setNotice(prev => (prev?.text === COPY_ERROR_TEXT ? undefined : prev));
+      setCopied(true);
+      window.clearTimeout(copiedTimer.current);
+      copiedTimer.current = window.setTimeout(() => {
+        copiedTimer.current = undefined;
+        if (!disposed) setCopied(false);
+      }, COPY_FEEDBACK_MS);
+    }
+
+    async function writeSelection(selected: string, options?: { clearSelection?: boolean }) {
+      if (disposed || !selected) return;
+      try {
+        await writeClipboardText(api, selected);
+        if (disposed) return;
+        if (options?.clearSelection && terminal.getSelection() === selected) {
+          terminal.clearSelection();
+          setHasSelection(false);
+        }
+        markCopied();
+        terminal.focus();
+      } catch {
+        if (!disposed) {
+          setNotice({ tone: 'info', text: COPY_ERROR_TEXT });
+          terminal.focus();
+        }
+      }
+    }
+
+    function copy(options?: { clearSelection?: boolean }): boolean {
+      if (disposed) return false;
+      const selected = terminal.getSelection();
+      if (!selected) return false;
+      void writeSelection(selected, options);
+      return true;
     }
 
     async function paste() {
       const target = session;
       if (disposed || !target || target.ending || target.inputFailed) return;
       try {
-        const text = await navigator.clipboard.readText();
+        const text = await readClipboardText(api);
         if (!disposed && session === target && !target.ending && !target.inputFailed) {
+          setNotice(prev => (prev?.text === PASTE_ERROR_TEXT ? undefined : prev));
           terminal.focus();
-          terminal.paste(text);
+          if (text) terminal.paste(text);
         }
       } catch {
         if (!disposed && session === target) {
           terminal.focus();
-          setNotice({ tone: 'info', text: '系统未允许主动读取剪贴板。请使用系统粘贴快捷键。' });
+          setNotice({ tone: 'info', text: PASTE_ERROR_TEXT });
         }
       }
     }
 
+    function onNativePasteCapture(event: ClipboardEvent) {
+      if (Date.now() - lastShortcutPasteAt < PASTE_DEDUPE_MS) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    }
+    element.addEventListener('paste', onNativePasteCapture, true);
+
     function warnLargeInput() { setNotice({ tone: 'info', text: '输入内容太长，未加入队列。请分段操作。' }); }
     const data = terminal.onData(value => { if (value.length > MAX_INPUT_QUEUE) warnLargeInput(); else enqueue(encoder.encode(value)); });
     const binary = terminal.onBinary(value => { if (value.length > MAX_INPUT_QUEUE) warnLargeInput(); else enqueue(Uint8Array.from(value, char => char.charCodeAt(0) & 255)); });
-    const selection = terminal.onSelectionChange(() => { if (!disposed) setHasSelection(terminal.hasSelection()); });
+    const selection = terminal.onSelectionChange(syncSelection);
     terminal.attachCustomKeyEventHandler(event => {
+      if (event.type === 'keyup' && suppressCtrlC && (event.key === 'Control' || matchesKey(event, 'c', 'KeyC'))) {
+        suppressCtrlC = false;
+        if (matchesKey(event, 'c', 'KeyC')) return false;
+      }
       if (event.key === 'Tab' && event.shiftKey) return false;
-      if (event.type === 'keydown' && event.key.toLowerCase() === 'c' && (event.metaKey || (event.ctrlKey && event.shiftKey))) {
-        event.preventDefault();
-        void copy();
+      const shortcut = classifyTerminalShortcut(event);
+      if (shortcut === 'copy-if-selected') {
+        if (event.type === 'keydown') {
+          if (event.repeat && suppressCtrlC) {
+            event.preventDefault();
+            return false;
+          }
+          const selected = terminal.getSelection();
+          if (selected) {
+            suppressCtrlC = true;
+            event.preventDefault();
+            void writeSelection(selected, { clearSelection: true });
+            return false;
+          }
+          suppressCtrlC = false;
+          return true;
+        }
+        if (suppressCtrlC) {
+          return false;
+        }
+        return true;
+      }
+      if (shortcut === 'copy') {
+        if (event.type === 'keydown') {
+          event.preventDefault();
+          if (!event.repeat) {
+            const selected = terminal.getSelection();
+            if (selected) void writeSelection(selected, { clearSelection: false });
+          }
+        }
+        return false;
+      }
+      if (shortcut === 'paste') {
+        if (event.type === 'keydown') {
+          event.preventDefault();
+          lastShortcutPasteAt = Date.now();
+          void paste();
+        }
         return false;
       }
       return true;
@@ -353,6 +499,7 @@ function TerminalSessionView({ api, host, active, autoConnect, onStatusChange, o
       setNotice(undefined);
       updateStatus('opening');
       terminal.reset();
+      setHasSelection(false);
       measure();
       const firstSize = desired;
       try {
@@ -401,8 +548,26 @@ function TerminalSessionView({ api, host, active, autoConnect, onStatusChange, o
     runtime.current = {
       open: () => void open(),
       close: () => void close(),
-      copy: () => void copy(),
+      copy: (options) => copy(options),
+      getSelection: () => (disposed ? '' : terminal.getSelection()),
+      markCopied: () => markCopied(),
       paste: () => void paste(),
+      selectAll: () => {
+        if (disposed) return;
+        terminal.selectAll();
+        syncSelection();
+        terminal.focus();
+      },
+      clear: () => {
+        if (disposed) return;
+        terminal.clear();
+        terminal.clearSelection();
+        setHasSelection(false);
+        terminal.focus();
+      },
+      focus: () => {
+        if (!disposed) terminal.focus();
+      },
       fitAndFocus: () => {
         measure();
         if (session && !session.ending && !session.inputFailed) terminal.focus();
@@ -424,8 +589,11 @@ function TerminalSessionView({ api, host, active, autoConnect, onStatusChange, o
 
     return () => {
       disposed = true;
+      window.clearTimeout(copiedTimer.current);
+      copiedTimer.current = undefined;
       runtime.current = null;
       onRuntimeRef.current?.(null);
+      element.removeEventListener('paste', onNativePasteCapture, true);
       unsubscribe();
       observer.disconnect();
       window.cancelAnimationFrame(initialFrame);
@@ -437,12 +605,90 @@ function TerminalSessionView({ api, host, active, autoConnect, onStatusChange, o
   }, [api, hostId, scope, autoConnect, updateStatus]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setMenu(undefined);
+      return;
+    }
     const frame = window.requestAnimationFrame(() => runtime.current?.fitAndFocus());
     return () => window.cancelAnimationFrame(frame);
   }, [active]);
 
-  return <section className="rd-w-terminal rd-tw-session" aria-label={`SSH 远程终端 · ${host.name || host.address}`} hidden={!active}>
+  useEffect(() => {
+    if (!menu) return;
+    function onOutside(event: Event) {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setMenu(undefined);
+      }
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setMenu(undefined);
+        runtime.current?.focus();
+      }
+    }
+    function onBlur() {
+      setMenu(undefined);
+    }
+    window.addEventListener('pointerdown', onOutside);
+    window.addEventListener('mousedown', onOutside);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('pointerdown', onOutside);
+      window.removeEventListener('mousedown', onOutside);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [menu]);
+
+  function openContextMenu(event: ReactMouseEvent<HTMLDivElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    event.nativeEvent.stopPropagation();
+    const menuWidth = 196;
+    const menuHeight = 164;
+    const maxX = Math.max(8, window.innerWidth - menuWidth - 8);
+    const maxY = Math.max(8, window.innerHeight - menuHeight - 8);
+    const x = Math.max(8, Math.min(event.clientX, maxX));
+    const y = Math.max(8, Math.min(event.clientY, maxY));
+    setMenu({ x, y });
+  }
+
+  function handleSectionKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
+    if (event.defaultPrevented) return;
+    const domSelected = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+    if (domSelected) return;
+    const shortcut = classifyTerminalShortcut(event.nativeEvent);
+    if (shortcut === 'copy' || shortcut === 'copy-if-selected') {
+      if (event.repeat) {
+        if (hasSelection) event.preventDefault();
+        return;
+      }
+      if (runtime.current?.copy({ clearSelection: shortcut === 'copy-if-selected' })) {
+        event.preventDefault();
+      }
+    }
+  }
+
+  function handleSectionCopy(event: ReactClipboardEvent<HTMLElement>) {
+    if (event.defaultPrevented) return;
+    const domSelected = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+    if (domSelected) return;
+    const selected = runtime.current?.getSelection() ?? '';
+    if (!selected) return;
+    if (event.clipboardData) {
+      event.clipboardData.setData('text/plain', selected);
+      event.preventDefault();
+      runtime.current?.markCopied();
+    } else {
+      event.preventDefault();
+      runtime.current?.copy({ clearSelection: false });
+    }
+  }
+
+  return <section className="rd-w-terminal rd-tw-session" aria-label={`SSH 远程终端 · ${host.name || host.address}`} hidden={!active} onKeyDown={handleSectionKeyDown} onCopy={handleSectionCopy}>
     <header className="rd-w-terminal-bar">
       <div className="rd-tw-session-meta">
         <div className="rd-w-terminal-status" role="status">
@@ -452,17 +698,57 @@ function TerminalSessionView({ api, host, active, autoConnect, onStatusChange, o
         <span className="rd-tw-session-target" title={remoteTarget(host)}>{remoteTarget(host)}</span>
       </div>
       <div className="rd-w-actions">
-        <Button disabled={!hasSelection} onClick={() => runtime.current?.copy()}><Copy aria-hidden="true" size={15} />复制选区</Button>
-        <Button disabled={status !== 'open'} onClick={() => runtime.current?.paste()}><ClipboardPaste aria-hidden="true" size={15} />粘贴</Button>
+        <Button disabled={!hasSelection} onMouseDown={event => event.preventDefault()} onClick={() => runtime.current?.copy({ clearSelection: false })}>
+          {copied ? <Check aria-hidden="true" size={15} /> : <Copy aria-hidden="true" size={15} />}
+          {copied ? '已复制' : '复制选区'}
+        </Button>
+        <Button disabled={status !== 'open'} onMouseDown={event => event.preventDefault()} onClick={() => runtime.current?.paste()}>
+          <ClipboardPaste aria-hidden="true" size={15} />粘贴
+        </Button>
         {status === 'open' || status === 'inputFailed' || status === 'closing' || status === 'closeFailed'
           ? <Button disabled={status === 'closing'} onClick={() => runtime.current?.close()}><Plug aria-hidden="true" size={15} />{status === 'closeFailed' ? '重试断开' : status === 'closing' ? '正在断开' : '断开会话'}</Button>
           : <Button variant="primary" disabled={status === 'opening'} onClick={() => runtime.current?.open()}><PlugZap aria-hidden="true" size={15} />{status === 'opening' ? '正在建立会话' : status === 'closed' ? '重新连接' : '建立会话'}</Button>}
       </div>
     </header>
     {notice && <div className="rd-tw-session-notice"><Notice value={notice} /></div>}
-    <div className="rd-w-terminal-view rd-tw-view"><div ref={container} className="rd-w-xterm" /></div>
+    <div className="rd-w-terminal-view rd-tw-view" onContextMenuCapture={openContextMenu}>
+      <div ref={container} className="rd-w-xterm" />
+    </div>
+    {menu && <div ref={menuRef} className="rd-tf-menu rd-tw-menu" role="menu" aria-label="终端操作菜单"
+      style={{ left: `${menu.x}px`, top: `${menu.y}px` }}
+      onMouseDown={event => event.preventDefault()}
+      onContextMenu={event => event.preventDefault()}>
+      <div className="rd-tf-menu-group">
+        <button type="button" role="menuitem" className="rd-tf-menu-item" disabled={!hasSelection}
+          onMouseDown={event => event.preventDefault()}
+          onClick={() => { setMenu(undefined); runtime.current?.copy({ clearSelection: false }); }}>
+          <Copy size={14} aria-hidden="true" /><span>复制</span><kbd>{isMacPlatform ? '⌘C' : 'Ctrl+C'}</kbd>
+        </button>
+        <button type="button" role="menuitem" className="rd-tf-menu-item" disabled={status !== 'open'}
+          onMouseDown={event => event.preventDefault()}
+          onClick={() => { setMenu(undefined); runtime.current?.paste(); }}>
+          <ClipboardPaste size={14} aria-hidden="true" /><span>粘贴</span><kbd>{isMacPlatform ? '⌘V' : 'Ctrl+V'}</kbd>
+        </button>
+      </div>
+      <div className="rd-tf-menu-group">
+        <button type="button" role="menuitem" className="rd-tf-menu-item"
+          onMouseDown={event => event.preventDefault()}
+          onClick={() => { setMenu(undefined); runtime.current?.selectAll(); }}>
+          <TextSelect size={14} aria-hidden="true" /><span>全选</span>
+        </button>
+        <button type="button" role="menuitem" className="rd-tf-menu-item"
+          onMouseDown={event => event.preventDefault()}
+          onClick={() => { setMenu(undefined); runtime.current?.clear(); }}>
+          <Eraser size={14} aria-hidden="true" /><span>清屏</span>
+        </button>
+      </div>
+    </div>}
     <footer className="rd-w-terminal-footer">
-      <span><kbd>Ctrl+C</kbd> 发送中断 · <kbd>Shift+Tab</kbd> 返回操作区 · 支持系统粘贴</span>
+      <span>
+        {isMacPlatform
+          ? <><kbd>⌘C</kbd> 复制 · <kbd>⌘V</kbd> 粘贴 · <kbd>Ctrl+C</kbd> 发送中断 · 右键菜单 · <kbd>Shift+Tab</kbd> 返回操作区</>
+          : <>选中后 <kbd>Ctrl+C</kbd> / <kbd>Ctrl+Shift+C</kbd> 复制 · 无选区 <kbd>Ctrl+C</kbd> 中断 · <kbd>Ctrl+V</kbd> / <kbd>Ctrl+Shift+V</kbd> 粘贴 · 右键菜单 · <kbd>Shift+Tab</kbd> 返回操作区</>}
+      </span>
       <span>{dimensions ? `${dimensions.cols} 列 × ${dimensions.rows} 行` : '尺寸待测'}</span>
     </footer>
   </section>;

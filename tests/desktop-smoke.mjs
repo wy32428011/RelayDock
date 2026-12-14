@@ -88,6 +88,48 @@ try {
   assert.equal(result.status.version, metadata.version);
   assert.ok(result.parameterLabels.length > 0 && result.parameterLabels.every(label => /\p{Script=Han}/u.test(label)), '内置应用的安装参数应有中文标签');
 
+  const clipboardSample = 'RelayDock 终端剪贴板测试\nline2\t✓';
+  const clipboardCheck = await window.evaluate(async sample => {
+    const api = globalThis.relayDock;
+    let invalidRejected = false;
+    try { await api.call('clipboard.writeText', { text: 123 }); } catch (error) { invalidRejected = error?.code === 'BAD_PARAMS'; }
+    let previous;
+    try { previous = (await api.call('clipboard.readText', {})).text; } catch { previous = undefined; }
+    try {
+      const written = await api.call('clipboard.writeText', { text: sample });
+      const read = await api.call('clipboard.readText', {});
+      let webClipboardStatus = 'skipped';
+      const doc = globalThis.document;
+      const webClipboard = globalThis.navigator?.clipboard;
+      if (doc?.hasFocus?.() && webClipboard?.writeText && webClipboard?.readText) {
+        try {
+          await webClipboard.writeText(`${sample}-web`);
+          const webRead = await webClipboard.readText();
+          webClipboardStatus = webRead === `${sample}-web` ? 'ok' : `mismatch:${webRead}`;
+        } catch (error) {
+          webClipboardStatus = `error:${error?.name ?? 'Error'}:${error?.message ?? ''}`;
+        }
+      }
+      return { invalidRejected, ok: written.ok, text: read.text, webClipboardStatus };
+    } catch (error) {
+      return { invalidRejected, unavailable: error?.code === 'CLIPBOARD_UNAVAILABLE', error };
+    } finally {
+      if (typeof previous === 'string') {
+        try { await api.call('clipboard.writeText', { text: previous }); } catch { /* ignore restore error */ }
+      }
+    }
+  }, clipboardSample);
+  assert.equal(clipboardCheck.invalidRejected, true, 'clipboard.writeText 应拒绝非法参数');
+  const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
+  if (!clipboardCheck.unavailable || !headlessLinux) {
+    assert.equal(clipboardCheck.ok, true, 'clipboard.writeText 应写入成功');
+    assert.equal(clipboardCheck.text, clipboardSample, 'clipboard.readText 应读回已写入的文本');
+    assert.ok(
+      clipboardCheck.webClipboardStatus === 'skipped' || clipboardCheck.webClipboardStatus === 'ok',
+      `navigator.clipboard 应在受信任窗口可用（${clipboardCheck.webClipboardStatus}）`,
+    );
+  }
+
   const panes = [
     ['主机工作区功能', '终端', '远程终端'],
     ['主机工作区功能', '远端文件', '远程文件'],

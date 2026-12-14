@@ -12,7 +12,7 @@ import { FileGrants } from './file-grants';
 import { corePaths, rendererRequestAllowed, userDataPath } from './paths';
 import { FrameReader, encodeRequest } from './protocol';
 import type { CoreFrame } from './protocol';
-import { isMethod, validate } from './validation';
+import { isMethod, isSessionPermissionAllowed, validate } from './validation';
 
 const code = (expected: string) => (error: unknown) => error instanceof BridgeError && error.fault.code === expected;
 
@@ -282,3 +282,55 @@ test('remote offline resources validation and resourceArchive grants enforce str
   assert.deepEqual(await grants.translate('resource.import', { token: arc.token, digest: 'a'.repeat(64) }, scope), { token: zipPath, digest: 'a'.repeat(64) });
   await assert.rejects(grants.translate('resource.import', { token: arc.token, digest: 'a'.repeat(64) }, scope), code('DIALOG_TOKEN_INVALID'));
 }));
+
+test('clipboard text IPC methods validate UTF-8 bounds and shapes strictly', () => {
+  assert.equal(isMethod('clipboard.readText'), true);
+  assert.equal(isMethod('clipboard.writeText'), true);
+
+  assert.doesNotThrow(() => validate('clipboard.readText', {}));
+  assert.throws(() => validate('clipboard.readText', { extra: true }), code('BAD_PARAMS'));
+
+  assert.doesNotThrow(() => validate('clipboard.writeText', { text: '' }));
+  assert.doesNotThrow(() => validate('clipboard.writeText', { text: 'echo "终端测试"\r\n\tls -la  🚀' }));
+  assert.doesNotThrow(() => validate('clipboard.writeText', { text: 'a'.repeat(MAX_FRAME) }));
+
+  assert.throws(() => validate('clipboard.writeText', { text: 'a'.repeat(MAX_FRAME + 1) }), code('BAD_PARAMS'));
+  assert.throws(() => validate('clipboard.writeText', { text: '中'.repeat(Math.floor(MAX_FRAME / 3) + 1) }), code('BAD_PARAMS'));
+  assert.throws(() => validate('clipboard.writeText', {}), code('BAD_PARAMS'));
+  assert.throws(() => validate('clipboard.writeText', { text: 123 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('clipboard.writeText', { text: null }), code('BAD_PARAMS'));
+  assert.throws(() => validate('clipboard.writeText', { text: 'ok', extra: true }), code('BAD_PARAMS'));
+});
+
+test('session permission policy permits clipboard only for the trusted main renderer frame', () => fixture(async root => {
+  const bundle = join(root, 'renderer');
+  const entry = join(bundle, 'index.html');
+  const outside = join(root, 'outside.html');
+  await mkdir(bundle);
+  await Promise.all([writeFile(entry, ''), writeFile(outside, '')]);
+  const entryUrl = pathToFileURL(entry).href;
+  const outsideUrl = pathToFileURL(outside).href;
+  const trusted = { trustedWindow: true, mainFrameUrl: entryUrl, expectedEntry: entry, isMainFrame: true, requestingUrl: entryUrl };
+
+  assert.equal(isSessionPermissionAllowed('clipboard-read', trusted), true);
+  assert.equal(isSessionPermissionAllowed('clipboard-sanitized-write', trusted), true);
+  assert.equal(isSessionPermissionAllowed('clipboard-read', { ...trusted, requestingUrl: undefined }), true);
+  assert.equal(isSessionPermissionAllowed('clipboard-sanitized-write', { ...trusted, requestingUrl: '' }), true);
+
+  for (const denied of ['media', 'geolocation', 'notifications', 'openExternal', 'display-capture', 'clipboard-write', 'deprecated-sync-clipboard-read', 'unknown']) {
+    assert.equal(isSessionPermissionAllowed(denied, trusted), false, `${denied} must remain denied`);
+  }
+
+  for (const permission of ['clipboard-read', 'clipboard-sanitized-write']) {
+    assert.equal(isSessionPermissionAllowed(permission, { ...trusted, trustedWindow: false }), false);
+    assert.equal(isSessionPermissionAllowed(permission, { ...trusted, isMainFrame: false }), false);
+    assert.equal(isSessionPermissionAllowed(permission, { ...trusted, isMainFrame: undefined }), false);
+    assert.equal(isSessionPermissionAllowed(permission, { ...trusted, mainFrameUrl: undefined }), false);
+    assert.equal(isSessionPermissionAllowed(permission, { ...trusted, mainFrameUrl: outsideUrl }), false);
+    assert.equal(isSessionPermissionAllowed(permission, { ...trusted, mainFrameUrl: 'https://local.invalid/' }), false);
+    assert.equal(isSessionPermissionAllowed(permission, { ...trusted, requestingUrl: outsideUrl }), false);
+    assert.equal(isSessionPermissionAllowed(permission, { ...trusted, requestingUrl: 'https://local.invalid/' }), false);
+    assert.equal(isSessionPermissionAllowed(permission, { ...trusted, requestingUrl: 'file://' }), false);
+  }
+}));
+

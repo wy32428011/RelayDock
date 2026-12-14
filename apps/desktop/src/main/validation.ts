@@ -1,11 +1,31 @@
 import { MAX_FRAME, activeStates, coreMethods, type ElectronMethods, type Methods } from '../../../../packages/protocol/index';
 import { desktopMethods } from '../preload/channels';
 import { DesktopFault } from './faults';
+import { rendererPath } from './paths';
 import { isRecord } from './protocol';
 
 const allowed = new Set<string>([...coreMethods, ...desktopMethods]);
 export function isMethod(value: unknown): value is keyof Methods {
   return typeof value === 'string' && allowed.has(value);
+}
+
+const sessionClipboardPermissions = new Set<string>(['clipboard-read', 'clipboard-sanitized-write']);
+export interface SessionPermissionContext {
+  trustedWindow: boolean;
+  mainFrameUrl?: string;
+  expectedEntry: string;
+  isMainFrame?: boolean;
+  requestingUrl?: string;
+}
+
+export function isSessionPermissionAllowed(permission: string, context: SessionPermissionContext): boolean {
+  if (!context.trustedWindow || !sessionClipboardPermissions.has(permission)) return false;
+  if (context.isMainFrame !== true) return false;
+  if (!context.mainFrameUrl || rendererPath(context.mainFrameUrl) !== context.expectedEntry) return false;
+  if (context.requestingUrl !== undefined && context.requestingUrl !== '' && rendererPath(context.requestingUrl) !== context.expectedEntry) {
+    return false;
+  }
+  return true;
 }
 
 export const purposes = [
@@ -145,11 +165,19 @@ const resourceKey: Rule = (value, budget) => str(128, 1)(value, budget) &&
 const resourceKeys: Rule = (value, budget) => Array.isArray(value) && value.length > 0 && value.length <= 128 &&
   Array.from(value).every(entry => resourceKey(entry, budget));
 
+const clipboardText: Rule = (value, budget) => {
+  if (typeof value !== 'string') return false;
+  const bytes = Buffer.byteLength(value, 'utf8');
+  return bytes <= MAX_FRAME && (budget.remaining -= bytes) >= 0;
+};
+
 const schemas = {
   'core.status': empty,
   'dialog.pick': shape({ purpose: oneOf(purposes) }, { defaultName: safeFileName }),
   'dialog.export': shape({ token, text }),
   'clipboard.readFiles': empty,
+  'clipboard.readText': empty,
+  'clipboard.writeText': shape({ text: clipboardText }),
   'update.status': empty,
   'update.check': empty,
   'update.download': empty,
