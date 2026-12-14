@@ -43,20 +43,70 @@ func RenderPreview(spec BuildSpec, sourcePath string) (BuildPreview, error) {
 	return preview, nil
 }
 
-func defaultPort(spec BuildSpec) int {
-	if spec.Port > 0 {
-		return spec.Port
+type containerPortKey struct {
+	port     int
+	protocol string
+}
+
+func formatExposeTokens(ports []PortMapping) []string {
+	if len(ports) == 0 {
+		return nil
 	}
-	switch spec.ProjectKind {
-	case "frontend-static", "frontend-source":
-		return 80
-	case "node-backend":
-		return 3000
-	case "python-backend":
-		return 8000
-	default:
-		return 8080
+	seen := make(map[containerPortKey]bool, len(ports))
+	tokens := make([]string, 0, len(ports))
+	for _, p := range ports {
+		proto := p.Protocol
+		if proto == "" {
+			proto = "tcp"
+		}
+		key := containerPortKey{port: p.ContainerPort, protocol: proto}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if proto == "udp" {
+			tokens = append(tokens, fmt.Sprintf("%d/udp", p.ContainerPort))
+		} else {
+			tokens = append(tokens, fmt.Sprintf("%d", p.ContainerPort))
+		}
 	}
+	return tokens
+}
+
+func writeExpose(b *strings.Builder, ports []PortMapping) {
+	tokens := formatExposeTokens(ports)
+	if len(tokens) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "EXPOSE %s\n", strings.Join(tokens, " "))
+}
+
+func nginxListenPorts(ports []PortMapping) []int {
+	seen := make(map[int]bool, len(ports))
+	out := make([]int, 0, len(ports))
+	for _, p := range ports {
+		proto := p.Protocol
+		if proto == "" {
+			proto = "tcp"
+		}
+		if proto != "tcp" || seen[p.ContainerPort] {
+			continue
+		}
+		seen[p.ContainerPort] = true
+		out = append(out, p.ContainerPort)
+	}
+	if len(out) == 0 {
+		return []int{80}
+	}
+	return out
+}
+
+func formatPortMappingSpec(p PortMapping) string {
+	spec := fmt.Sprintf("%d:%d", p.HostPort, p.ContainerPort)
+	if p.Protocol == "udp" {
+		return spec + "/udp"
+	}
+	return spec
 }
 
 func defaultWorkDir(spec BuildSpec) string {
@@ -103,7 +153,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		}
 	}
 
-	port := defaultPort(spec)
+	ports := resolvePortMappings(spec)
 	workDir := defaultWorkDir(spec)
 
 	if spec.ProjectKind == "custom-dockerfile" {
@@ -145,7 +195,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 			fmt.Fprintf(&b, "ENV JAVA_OPTS=%q\n", spec.JavaOpts)
 		}
 		fmt.Fprintf(&b, "COPY %s %s/app.jar\n", jsonExecArray(jarFile), workDir)
-		fmt.Fprintf(&b, "EXPOSE %d\n", port)
+		writeExpose(&b, ports)
 		cmdLine := fmt.Sprintf("exec java $JAVA_OPTS -jar %s/app.jar", workDir)
 		if spec.StartArgs != "" {
 			cmdLine += " " + spec.StartArgs
@@ -172,7 +222,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		}
 		fmt.Fprintf(&b, "RUN rm -rf /usr/local/tomcat/webapps/%s /usr/local/tomcat/webapps/%s.war\n", ctxName, ctxName)
 		fmt.Fprintf(&b, "COPY %s /usr/local/tomcat/webapps/%s.war\n", jsonExecArray(warFile), ctxName)
-		fmt.Fprintf(&b, "EXPOSE %d\n", port)
+		writeExpose(&b, ports)
 		b.WriteString(`CMD ["catalina.sh", "run"]` + "\n")
 
 	case "java-source":
@@ -234,7 +284,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 			}
 			fmt.Fprintf(&b, "RUN rm -rf /usr/local/tomcat/webapps/%s /usr/local/tomcat/webapps/%s.war\n", ctxName, ctxName)
 			fmt.Fprintf(&b, "COPY --from=builder /src/app.war /usr/local/tomcat/webapps/%s.war\n", ctxName)
-			fmt.Fprintf(&b, "EXPOSE %d\n", port)
+			writeExpose(&b, ports)
 			b.WriteString(`CMD ["catalina.sh", "run"]` + "\n")
 		} else {
 			base := spec.BaseImage
@@ -248,7 +298,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 				fmt.Fprintf(&b, "ENV JAVA_OPTS=%q\n", spec.JavaOpts)
 			}
 			fmt.Fprintf(&b, "COPY --from=builder /src/app.jar %s/app.jar\n", workDir)
-			fmt.Fprintf(&b, "EXPOSE %d\n", port)
+			writeExpose(&b, ports)
 			cmdLine := fmt.Sprintf("exec java $JAVA_OPTS -jar %s/app.jar", workDir)
 			if spec.StartArgs != "" {
 				cmdLine += " " + spec.StartArgs
@@ -306,7 +356,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 			targetBin = "/app"
 		}
 		fmt.Fprintf(&b, "COPY --from=builder /out/app %s\n", targetBin)
-		fmt.Fprintf(&b, "EXPOSE %d\n", port)
+		writeExpose(&b, ports)
 		entry := []string{targetBin}
 		if spec.StartArgs != "" {
 			entry = append(entry, splitFieldsQuoted(spec.StartArgs)...)
@@ -335,7 +385,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if base != "scratch" {
 			fmt.Fprintf(&b, "RUN chmod +x %s\n", shellQuote(targetBin))
 		}
-		fmt.Fprintf(&b, "EXPOSE %d\n", port)
+		writeExpose(&b, ports)
 		entry := []string{targetBin}
 		if spec.StartArgs != "" {
 			entry = append(entry, splitFieldsQuoted(spec.StartArgs)...)
@@ -385,7 +435,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 			b.WriteString("RUN corepack enable\n")
 		}
 		fmt.Fprintf(&b, "COPY --from=builder /src %s\n", workDir)
-		fmt.Fprintf(&b, "EXPOSE %d\n", port)
+		writeExpose(&b, ports)
 		fmt.Fprintf(&b, "CMD %s\n", jsonExecArray("sh", "-c", "exec "+startCmd))
 
 	case "python-backend":
@@ -428,7 +478,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 			}
 			fmt.Fprintf(&b, "COPY %s %s/\n", jsonExecArray(file), workDir)
 		}
-		fmt.Fprintf(&b, "EXPOSE %d\n", port)
+		writeExpose(&b, ports)
 		fmt.Fprintf(&b, "CMD %s\n", jsonExecArray("sh", "-c", "exec "+startCmd))
 
 	case "frontend-static":
@@ -436,13 +486,13 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if base == "" {
 			base = "nginx:1.25-alpine"
 		}
-		nginxConf = renderNginxConf(port, boolVal(spec.SpaFallback, true), boolVal(spec.EnableGzip, true))
+		nginxConf = renderNginxConf(ports, boolVal(spec.SpaFallback, true), boolVal(spec.EnableGzip, true))
 		fmt.Fprintf(&b, "FROM %s\n", base)
 		writeEnvAndLabels(&b, spec)
 		b.WriteString("COPY .relaydock.nginx.conf /etc/nginx/conf.d/default.conf\n")
 		b.WriteString("COPY . /usr/share/nginx/html/\n")
 		b.WriteString("RUN rm -f /usr/share/nginx/html/.relaydock.nginx.conf /usr/share/nginx/html/Dockerfile /usr/share/nginx/html/.dockerignore\n")
-		fmt.Fprintf(&b, "EXPOSE %d\n", port)
+		writeExpose(&b, ports)
 		b.WriteString(`CMD ["nginx", "-g", "daemon off;"]` + "\n")
 
 	case "frontend-source":
@@ -470,7 +520,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if outDir == "" {
 			outDir = "dist"
 		}
-		nginxConf = renderNginxConf(port, boolVal(spec.SpaFallback, true), boolVal(spec.EnableGzip, true))
+		nginxConf = renderNginxConf(ports, boolVal(spec.SpaFallback, true), boolVal(spec.EnableGzip, true))
 		fmt.Fprintf(&b, "FROM %s AS builder\n", builder)
 		b.WriteString("WORKDIR /src\n")
 		if pm == "pnpm" {
@@ -494,7 +544,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		writeEnvAndLabels(&b, spec)
 		b.WriteString("COPY .relaydock.nginx.conf /etc/nginx/conf.d/default.conf\n")
 		fmt.Fprintf(&b, "COPY --from=builder /src/%s/ /usr/share/nginx/html/\n", strings.Trim(outDir, "/"))
-		fmt.Fprintf(&b, "EXPOSE %d\n", port)
+		writeExpose(&b, ports)
 		b.WriteString(`CMD ["nginx", "-g", "daemon off;"]` + "\n")
 
 	default:
@@ -504,10 +554,12 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 	return b.String(), nginxConf, warnings, nil
 }
 
-func renderNginxConf(port int, spaFallback, enableGzip bool) string {
+func renderNginxConf(ports []PortMapping, spaFallback, enableGzip bool) string {
 	var b strings.Builder
 	b.WriteString("server {\n")
-	fmt.Fprintf(&b, "    listen %d;\n", port)
+	for _, port := range nginxListenPorts(ports) {
+		fmt.Fprintf(&b, "    listen %d;\n", port)
+	}
 	b.WriteString("    server_name _;\n")
 	b.WriteString("    root /usr/share/nginx/html;\n")
 	b.WriteString("    index index.html;\n\n")
@@ -560,15 +612,17 @@ func renderDockerignore(spec BuildSpec) string {
 func fillDeploySnippets(preview *BuildPreview, spec BuildSpec) {
 	ref := imageRefOf(spec)
 	containerName := sanitizeContainerName(spec.ImageName)
-	port := defaultPort(spec)
+	ports := resolvePortMappings(spec)
 
 	var runParts []string
 	runParts = append(runParts,
 		"docker run -d",
 		fmt.Sprintf("--name %s", containerName),
 		"--restart unless-stopped",
-		fmt.Sprintf("-p %d:%d", port, port),
 	)
+	for _, p := range ports {
+		runParts = append(runParts, "-p "+formatPortMappingSpec(p))
+	}
 	if spec.Timezone != "" {
 		runParts = append(runParts, fmt.Sprintf("-e TZ=%s", shellQuote(spec.Timezone)))
 	}
@@ -590,8 +644,12 @@ func fillDeploySnippets(preview *BuildPreview, spec BuildSpec) {
 	fmt.Fprintf(&yml, "    image: %s\n", ref)
 	fmt.Fprintf(&yml, "    container_name: %s\n", containerName)
 	yml.WriteString("    restart: unless-stopped\n")
-	yml.WriteString("    ports:\n")
-	fmt.Fprintf(&yml, "      - \"%d:%d\"\n", port, port)
+	if len(ports) > 0 {
+		yml.WriteString("    ports:\n")
+		for _, p := range ports {
+			fmt.Fprintf(&yml, "      - \"%s\"\n", formatPortMappingSpec(p))
+		}
+	}
 	if spec.Timezone != "" || len(spec.Env) > 0 {
 		yml.WriteString("    environment:\n")
 		if spec.Timezone != "" {

@@ -1,4 +1,6 @@
-import type { ImageBuildSpec, ImageProjectKind, ImageTargetArch, TaskState } from '@relaydock/protocol';
+import type { ImageBuildSpec, ImagePortMapping, ImageProjectKind, ImageTargetArch, TaskState } from '@relaydock/protocol';
+
+export const MAX_IMAGE_PORTS = 32;
 
 export const projectKindLabels: Record<ImageProjectKind, string> = {
   'java-jar': 'Java JAR 可执行包',
@@ -60,6 +62,124 @@ export function isLinuxOS(raw?: string): boolean {
   return Boolean(v) && v !== 'windows' && v !== 'win32';
 }
 
+export function defaultPortForKind(kind: ImageProjectKind): number {
+  switch (kind) {
+    case 'node-backend':
+      return 3000;
+    case 'python-backend':
+      return 8000;
+    case 'frontend-static':
+    case 'frontend-source':
+      return 80;
+    default:
+      return 8080;
+  }
+}
+
+export function isValidPort(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 65535;
+}
+
+function makeDefaultPortFields(port: number): Pick<ImageBuildSpec, 'port' | 'ports'> {
+  return {
+    port,
+    ports: [{ hostPort: port, containerPort: port, protocol: 'tcp' }],
+  };
+}
+
+export function normalizeSpecPorts(spec: ImageBuildSpec): ImagePortMapping[] {
+  if (Array.isArray(spec.ports)) {
+    return spec.ports.map(entry => ({
+      ...(entry.hostPort !== undefined ? { hostPort: entry.hostPort } : {}),
+      containerPort: entry.containerPort,
+      protocol: entry.protocol ?? 'tcp',
+    }));
+  }
+  if (isValidPort(spec.port)) {
+    return [{ hostPort: spec.port, containerPort: spec.port, protocol: 'tcp' }];
+  }
+  return [];
+}
+
+export function withSpecPorts(spec: ImageBuildSpec, ports: ImagePortMapping[]): ImageBuildSpec {
+  const next: ImageBuildSpec = { ...spec, ports };
+  const firstPort = ports[0]?.containerPort;
+  if (isValidPort(firstPort)) {
+    next.port = firstPort;
+  } else {
+    delete next.port;
+  }
+  return next;
+}
+
+export function normalizeImageSpec(spec: ImageBuildSpec): ImageBuildSpec {
+  return withSpecPorts(spec, normalizeSpecPorts(spec));
+}
+
+export function suggestNextPort(existing: ImagePortMapping[], projectKind: ImageProjectKind): number {
+  const usedTcpHostPorts = new Set<number>();
+  const usedContainerPorts = new Set<number>();
+  for (const entry of existing) {
+    if (isValidPort(entry.containerPort)) {
+      usedContainerPorts.add(entry.containerPort);
+      const effectiveHost = isValidPort(entry.hostPort) ? entry.hostPort : entry.containerPort;
+      if ((entry.protocol ?? 'tcp') === 'tcp') {
+        usedTcpHostPorts.add(effectiveHost);
+      }
+    }
+  }
+  const basePort = existing.length > 0 && isValidPort(existing[existing.length - 1].containerPort)
+    ? existing[existing.length - 1].containerPort + 1
+    : defaultPortForKind(projectKind);
+  let candidate = basePort > 65535 ? 1 : basePort;
+  for (let tries = 0; tries < 65535; tries++) {
+    if (!usedTcpHostPorts.has(candidate) && !usedContainerPorts.has(candidate)) {
+      return candidate;
+    }
+    candidate = candidate >= 65535 ? 1 : candidate + 1;
+  }
+  return defaultPortForKind(projectKind);
+}
+
+export function validatePortMappings(ports: ImagePortMapping[]): string {
+  if (ports.length > MAX_IMAGE_PORTS) {
+    return `端口映射最多支持 ${MAX_IMAGE_PORTS} 条。`;
+  }
+  const seen = new Set<string>();
+  for (let i = 0; i < ports.length; i++) {
+    const entry = ports[i];
+    const row = i + 1;
+    if (!isValidPort(entry.containerPort)) {
+      return `第 ${row} 条容器端口必填，且须为 1–65535 的整数。`;
+    }
+    if (entry.hostPort !== undefined && !isValidPort(entry.hostPort)) {
+      return `第 ${row} 条宿主机端口须为 1–65535 的整数（留空则默认与容器端口一致）。`;
+    }
+    const protocol = entry.protocol ?? 'tcp';
+    if (protocol !== 'tcp' && protocol !== 'udp') {
+      return `第 ${row} 条端口协议仅支持 TCP 或 UDP。`;
+    }
+    const effectiveHost = entry.hostPort ?? entry.containerPort;
+    const key = `${effectiveHost}/${protocol}`;
+    if (seen.has(key)) {
+      return `宿主机端口 ${effectiveHost}/${protocol} 存在重复映射，请修改后再试。`;
+    }
+    seen.add(key);
+  }
+  return '';
+}
+
+export function formatPortMappingsSummary(ports: ImagePortMapping[]): string {
+  if (!ports.length) return '无端口映射';
+  return ports
+    .map(entry => {
+      const host = isValidPort(entry.hostPort) ? entry.hostPort : entry.containerPort;
+      const protocol = entry.protocol === 'udp' ? 'udp' : 'tcp';
+      return `${host}→${entry.containerPort}/${protocol}`;
+    })
+    .join(', ');
+}
+
 export function defaultSpec(): ImageBuildSpec {
   return {
     projectKind: 'java-jar',
@@ -69,7 +189,7 @@ export function defaultSpec(): ImageBuildSpec {
     engineMode: 'local',
     archiveFormat: 'tar.gz',
     baseImage: 'eclipse-temurin:17-jre',
-    port: 8080,
+    ...makeDefaultPortFields(8080),
     workDir: '/app',
     timezone: 'Asia/Shanghai',
     javaOpts: '-Xms256m -Xmx512m',
@@ -90,65 +210,66 @@ export function applyKindDefaults(current: ImageBuildSpec, nextKind: ImageProjec
     workDir: current.workDir || '/app',
     env: current.env,
   };
+  const portFields = makeDefaultPortFields(defaultPortForKind(nextKind));
   switch (nextKind) {
     case 'java-jar':
-      return { ...base, baseImage: 'eclipse-temurin:17-jre', port: 8080, javaOpts: '-Xms256m -Xmx512m' };
+      return { ...base, ...portFields, baseImage: 'eclipse-temurin:17-jre', javaOpts: '-Xms256m -Xmx512m' };
     case 'java-war':
-      return { ...base, baseImage: 'tomcat:9-jre17-temurin', port: 8080, warContextPath: 'ROOT' };
+      return { ...base, ...portFields, baseImage: 'tomcat:9-jre17-temurin', warContextPath: 'ROOT' };
     case 'java-source':
       return {
         ...base,
+        ...portFields,
         javaBuildTool: 'maven',
         javaPackaging: 'jar',
         builderImage: 'maven:3.9-eclipse-temurin-17',
         baseImage: 'eclipse-temurin:17-jre',
         buildCommand: 'mvn -B -DskipTests clean package',
         artifactPattern: 'target/*.jar',
-        port: 8080,
       };
     case 'go-source':
       return {
         ...base,
+        ...portFields,
         builderImage: 'golang:1.24-alpine',
         baseImage: 'alpine:3.20',
         goMainPath: '.',
         goCgoEnabled: false,
-        port: 8080,
       };
     case 'go-binary':
-      return { ...base, baseImage: 'alpine:3.20', port: 8080 };
+      return { ...base, ...portFields, baseImage: 'alpine:3.20' };
     case 'node-backend':
       return {
         ...base,
+        ...portFields,
         baseImage: 'node:20-alpine',
         packageManager: 'npm',
         startCommand: 'npm run start',
-        port: 3000,
       };
     case 'python-backend':
       return {
         ...base,
+        ...portFields,
         baseImage: 'python:3.12-slim',
         pythonDepsFile: 'requirements.txt',
         startCommand: 'python main.py',
-        port: 8000,
       };
     case 'frontend-static':
-      return { ...base, baseImage: 'nginx:1.25-alpine', port: 80, spaFallback: true, enableGzip: true };
+      return { ...base, ...portFields, baseImage: 'nginx:1.25-alpine', spaFallback: true, enableGzip: true };
     case 'frontend-source':
       return {
         ...base,
+        ...portFields,
         builderImage: 'node:20-alpine',
         baseImage: 'nginx:1.25-alpine',
         packageManager: 'npm',
         buildCommand: 'npm run build',
         frontendOutputDir: 'dist',
-        port: 80,
         spaFallback: true,
         enableGzip: true,
       };
     case 'custom-dockerfile':
-      return { ...base, dockerfilePath: 'Dockerfile', port: 8080 };
+      return { ...base, ...portFields, dockerfilePath: 'Dockerfile' };
   }
 }
 

@@ -205,6 +205,53 @@ test('image builder validation and FileGrants enforce token scope, reuse, and st
     grants.translate('image.deploy', { requestKey: 'req-4', hostId: 'h1', archiveToken: arcGrant.token, confirmed: true }, scope),
     code('DIALOG_TOKEN_INVALID'),
   );
+
+  // Multi-port mapping validation: valid combinations and boundary cases.
+  assert.doesNotThrow(() => validate('image.preview', {
+    spec: {
+      ...spec,
+      ports: [
+        { hostPort: 18080, containerPort: 8080, protocol: 'tcp' },
+        { hostPort: 9090, containerPort: 9090 },
+        { containerPort: 5353, protocol: 'udp' },
+        { containerPort: 8443, hostPort: undefined, protocol: undefined },
+      ],
+    },
+  }));
+  assert.doesNotThrow(() => validate('image.preview', { spec: { ...spec, ports: [] } }));
+  assert.doesNotThrow(() => validate('image.preview', { spec: { ...spec, port: 8080 } }));
+  assert.doesNotThrow(() => validate('image.profile.save', {
+    id: '',
+    name: '多端口方案',
+    description: '',
+    lastSourceName: 'demo.jar',
+    spec: {
+      ...spec,
+      ports: Array.from({ length: 32 }, (_, idx) => ({
+        hostPort: 10000 + idx,
+        containerPort: 8000 + idx,
+        protocol: idx % 2 === 0 ? 'tcp' : 'udp',
+      })),
+    },
+  }));
+
+  // Multi-port mapping validation: reject out-of-range ports, bad protocol, >32 entries, and bad shapes.
+  assert.throws(() => validate('image.preview', { spec: { ...spec, ports: [{ containerPort: 0 }] } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.preview', { spec: { ...spec, ports: [{ containerPort: 65536 }] } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.preview', { spec: { ...spec, ports: [{ containerPort: 80.5 }] } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.preview', { spec: { ...spec, ports: [{ hostPort: 0, containerPort: 8080 }] } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.preview', { spec: { ...spec, ports: [{ hostPort: 65536, containerPort: 8080 }] } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.preview', { spec: { ...spec, ports: [{ hostPort: 8080 }] } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.preview', { spec: { ...spec, ports: [{ containerPort: 8080, protocol: 'sctp' }] } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.preview', { spec: { ...spec, ports: [{ containerPort: 8080, protocol: 'TCP' }] } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.preview', { spec: { ...spec, ports: [{ containerPort: 8080, extra: true }] } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.preview', { spec: { ...spec, ports: null } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.preview', {
+    spec: {
+      ...spec,
+      ports: Array.from({ length: 33 }, (_, idx) => ({ containerPort: 8000 + idx })),
+    },
+  }), code('BAD_PARAMS'));
 }));
 
 test('remote offline resources validation and resourceArchive grants enforce strict parameter shapes', () => fixture(async root => {
@@ -235,4 +282,3 @@ test('remote offline resources validation and resourceArchive grants enforce str
   assert.deepEqual(await grants.translate('resource.import', { token: arc.token, digest: 'a'.repeat(64) }, scope), { token: zipPath, digest: 'a'.repeat(64) });
   await assert.rejects(grants.translate('resource.import', { token: arc.token, digest: 'a'.repeat(64) }, scope), code('DIALOG_TOKEN_INVALID'));
 }));
-

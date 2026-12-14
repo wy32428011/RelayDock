@@ -9,7 +9,7 @@ import {
   Button, Card, Empty, Notice, PaneHeading, formatDate, requireOk,
   useAction, useConfirmation, useLocalQuery,
 } from './ui';
-import { defaultSpec, projectKindLabels } from './image-meta';
+import { defaultSpec, normalizeImageSpec, projectKindLabels } from './image-meta';
 import { ImageSpecForm } from './image-spec-form';
 import { ImageTasksPanel } from './image-tasks-panel';
 
@@ -77,7 +77,7 @@ export function ImageWorkspace({
   );
 
   function applyReusableSpec(nextSpec: ImageBuildSpec, label: string) {
-    setSpec(nextSpec);
+    setSpec(normalizeImageSpec(nextSpec));
     setTab('build');
     setFeedback(`已载入「${label}」的构建参数；请重新选择本机应用文件或项目目录后打包。`);
   }

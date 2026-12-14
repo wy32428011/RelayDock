@@ -131,6 +131,11 @@ export interface ImageEnvEntry {
   key: string;
   value: string;
 }
+export interface ImagePortMapping {
+  hostPort?: number;
+  containerPort: number;
+  protocol?: 'tcp' | 'udp';
+}
 export interface ImageBuildSpec {
   projectKind: ImageProjectKind;
   imageName: string;
@@ -143,6 +148,7 @@ export interface ImageBuildSpec {
   baseImage?: string;
   builderImage?: string;
   port?: number;
+  ports?: ImagePortMapping[];
   workDir?: string;
   timezone?: string;
   javaOpts?: string;

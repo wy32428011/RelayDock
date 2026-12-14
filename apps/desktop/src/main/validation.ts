@@ -79,6 +79,9 @@ const imageTaskKind = oneOf(['build', 'deploy']);
 const imageEnvEntry = shape({ key: str(128, 1), value: str(4096) });
 const imageEnvList: Rule = (value, budget) => Array.isArray(value) && value.length <= 64 &&
   Array.from(value).every(entry => imageEnvEntry(entry, budget));
+const imagePortMapping = shape({ containerPort: port }, { hostPort: port, protocol: oneOf(['tcp', 'udp']) });
+const imagePortList: Rule = (value, budget) => Array.isArray(value) && value.length <= 32 &&
+  Array.from(value).every(entry => imagePortMapping(entry, budget));
 const imageSpec = shape({
   projectKind: imageProjectKind,
   imageName: str(256, 1),
@@ -92,6 +95,7 @@ const imageSpec = shape({
   baseImage: str(512),
   builderImage: str(512),
   port,
+  ports: imagePortList,
   workDir: str(512),
   timezone: str(128),
   javaOpts: str(2048),

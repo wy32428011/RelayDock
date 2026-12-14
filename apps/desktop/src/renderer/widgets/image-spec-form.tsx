@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import type {
   Bridge, Host, ImageBuildPreview, ImageBuildSpec, ImageEngineStatus,
-  ImageEnvEntry, ImageProjectKind, ImageSourceInspection,
+  ImageEnvEntry, ImagePortMapping, ImageProjectKind, ImageSourceInspection,
 } from '@relaydock/protocol';
 import { requestKey } from '../core';
 import {
@@ -13,8 +13,10 @@ import {
   faultText, formatBytes, remoteTarget, useAction, useConfirmation,
 } from './ui';
 import {
-  allProjectKinds, applyKindDefaults, isLinuxOS, normalizeArch,
-  projectKindLabels, suggestArchiveFileName,
+  MAX_IMAGE_PORTS, allProjectKinds, applyKindDefaults, formatPortMappingsSummary,
+  isLinuxOS, isValidPort, normalizeArch, normalizeImageSpec, normalizeSpecPorts,
+  projectKindLabels, suggestArchiveFileName, suggestNextPort, validatePortMappings,
+  withSpecPorts,
 } from './image-meta';
 
 type SourceGrant = { token: string; name: string; isDirectory: boolean };
@@ -55,6 +57,8 @@ export function ImageSpecForm({
     () => hosts.filter(host => canConnect(host) && isLinuxOS(host.os)),
     [hosts],
   );
+  const ports = useMemo(() => normalizeSpecPorts(spec), [spec]);
+  const portError = useMemo(() => validatePortMappings(ports), [ports]);
 
   const probeEngine = useCallback(async (mode: ImageBuildSpec['engineMode'], hostId?: string) => {
     if (mode === 'remote' && !hostId) {
@@ -85,9 +89,15 @@ export function ImageSpecForm({
 
   // Refresh Dockerfile / Compose preview whenever spec or source changes.
   useEffect(() => {
+    if (portError) {
+      setPreview(undefined);
+      setPreviewError(portError);
+      return;
+    }
     let live = true;
+    const normalizedSpec = withSpecPorts(spec, ports);
     const timer = window.setTimeout(() => {
-      void api.call('image.preview', { spec, ...(source ? { sourceToken: source.token } : {}) })
+      void api.call('image.preview', { spec: normalizedSpec, ...(source ? { sourceToken: source.token } : {}) })
         .then(next => {
           if (!live) return;
           setPreview(next);
@@ -100,7 +110,7 @@ export function ImageSpecForm({
         });
     }, 180);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [api, source, spec]);
+  }, [api, portError, ports, source, spec]);
 
   function update<K extends keyof ImageBuildSpec>(key: K, value: ImageBuildSpec[K]) {
     onChangeSpec({ ...spec, [key]: value });
@@ -110,19 +120,68 @@ export function ImageSpecForm({
     onChangeSpec(applyKindDefaults(spec, nextKind));
   }
 
+  function addPort() {
+    if (ports.length >= MAX_IMAGE_PORTS) return;
+    const suggested = suggestNextPort(ports, spec.projectKind);
+    const next: ImagePortMapping[] = [
+      ...ports,
+      { hostPort: suggested, containerPort: suggested, protocol: 'tcp' },
+    ];
+    onChangeSpec(withSpecPorts(spec, next));
+  }
+
+  function removePort(index: number) {
+    const next = ports.filter((_, i) => i !== index);
+    onChangeSpec(withSpecPorts(spec, next));
+  }
+
+  function updatePortHost(index: number, raw: string) {
+    const next = ports.map((entry, i) => {
+      if (i !== index) return entry;
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        return {
+          containerPort: entry.containerPort,
+          protocol: entry.protocol ?? 'tcp',
+        };
+      }
+      const parsed = Number(trimmed);
+      return { ...entry, hostPort: Number.isFinite(parsed) ? parsed : 0 };
+    });
+    onChangeSpec(withSpecPorts(spec, next));
+  }
+
+  function updatePortContainer(index: number, raw: string) {
+    const next = ports.map((entry, i) => {
+      if (i !== index) return entry;
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        return { ...entry, containerPort: 0 };
+      }
+      const parsed = Number(trimmed);
+      return { ...entry, containerPort: Number.isFinite(parsed) ? parsed : 0 };
+    });
+    onChangeSpec(withSpecPorts(spec, next));
+  }
+
+  function updatePortProtocol(index: number, protocol: 'tcp' | 'udp') {
+    const next = ports.map((entry, i) => (i === index ? { ...entry, protocol } : entry));
+    onChangeSpec(withSpecPorts(spec, next));
+  }
+
   function pickSource(purpose: 'imageSourceFile' | 'imageSourceDirectory') {
     void action.run(async current => {
       const picked = await api.call('dialog.pick', { purpose });
       if (!picked || !current()) return;
       const info = await api.call('image.inspect', { sourceToken: picked.token });
       if (!current()) return;
-      const merged: ImageBuildSpec = {
+      const merged: ImageBuildSpec = normalizeImageSpec({
         ...info.suggestedSpec,
         engineMode: spec.engineMode,
         remoteHostId: spec.remoteHostId,
         archiveFormat: spec.archiveFormat,
         keepRemoteImage: spec.keepRemoteImage,
-      };
+      });
       onSourceSelected({ token: picked.token, name: picked.name, isDirectory: info.isDirectory }, info);
       onChangeSpec(merged);
       action.setNotice({
@@ -192,13 +251,18 @@ export function ImageSpecForm({
   function saveProfile(event: React.FormEvent) {
     event.preventDefault();
     if (!profileName.trim()) return;
+    if (portError) {
+      action.setNotice({ tone: 'error', text: portError });
+      return;
+    }
+    const normalizedSpec = withSpecPorts(spec, ports);
     void action.run(async current => {
       const saved = await api.call('image.profile.save', {
         id: '',
         name: profileName.trim(),
         description: profileDesc.trim(),
         lastSourceName: source?.name ?? '',
-        spec,
+        spec: normalizedSpec,
       });
       if (!current()) return;
       setProfileOpen(false);
@@ -218,12 +282,18 @@ export function ImageSpecForm({
       action.setNotice({ tone: 'error', text: '请先选择一台已验证的远端 Linux Docker 构建主机。' });
       return;
     }
+    if (portError) {
+      action.setNotice({ tone: 'error', text: portError });
+      return;
+    }
+    const normalizedSpec = withSpecPorts(spec, ports);
+    const portSummary = formatPortMappingsSummary(ports);
     const targetPlatform = `linux/${spec.targetArch}`;
     const remoteHost = spec.engineMode === 'remote' ? linuxHosts.find(h => h.id === spec.remoteHostId) : undefined;
     void action.run(async current => {
       const output = await api.call('dialog.pick', {
         purpose: 'imageExport',
-        defaultName: suggestArchiveFileName(spec),
+        defaultName: suggestArchiveFileName(normalizedSpec),
       });
       if (!output || !current()) return;
       confirm({
@@ -237,6 +307,7 @@ export function ImageSpecForm({
           ['项目类型', projectKindLabels[spec.projectKind]],
           ['镜像名与标签', <code>{spec.imageName}:{spec.imageTag}</code>],
           ['目标架构', <code>{targetPlatform}</code>],
+          ['端口映射', ports.length ? <code>{portSummary}</code> : portSummary],
           ['构建引擎', spec.engineMode === 'remote' && remoteHost ? `远端构建 · ${remoteTarget(remoteHost)}` : '本机 Docker 引擎'],
           ['导出文件', <code>{output.name}</code>],
         ],
@@ -244,7 +315,7 @@ export function ImageSpecForm({
           void action.run(async alive => {
             const res = await api.call('image.build', {
               requestKey: requestKey(),
-              spec,
+              spec: normalizedSpec,
               sourceToken: source.token,
               outputToken: output.token,
               confirmed: true,
@@ -328,7 +399,7 @@ export function ImageSpecForm({
           <Field label="说明（可选）"><input value={profileDesc} onChange={e => setProfileDesc(e.target.value)} placeholder="备注用途或部署环境" maxLength={512} /></Field>
         </div>
         <div className="rd-w-actions">
-          <Button type="submit" variant="primary" disabled={action.busy || !profileName.trim()}>确认保存方案</Button>
+          <Button type="submit" variant="primary" disabled={action.busy || !profileName.trim() || Boolean(portError)}>确认保存方案</Button>
           <Button onClick={() => setProfileOpen(false)}>取消</Button>
         </div>
       </form>}
@@ -414,17 +485,89 @@ export function ImageSpecForm({
         <Field label="镜像标签" hint="版本号或构建标识（如 1.0.0、latest）。">
           <input aria-label="镜像标签" value={spec.imageTag} disabled={action.busy} spellCheck={false} maxLength={128} onChange={e => update('imageTag', e.target.value)} />
         </Field>
-        <Field label="导出包格式" hint="两种格式均支持在目标服务器直接执行 docker load -i 导入。">
+        <Field label="导出包格式" hint="两种格式均支持在目标服务器直接执行 docker load -i 导入。" wide>
           <select aria-label="导出包格式" value={spec.archiveFormat} disabled={action.busy} onChange={e => update('archiveFormat', e.target.value as ImageBuildSpec['archiveFormat'])}>
             <option value="tar.gz">.tar.gz（压缩归档，体积更小，推荐）</option>
             <option value="tar">.tar（原始归档，导出更快）</option>
           </select>
         </Field>
-        <Field label="服务暴露端口" hint="写入 EXPOSE 及默认 docker run 端口映射。">
-          <input aria-label="服务暴露端口" type="number" min={1} max={65535} value={spec.port ?? 8080} disabled={action.busy}
-            onChange={e => update('port', Number(e.target.value) || undefined)} />
-        </Field>
       </div>
+
+      <section className="rd-w-subcard rd-w-stack" aria-label="端口映射（多端口）">
+        <div className="rd-w-toolbar">
+          <div className="rd-w-actions">
+            <strong>端口映射（多端口）</strong>
+            <span className="rd-w-chip">{ports.length} / {MAX_IMAGE_PORTS}</span>
+          </div>
+          <Button
+            onClick={addPort}
+            disabled={action.busy || ports.length >= MAX_IMAGE_PORTS}
+          >
+            <Plus aria-hidden="true" size={15} />添加端口映射
+          </Button>
+        </div>
+        <p className="rd-w-subtle">
+          可配置多组宿主机端口 → 容器端口映射，支持 TCP/UDP，实时同步到 Dockerfile EXPOSE、nginx.conf、docker run -p 与 docker-compose.yml；全部移除则不暴露端口。
+        </p>
+        {portError && <Notice value={{ tone: 'error', text: portError }} />}
+        {ports.length ? (
+          <div className="rd-img-port-list">
+            {ports.map((entry, idx) => (
+              <div key={idx} className="rd-img-port-row">
+                <Field label="宿主机端口（留空同容器端口）">
+                  <input
+                    className="rd-w-mono"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={entry.hostPort ?? ''}
+                    disabled={action.busy}
+                    placeholder={isValidPort(entry.containerPort) ? `留空同 ${entry.containerPort}` : '留空同容器端口'}
+                    aria-label={`第 ${idx + 1} 条宿主机端口`}
+                    onChange={e => updatePortHost(idx, e.target.value)}
+                  />
+                </Field>
+                <span className="rd-img-port-arrow" aria-hidden="true">→</span>
+                <Field label="容器端口">
+                  <input
+                    className="rd-w-mono"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={entry.containerPort === 0 ? '' : entry.containerPort}
+                    disabled={action.busy}
+                    placeholder="如 8080"
+                    aria-label={`第 ${idx + 1} 条容器端口`}
+                    onChange={e => updatePortContainer(idx, e.target.value)}
+                  />
+                </Field>
+                <Field label="协议">
+                  <select
+                    aria-label={`第 ${idx + 1} 条协议`}
+                    value={entry.protocol ?? 'tcp'}
+                    disabled={action.busy}
+                    onChange={e => updatePortProtocol(idx, e.target.value as 'tcp' | 'udp')}
+                  >
+                    <option value="tcp">TCP</option>
+                    <option value="udp">UDP</option>
+                  </select>
+                </Field>
+                <Button
+                  variant="danger"
+                  className="rd-img-port-remove"
+                  aria-label={`删除第 ${idx + 1} 条端口映射`}
+                  disabled={action.busy}
+                  onClick={() => removePort(idx)}
+                >
+                  <Trash2 aria-hidden="true" size={15} />删除
+                </Button>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="rd-img-port-empty">当前未配置端口映射（无端口映射），构建后将不暴露端口。</p>
+        )}
+      </section>
 
       {spec.engineMode === 'remote' && (
         <label className="rd-w-check">
@@ -611,7 +754,7 @@ export function ImageSpecForm({
       actions={
         <Button
           variant="primary"
-          disabled={action.busy || !source || Boolean(previewError) || elfMismatch || elfInvalid}
+          disabled={action.busy || !source || Boolean(previewError) || Boolean(portError) || elfMismatch || elfInvalid}
           onClick={startBuild}
         >
           <Hammer aria-hidden="true" size={16} />选择导出位置并打包

@@ -4,6 +4,25 @@
 
 ---
 
+## v0.1.13（2026-12-14）
+
+### 变更内容：「镜像打包」功能新增多端口映射支持（TCP/UDP、宿主机端口自定义与旧方案兼容）
+
+1. **扩展跨进程 IPC 镜像协议契约与 Electron 主进程参数校验**
+   - 在 `packages/protocol/index.ts` 新增 `ImagePortMapping` 类型（`hostPort?: number`、`containerPort: number`、`protocol?: 'tcp' | 'udp'`），并在 `ImageBuildSpec` 中新增可选 `ports?: ImagePortMapping[]`（保留旧 `port?: number` 向后兼容）。
+   - 在 `apps/desktop/src/main/validation.ts` 为 `imageSpec` 补充 `ports` 数组白名单校验（0–32 项、端口范围 `1..65535`、协议限定 `tcp`/`udp`），并更新 `testdata/protocol.jsonl` 与 `apps/desktop/src/main/boundary.test.ts` 正反例边界测试。
+2. **Go 核心 `imagebuild` 业务域全面支持多端口映射与向后兼容**
+   - 在 `backend/internal/imagebuild/types.go` 新增 `PortMapping` 与 `BuildSpec.Ports`，实现自定义 `MarshalJSON()` 确保未配置时不输出 `null` 且显式空数组 `[]` 在 RPC 与 SQLite 持久化往返中完整保留 0 端口语义；新增宿主机 `(effectiveHostPort, protocol)` 冲突拦截、超 32 条拦截与旧单 `port` 自动兼容解析。
+   - 更新 `detect.go` 与 `template.go`：项目自动探测同步填充 `Port` 与 `Ports`；生成 Dockerfile 支持按 `(containerPort, protocol)` 去重的多端口 `EXPOSE`（TCP 省略 `/tcp`、UDP 追加 `/udp`、0 端口省略）；前端模板 `nginx.conf` 自动为所有去重 TCP 容器端口生成多条 `listen`；`docker run`、`docker-compose.yml` 与「自定义部署」预填启动命令同步输出全部多端口映射。
+   - 在 `backend/internal/imagebuild/imagebuild_test.go` 与 `tests/core-stdio.test.mjs` 补齐多端口探测、模板生成、冲突校验、显式空数组与持久化往返测试。
+3. **升级「镜像打包」工作区多端口映射交互体验**
+   - 在 `image-meta.ts`、`image-spec-form.tsx`、`image-workspace.tsx` 与 `widgets.css` 将原单端口输入框升级为「端口映射（多端口）」列表，支持添加/编辑/删除多组宿主机端口（留空默认同容器端口）→ 容器端口与 `TCP`/`UDP` 协议（上限 32 条）、实时冲突提示、全部移除无端口暴露、打包确认弹窗展示端口摘要，并自动兼容回显旧方案/历史任务中的单 `port` 字段。
+   - 在 `apps/desktop/src/renderer/widgets/image-workspace.test.tsx` 补齐多端口交互、全量移除与旧单 `port` 回显组件单测。
+4. **同步升级版本号至 `0.1.13`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 版本号为 `0.1.13`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.12（2026-12-10）
 
 ### 变更内容：离线资源独立下载链接、应用内在线下载/更新、归档直导与缓存管理

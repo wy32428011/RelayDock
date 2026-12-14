@@ -4,6 +4,7 @@
 package imagebuild
 
 import (
+	"encoding/json"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -27,12 +28,13 @@ const (
 	cancelled   = "cancelled"
 	interrupted = "interrupted"
 
-	maxPending     = 64
-	maxLogRows     = 5000
-	logPage        = 200
-	maxContextSize = 2 << 30 // 2 GiB context safety cap
-	maxContextEnts = 40000
-	maxID          = 128
+	maxPending      = 64
+	maxLogRows      = 5000
+	logPage         = 200
+	maxContextSize  = 2 << 30 // 2 GiB context safety cap
+	maxContextEnts  = 40000
+	maxID           = 128
+	maxPortMappings = 32
 )
 
 var (
@@ -87,42 +89,67 @@ type EnvEntry struct {
 	Value string `json:"value"`
 }
 
+type PortMapping struct {
+	HostPort      int    `json:"hostPort,omitempty"`
+	ContainerPort int    `json:"containerPort"`
+	Protocol      string `json:"protocol,omitempty"`
+}
+
 type BuildSpec struct {
-	ProjectKind       string     `json:"projectKind"`
-	ImageName         string     `json:"imageName"`
-	ImageTag          string     `json:"imageTag"`
-	TargetArch        string     `json:"targetArch"`
-	EngineMode        string     `json:"engineMode"`
-	RemoteHostID      string     `json:"remoteHostId,omitempty"`
-	ArchiveFormat     string     `json:"archiveFormat"`
-	KeepRemoteImage   bool       `json:"keepRemoteImage,omitempty"`
-	BaseImage         string     `json:"baseImage,omitempty"`
-	BuilderImage      string     `json:"builderImage,omitempty"`
-	Port              int        `json:"port,omitempty"`
-	WorkDir           string     `json:"workDir,omitempty"`
-	Timezone          string     `json:"timezone,omitempty"`
-	JavaOpts          string     `json:"javaOpts,omitempty"`
-	CatalinaOpts      string     `json:"catalinaOpts,omitempty"`
-	WarContextPath    string     `json:"warContextPath,omitempty"`
-	JavaBuildTool     string     `json:"javaBuildTool,omitempty"`
-	JavaPackaging     string     `json:"javaPackaging,omitempty"`
-	BuildCommand      string     `json:"buildCommand,omitempty"`
-	ArtifactPattern   string     `json:"artifactPattern,omitempty"`
-	GoMainPath        string     `json:"goMainPath,omitempty"`
-	GoCgoEnabled      bool       `json:"goCgoEnabled,omitempty"`
-	GoProxy           string     `json:"goProxy,omitempty"`
-	PackageManager    string     `json:"packageManager,omitempty"`
-	StartCommand      string     `json:"startCommand,omitempty"`
-	StartArgs         string     `json:"startArgs,omitempty"`
-	PythonDepsFile    string     `json:"pythonDepsFile,omitempty"`
-	PipIndexUrl       string     `json:"pipIndexUrl,omitempty"`
-	NpmRegistry       string     `json:"npmRegistry,omitempty"`
-	FrontendOutputDir string     `json:"frontendOutputDir,omitempty"`
-	SpaFallback       *bool      `json:"spaFallback,omitempty"`
-	EnableGzip        *bool      `json:"enableGzip,omitempty"`
-	DockerfilePath    string     `json:"dockerfilePath,omitempty"`
-	DockerfileTarget  string     `json:"dockerfileTarget,omitempty"`
-	Env               []EnvEntry `json:"env,omitempty"`
+	ProjectKind       string        `json:"projectKind"`
+	ImageName         string        `json:"imageName"`
+	ImageTag          string        `json:"imageTag"`
+	TargetArch        string        `json:"targetArch"`
+	EngineMode        string        `json:"engineMode"`
+	RemoteHostID      string        `json:"remoteHostId,omitempty"`
+	ArchiveFormat     string        `json:"archiveFormat"`
+	KeepRemoteImage   bool          `json:"keepRemoteImage,omitempty"`
+	BaseImage         string        `json:"baseImage,omitempty"`
+	BuilderImage      string        `json:"builderImage,omitempty"`
+	Port              int           `json:"port,omitempty"`
+	Ports             []PortMapping `json:"ports,omitempty"`
+	WorkDir           string        `json:"workDir,omitempty"`
+	Timezone          string        `json:"timezone,omitempty"`
+	JavaOpts          string        `json:"javaOpts,omitempty"`
+	CatalinaOpts      string        `json:"catalinaOpts,omitempty"`
+	WarContextPath    string        `json:"warContextPath,omitempty"`
+	JavaBuildTool     string        `json:"javaBuildTool,omitempty"`
+	JavaPackaging     string        `json:"javaPackaging,omitempty"`
+	BuildCommand      string        `json:"buildCommand,omitempty"`
+	ArtifactPattern   string        `json:"artifactPattern,omitempty"`
+	GoMainPath        string        `json:"goMainPath,omitempty"`
+	GoCgoEnabled      bool          `json:"goCgoEnabled,omitempty"`
+	GoProxy           string        `json:"goProxy,omitempty"`
+	PackageManager    string        `json:"packageManager,omitempty"`
+	StartCommand      string        `json:"startCommand,omitempty"`
+	StartArgs         string        `json:"startArgs,omitempty"`
+	PythonDepsFile    string        `json:"pythonDepsFile,omitempty"`
+	PipIndexUrl       string        `json:"pipIndexUrl,omitempty"`
+	NpmRegistry       string        `json:"npmRegistry,omitempty"`
+	FrontendOutputDir string        `json:"frontendOutputDir,omitempty"`
+	SpaFallback       *bool         `json:"spaFallback,omitempty"`
+	EnableGzip        *bool         `json:"enableGzip,omitempty"`
+	DockerfilePath    string        `json:"dockerfilePath,omitempty"`
+	DockerfileTarget  string        `json:"dockerfileTarget,omitempty"`
+	Env               []EnvEntry    `json:"env,omitempty"`
+}
+
+// MarshalJSON ensures a nil Ports slice is omitted (never emitted as JSON null,
+// which the main-process validator rejects), while an explicit empty slice
+// ([]PortMapping{}) is preserved as "ports":[] across RPC and SQLite round-trips.
+func (s BuildSpec) MarshalJSON() ([]byte, error) {
+	type buildSpecAlias BuildSpec
+	if s.Ports != nil && len(s.Ports) == 0 {
+		type buildSpecEmptyPorts struct {
+			buildSpecAlias
+			Ports []PortMapping `json:"ports"`
+		}
+		return json.Marshal(buildSpecEmptyPorts{
+			buildSpecAlias: buildSpecAlias(s),
+			Ports:          []PortMapping{},
+		})
+	}
+	return json.Marshal(buildSpecAlias(s))
 }
 
 type SourceInspection struct {
@@ -353,6 +380,59 @@ func imageRefOf(spec BuildSpec) string {
 	return spec.ImageName + ":" + spec.ImageTag
 }
 
+func defaultPortForKind(kind string) int {
+	switch kind {
+	case "frontend-static", "frontend-source":
+		return 80
+	case "node-backend":
+		return 3000
+	case "python-backend":
+		return 8000
+	default:
+		return 8080
+	}
+}
+
+func defaultPortMappings(port int) []PortMapping {
+	return []PortMapping{{HostPort: port, ContainerPort: port, Protocol: "tcp"}}
+}
+
+// resolvePortMappings returns effective port mappings for Dockerfile, nginx.conf,
+// docker run, and docker-compose.yml generation:
+//   - len(spec.Ports) > 0: use normalized spec.Ports entries
+//   - spec.Ports != nil && len(spec.Ports) == 0: explicit 0 port mappings
+//   - spec.Ports == nil && spec.Port > 0: legacy single-port compatibility
+//   - spec.Ports == nil && spec.Port == 0: project-kind default single port
+func resolvePortMappings(spec BuildSpec) []PortMapping {
+	if spec.Ports != nil {
+		if len(spec.Ports) == 0 {
+			return []PortMapping{}
+		}
+		out := make([]PortMapping, len(spec.Ports))
+		for i, p := range spec.Ports {
+			hostPort := p.HostPort
+			if hostPort == 0 {
+				hostPort = p.ContainerPort
+			}
+			proto := strings.ToLower(strings.TrimSpace(p.Protocol))
+			if proto == "" {
+				proto = "tcp"
+			}
+			out[i] = PortMapping{
+				HostPort:      hostPort,
+				ContainerPort: p.ContainerPort,
+				Protocol:      proto,
+			}
+		}
+		return out
+	}
+	port := spec.Port
+	if port <= 0 {
+		port = defaultPortForKind(spec.ProjectKind)
+	}
+	return defaultPortMappings(port)
+}
+
 func validateSpec(spec *BuildSpec) error {
 	spec.ProjectKind = strings.TrimSpace(spec.ProjectKind)
 	if !validProjectKinds[spec.ProjectKind] {
@@ -396,6 +476,47 @@ func validateSpec(spec *BuildSpec) error {
 	}
 	if spec.Port < 0 || spec.Port > 65535 {
 		return rpc.Error("BAD_PARAMS", "服务端口范围须为 1-65535")
+	}
+	if len(spec.Ports) > maxPortMappings {
+		return rpc.Error("BAD_PARAMS", "端口映射数量不能超过 32 组")
+	}
+	if spec.Ports != nil {
+		type hostBinding struct {
+			hostPort int
+			protocol string
+		}
+		seenBindings := make(map[hostBinding]bool, len(spec.Ports))
+		for i := range spec.Ports {
+			p := spec.Ports[i]
+			if p.ContainerPort < 1 || p.ContainerPort > 65535 {
+				return rpc.Error("BAD_PARAMS", "容器端口范围须为 1-65535")
+			}
+			if p.HostPort < 0 || p.HostPort > 65535 {
+				return rpc.Error("BAD_PARAMS", "宿主机端口范围须为 1-65535")
+			}
+			proto := strings.ToLower(strings.TrimSpace(p.Protocol))
+			if proto == "" {
+				proto = "tcp"
+			}
+			if proto != "tcp" && proto != "udp" {
+				return rpc.Error("BAD_PARAMS", "端口协议仅支持 tcp 或 udp")
+			}
+			effectiveHostPort := p.HostPort
+			if effectiveHostPort == 0 {
+				effectiveHostPort = p.ContainerPort
+			}
+			binding := hostBinding{hostPort: effectiveHostPort, protocol: proto}
+			if seenBindings[binding] {
+				return rpc.Error("BAD_PARAMS", fmt.Sprintf("宿主机端口 %d/%s 存在重复映射冲突", effectiveHostPort, proto))
+			}
+			seenBindings[binding] = true
+			spec.Ports[i].Protocol = proto
+		}
+		if len(spec.Ports) > 0 {
+			spec.Port = spec.Ports[0].ContainerPort
+		} else {
+			spec.Port = 0
+		}
 	}
 	spec.WorkDir = strings.TrimSpace(spec.WorkDir)
 	if spec.WorkDir != "" && (!workDirPattern.MatchString(spec.WorkDir) || strings.Contains(spec.WorkDir, "..")) {
@@ -504,6 +625,10 @@ func redactText(text string) string {
 // durable task snapshots or profiles to SQLite.
 func sanitizeSpecForStorage(spec BuildSpec) BuildSpec {
 	cloned := spec
+	if spec.Ports != nil {
+		cloned.Ports = make([]PortMapping, len(spec.Ports))
+		copy(cloned.Ports, spec.Ports)
+	}
 	if len(spec.Env) > 0 {
 		cloned.Env = make([]EnvEntry, len(spec.Env))
 		for i, entry := range spec.Env {

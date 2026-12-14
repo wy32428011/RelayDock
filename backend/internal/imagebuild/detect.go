@@ -72,6 +72,11 @@ func InspectSource(sourcePath string) (SourceInspection, error) {
 	return inspectDirectory(parent, leaf)
 }
 
+func setDefaultPort(spec *BuildSpec, port int) {
+	spec.Port = port
+	spec.Ports = defaultPortMappings(port)
+}
+
 func inspectSingleFile(parent *os.Root, leaf string, info os.FileInfo) (SourceInspection, error) {
 	ext := strings.ToLower(filepath.Ext(leaf))
 	baseSpec := BuildSpec{
@@ -99,7 +104,7 @@ func inspectSingleFile(parent *os.Root, leaf string, info os.FileInfo) (SourceIn
 		}
 		baseSpec.ProjectKind = "java-jar"
 		baseSpec.BaseImage = javaRuntimeImage(jdk)
-		baseSpec.Port = 8080
+		setDefaultPort(&baseSpec, 8080)
 		baseSpec.JavaOpts = "-Xms256m -Xmx512m"
 		out.DetectedKind = "java-jar"
 		out.CandidateKinds = []string{"java-jar"}
@@ -111,7 +116,7 @@ func inspectSingleFile(parent *os.Root, leaf string, info os.FileInfo) (SourceIn
 		tomcatVer, jdk, runtimeDesc := inspectWarArchive(parent, leaf)
 		baseSpec.ProjectKind = "java-war"
 		baseSpec.BaseImage = tomcatImage(tomcatVer, jdk)
-		baseSpec.Port = 8080
+		setDefaultPort(&baseSpec, 8080)
 		baseSpec.WarContextPath = "ROOT"
 		out.DetectedKind = "java-war"
 		out.CandidateKinds = []string{"java-war"}
@@ -124,7 +129,7 @@ func inspectSingleFile(parent *os.Root, leaf string, info os.FileInfo) (SourceIn
 		baseSpec.BuilderImage = "golang:1.24-alpine"
 		baseSpec.BaseImage = "alpine:3.20"
 		baseSpec.GoMainPath = leaf
-		baseSpec.Port = 8080
+		setDefaultPort(&baseSpec, 8080)
 		out.DetectedKind = "go-source"
 		out.CandidateKinds = []string{"go-source"}
 		out.DetectedRuntime = "Go 单文件源码"
@@ -136,7 +141,7 @@ func inspectSingleFile(parent *os.Root, leaf string, info os.FileInfo) (SourceIn
 		baseSpec.ProjectKind = "python-backend"
 		baseSpec.BaseImage = "python:3.12-slim"
 		baseSpec.StartCommand = "python " + leaf
-		baseSpec.Port = 8000
+		setDefaultPort(&baseSpec, 8000)
 		out.DetectedKind = "python-backend"
 		out.CandidateKinds = []string{"python-backend"}
 		out.DetectedRuntime = "Python 单文件脚本"
@@ -149,7 +154,7 @@ func inspectSingleFile(parent *os.Root, leaf string, info os.FileInfo) (SourceIn
 	kind, arch, warningText := inspectBinaryHeader(parent, leaf)
 	baseSpec.ProjectKind = "go-binary"
 	baseSpec.BaseImage = "alpine:3.20"
-	baseSpec.Port = 8080
+	setDefaultPort(&baseSpec, 8080)
 	if arch == "amd64" || arch == "arm64" {
 		baseSpec.TargetArch = arch
 	}
@@ -284,7 +289,7 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 		spec.BuilderImage = "golang:" + goVer + "-alpine"
 		spec.BaseImage = "alpine:3.20"
 		spec.GoMainPath = goEntrypoints[0]
-		spec.Port = 8080
+		setDefaultPort(&spec, 8080)
 	}
 
 	if hasRootFile["pom.xml"] || hasRootFile["build.gradle"] || hasRootFile["build.gradle.kts"] {
@@ -323,7 +328,7 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 					spec.BaseImage = javaRuntimeImage(jdk)
 				}
 			}
-			spec.Port = 8080
+			setDefaultPort(&spec, 8080)
 		}
 	}
 
@@ -347,13 +352,13 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 			if pkgKind == "frontend-source" {
 				spec.BaseImage = "nginx:1.25-alpine"
 				spec.FrontendOutputDir = outDir
-				spec.Port = 80
+				setDefaultPort(&spec, 80)
 				spec.SpaFallback = boolPtr(true)
 				spec.EnableGzip = boolPtr(true)
 			} else {
 				spec.BaseImage = "node:20-alpine"
 				spec.StartCommand = startCmd
-				spec.Port = 3000
+				setDefaultPort(&spec, 3000)
 			}
 		}
 	}
@@ -377,7 +382,7 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 			spec.BaseImage = "python:3.12-slim"
 			spec.PythonDepsFile = depsFile
 			spec.StartCommand = startCmd
-			spec.Port = 8000
+			setDefaultPort(&spec, 8000)
 		}
 	}
 
@@ -387,7 +392,7 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 			primaryKind = "frontend-static"
 			runtimeDesc = "前端静态产物目录（index.html）"
 			spec.BaseImage = "nginx:1.25-alpine"
-			spec.Port = 80
+			setDefaultPort(&spec, 80)
 			spec.SpaFallback = boolPtr(true)
 			spec.EnableGzip = boolPtr(true)
 		}
@@ -417,13 +422,18 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 		addCandidate("frontend-static")
 		addCandidate("custom-dockerfile")
 		spec.BaseImage = "nginx:1.25-alpine"
-		spec.Port = 80
+		setDefaultPort(&spec, 80)
 		spec.SpaFallback = boolPtr(true)
 		spec.EnableGzip = boolPtr(true)
 		out.Warnings = append(out.Warnings, "未能自动确定项目类型，请手动选择匹配的项目类型并确认 Dockerfile 预览。")
 	}
 
 	spec.ProjectKind = primaryKind
+	if spec.Port <= 0 {
+		setDefaultPort(&spec, defaultPortForKind(primaryKind))
+	} else if len(spec.Ports) == 0 {
+		spec.Ports = defaultPortMappings(spec.Port)
+	}
 	out.DetectedKind = primaryKind
 	out.CandidateKinds = candidates
 	out.DetectedRuntime = runtimeDesc

@@ -183,7 +183,8 @@ func TestInspectAllProjectTypes(t *testing.T) {
 	_ = os.MkdirAll(distDir, 0755)
 	_ = os.WriteFile(filepath.Join(distDir, "index.html"), []byte("<!doctype html>"), 0644)
 	insp, err = InspectSource(distDir)
-	if err != nil || insp.DetectedKind != "frontend-static" || insp.SuggestedSpec.Port != 80 {
+	if err != nil || insp.DetectedKind != "frontend-static" || insp.SuggestedSpec.Port != 80 ||
+		len(insp.SuggestedSpec.Ports) != 1 || insp.SuggestedSpec.Ports[0] != (PortMapping{HostPort: 80, ContainerPort: 80, Protocol: "tcp"}) {
 		t.Fatalf("unexpected frontend static inspection: %+v err=%v", insp, err)
 	}
 
@@ -192,7 +193,8 @@ func TestInspectAllProjectTypes(t *testing.T) {
 	_ = os.MkdirAll(nodeDir, 0755)
 	_ = os.WriteFile(filepath.Join(nodeDir, "package.json"), []byte(`{"name":"node-api","scripts":{"start":"node server.js"},"dependencies":{"express":"^4.19.0"}}`), 0644)
 	insp, err = InspectSource(nodeDir)
-	if err != nil || insp.DetectedKind != "node-backend" || insp.SuggestedSpec.Port != 3000 {
+	if err != nil || insp.DetectedKind != "node-backend" || insp.SuggestedSpec.Port != 3000 ||
+		len(insp.SuggestedSpec.Ports) != 1 || insp.SuggestedSpec.Ports[0] != (PortMapping{HostPort: 3000, ContainerPort: 3000, Protocol: "tcp"}) {
 		t.Fatalf("unexpected node backend inspection: %+v err=%v", insp, err)
 	}
 
@@ -201,7 +203,8 @@ func TestInspectAllProjectTypes(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(pyDir, "requirements.txt"), []byte("fastapi\nuvicorn\n"), 0644)
 	_ = os.WriteFile(filepath.Join(pyDir, "main.py"), []byte("print('ok')\n"), 0644)
 	insp, err = InspectSource(pyDir)
-	if err != nil || insp.DetectedKind != "python-backend" || insp.SuggestedSpec.PythonDepsFile != "requirements.txt" {
+	if err != nil || insp.DetectedKind != "python-backend" || insp.SuggestedSpec.PythonDepsFile != "requirements.txt" ||
+		len(insp.SuggestedSpec.Ports) != 1 || insp.SuggestedSpec.Ports[0] != (PortMapping{HostPort: 8000, ContainerPort: 8000, Protocol: "tcp"}) {
 		t.Fatalf("unexpected python inspection: %+v err=%v", insp, err)
 	}
 
@@ -209,7 +212,8 @@ func TestInspectAllProjectTypes(t *testing.T) {
 	_ = os.MkdirAll(mvnDir, 0755)
 	_ = os.WriteFile(filepath.Join(mvnDir, "pom.xml"), []byte(`<project><properties><java.version>17</java.version></properties><packaging>war</packaging></project>`), 0644)
 	insp, err = InspectSource(mvnDir)
-	if err != nil || insp.DetectedKind != "java-source" || insp.SuggestedSpec.JavaPackaging != "war" {
+	if err != nil || insp.DetectedKind != "java-source" || insp.SuggestedSpec.JavaPackaging != "war" ||
+		len(insp.SuggestedSpec.Ports) != 1 || insp.SuggestedSpec.Ports[0] != (PortMapping{HostPort: 8080, ContainerPort: 8080, Protocol: "tcp"}) {
 		t.Fatalf("unexpected maven inspection: %+v err=%v", insp, err)
 	}
 
@@ -218,8 +222,19 @@ func TestInspectAllProjectTypes(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dfDir, "Dockerfile"), []byte("FROM alpine:3.20\nCMD [\"echo\",\"hi\"]\n"), 0644)
 	_ = os.WriteFile(filepath.Join(dfDir, "go.mod"), []byte("module demo\ngo 1.24\n"), 0644)
 	insp, err = InspectSource(dfDir)
-	if err != nil || !insp.HasDockerfile || insp.DetectedKind != "custom-dockerfile" {
+	if err != nil || !insp.HasDockerfile || insp.DetectedKind != "custom-dockerfile" ||
+		len(insp.SuggestedSpec.Ports) != 1 || insp.SuggestedSpec.Ports[0] != (PortMapping{HostPort: 8080, ContainerPort: 8080, Protocol: "tcp"}) {
 		t.Fatalf("expected custom-dockerfile priority when Dockerfile exists: %+v err=%v", insp, err)
+	}
+
+	dfOnlyDir := filepath.Join(root, "dockerfile-only")
+	_ = os.MkdirAll(dfOnlyDir, 0755)
+	_ = os.WriteFile(filepath.Join(dfOnlyDir, "Dockerfile"), []byte("FROM alpine:3.20\n"), 0644)
+	insp, err = InspectSource(dfOnlyDir)
+	if err != nil || !insp.HasDockerfile || insp.DetectedKind != "custom-dockerfile" ||
+		insp.SuggestedSpec.Port != 8080 || len(insp.SuggestedSpec.Ports) != 1 ||
+		insp.SuggestedSpec.Ports[0] != (PortMapping{HostPort: 8080, ContainerPort: 8080, Protocol: "tcp"}) {
+		t.Fatalf("unexpected dockerfile-only inspection: %+v err=%v", insp, err)
 	}
 }
 
@@ -613,3 +628,287 @@ func TestLocalDockerScratchBuildAndLoad(t *testing.T) {
 	}
 }
 
+func TestMultiPortMappingsAndValidation(t *testing.T) {
+	base := BuildSpec{
+		ProjectKind:   "java-jar",
+		ImageName:     "corp/gateway",
+		ImageTag:      "1.2.0",
+		TargetArch:    "amd64",
+		EngineMode:    "local",
+		ArchiveFormat: "tar.gz",
+	}
+
+	// 1. Multi-port with host/container remapping, TCP+UDP mix, hostPort fallback,
+	//    uppercase protocol normalization, and EXPOSE deduplication.
+	multi := base
+	multi.Ports = []PortMapping{
+		{HostPort: 18080, ContainerPort: 8080, Protocol: "tcp"},
+		{HostPort: 28080, ContainerPort: 8080, Protocol: "TCP"}, // duplicate container port, distinct host port
+		{ContainerPort: 9090},                                   // hostPort omitted -> 9090, protocol omitted -> tcp
+		{HostPort: 15353, ContainerPort: 5353, Protocol: "UDP"}, // normalized to udp
+		{HostPort: 15353, ContainerPort: 5353, Protocol: "tcp"}, // same hostPort as udp, distinct protocol
+	}
+	specCopy := multi
+	if err := validateSpec(&specCopy); err != nil {
+		t.Fatalf("validateSpec multi-port failed: %v", err)
+	}
+	if specCopy.Port != 8080 {
+		t.Fatalf("expected spec.Port synced to first containerPort 8080, got %d", specCopy.Port)
+	}
+	if specCopy.Ports[1].Protocol != "tcp" || specCopy.Ports[2].Protocol != "tcp" || specCopy.Ports[3].Protocol != "udp" {
+		t.Fatalf("expected lowercase normalized protocols, got %+v", specCopy.Ports)
+	}
+
+	prev, err := RenderPreview(multi, "")
+	if err != nil {
+		t.Fatalf("RenderPreview multi-port failed: %v", err)
+	}
+	if !strings.Contains(prev.Dockerfile, "EXPOSE 8080 9090 5353/udp 5353\n") {
+		t.Fatalf("unexpected Dockerfile EXPOSE:\n%s", prev.Dockerfile)
+	}
+	wantRunFlags := "-p 18080:8080 -p 28080:8080 -p 9090:9090 -p 15353:5353/udp -p 15353:5353"
+	if !strings.Contains(prev.DockerRun, wantRunFlags) {
+		t.Fatalf("unexpected DockerRun: %s", prev.DockerRun)
+	}
+	if prev.CustomAppDraft.StartCommand != prev.DockerRun {
+		t.Fatalf("CustomAppDraft.StartCommand did not inherit DockerRun: %s", prev.CustomAppDraft.StartCommand)
+	}
+	wantComposePorts := "    ports:\n      - \"18080:8080\"\n      - \"28080:8080\"\n      - \"9090:9090\"\n      - \"15353:5353/udp\"\n      - \"15353:5353\"\n"
+	if !strings.Contains(prev.DockerCompose, wantComposePorts) {
+		t.Fatalf("unexpected DockerCompose:\n%s", prev.DockerCompose)
+	}
+
+	// 2. Frontend multi-port nginx.conf: deduped TCP container ports only; UDP excluded.
+	feSpec := base
+	feSpec.ProjectKind = "frontend-source"
+	feSpec.Ports = []PortMapping{
+		{HostPort: 8080, ContainerPort: 80, Protocol: "tcp"},
+		{HostPort: 8443, ContainerPort: 8080, Protocol: "tcp"},
+		{HostPort: 18080, ContainerPort: 80, Protocol: "tcp"},
+		{HostPort: 5353, ContainerPort: 5353, Protocol: "udp"},
+	}
+	fePrev, err := RenderPreview(feSpec, "")
+	if err != nil {
+		t.Fatalf("RenderPreview frontend multi-port failed: %v", err)
+	}
+	if !strings.Contains(fePrev.Dockerfile, "EXPOSE 80 8080 5353/udp\n") {
+		t.Fatalf("unexpected frontend Dockerfile:\n%s", fePrev.Dockerfile)
+	}
+	if strings.Count(fePrev.NginxConf, "listen 80;") != 1 ||
+		strings.Count(fePrev.NginxConf, "listen 8080;") != 1 ||
+		strings.Contains(fePrev.NginxConf, "listen 5353;") {
+		t.Fatalf("unexpected frontend nginx.conf:\n%s", fePrev.NginxConf)
+	}
+
+	// 3. Explicit empty ports ([]PortMapping{}): no EXPOSE, no -p, no compose ports:,
+	//    and frontend nginx.conf still listens on 80.
+	emptyBackend := base
+	emptyBackend.Port = 8080 // stale legacy port should be cleared when Ports is explicitly empty
+	emptyBackend.Ports = []PortMapping{}
+	emptyBackendCopy := emptyBackend
+	if err := validateSpec(&emptyBackendCopy); err != nil {
+		t.Fatalf("validateSpec explicit empty ports failed: %v", err)
+	}
+	if emptyBackendCopy.Port != 0 || emptyBackendCopy.Ports == nil || len(emptyBackendCopy.Ports) != 0 {
+		t.Fatalf("expected cleared Port and non-nil empty Ports, got port=%d ports=%#v", emptyBackendCopy.Port, emptyBackendCopy.Ports)
+	}
+	emptyPrev, err := RenderPreview(emptyBackend, "")
+	if err != nil {
+		t.Fatalf("RenderPreview explicit empty ports failed: %v", err)
+	}
+	if strings.Contains(emptyPrev.Dockerfile, "EXPOSE") {
+		t.Fatalf("expected no EXPOSE for explicit empty ports:\n%s", emptyPrev.Dockerfile)
+	}
+	if strings.Contains(emptyPrev.DockerRun, " -p ") || strings.Contains(emptyPrev.CustomAppDraft.StartCommand, " -p ") {
+		t.Fatalf("expected no -p in docker run for explicit empty ports: %s", emptyPrev.DockerRun)
+	}
+	if strings.Contains(emptyPrev.DockerCompose, "ports:") {
+		t.Fatalf("expected no ports: block in compose for explicit empty ports:\n%s", emptyPrev.DockerCompose)
+	}
+
+	emptyFe := base
+	emptyFe.ProjectKind = "frontend-static"
+	emptyFe.Ports = []PortMapping{}
+	emptyFePrev, err := RenderPreview(emptyFe, "")
+	if err != nil {
+		t.Fatalf("RenderPreview empty frontend ports failed: %v", err)
+	}
+	if strings.Contains(emptyFePrev.Dockerfile, "EXPOSE") || strings.Contains(emptyFePrev.DockerCompose, "ports:") {
+		t.Fatalf("expected no EXPOSE or compose ports for empty frontend ports")
+	}
+	if !strings.Contains(emptyFePrev.NginxConf, "listen 80;") {
+		t.Fatalf("expected default listen 80 in nginx.conf when no TCP ports:\n%s", emptyFePrev.NginxConf)
+	}
+
+	udpOnlyFe := base
+	udpOnlyFe.ProjectKind = "frontend-static"
+	udpOnlyFe.Ports = []PortMapping{{HostPort: 5353, ContainerPort: 5353, Protocol: "udp"}}
+	udpOnlyFePrev, err := RenderPreview(udpOnlyFe, "")
+	if err != nil {
+		t.Fatalf("RenderPreview udp-only frontend failed: %v", err)
+	}
+	if !strings.Contains(udpOnlyFePrev.NginxConf, "listen 80;") || strings.Contains(udpOnlyFePrev.NginxConf, "listen 5353;") {
+		t.Fatalf("expected fallback listen 80 for udp-only frontend:\n%s", udpOnlyFePrev.NginxConf)
+	}
+
+	// 4. Legacy single-port compatibility (Ports == nil) and project-kind defaults.
+	legacy := base
+	legacy.Port = 9001
+	legacyPrev, err := RenderPreview(legacy, "")
+	if err != nil {
+		t.Fatalf("RenderPreview legacy port failed: %v", err)
+	}
+	if !strings.Contains(legacyPrev.Dockerfile, "EXPOSE 9001\n") ||
+		!strings.Contains(legacyPrev.DockerRun, "-p 9001:9001") ||
+		!strings.Contains(legacyPrev.DockerCompose, "\"9001:9001\"") {
+		t.Fatalf("unexpected legacy port preview: df=%s run=%s compose=%s", legacyPrev.Dockerfile, legacyPrev.DockerRun, legacyPrev.DockerCompose)
+	}
+
+	for kind, wantPort := range map[string]string{
+		"frontend-static": "80",
+		"node-backend":    "3000",
+		"python-backend":  "8000",
+		"go-binary":       "8080",
+	} {
+		sp := base
+		sp.ProjectKind = kind
+		p, err := RenderPreview(sp, "")
+		if err != nil {
+			t.Fatalf("default port preview for %s: %v", kind, err)
+		}
+		if !strings.Contains(p.Dockerfile, "EXPOSE "+wantPort+"\n") || !strings.Contains(p.DockerRun, "-p "+wantPort+":"+wantPort) {
+			t.Fatalf("kind %s expected default port %s, got df=%s run=%s", kind, wantPort, p.Dockerfile, p.DockerRun)
+		}
+	}
+
+	// 5. Validation rejection cases: host conflict, invalid port/protocol, >32 ports.
+	tooMany := make([]PortMapping, maxPortMappings+1)
+	for i := range tooMany {
+		tooMany[i] = PortMapping{HostPort: 10000 + i, ContainerPort: 10000 + i, Protocol: "tcp"}
+	}
+	exactMax := make([]PortMapping, maxPortMappings)
+	for i := range exactMax {
+		exactMax[i] = PortMapping{HostPort: 10000 + i, ContainerPort: 10000 + i, Protocol: "tcp"}
+	}
+	okMax := base
+	okMax.Ports = exactMax
+	if _, err := RenderPreview(okMax, ""); err != nil {
+		t.Fatalf("expected exactly %d port mappings to succeed, got %v", maxPortMappings, err)
+	}
+
+	badPortCases := [][]PortMapping{
+		{{HostPort: 8080, ContainerPort: 8080, Protocol: "tcp"}, {HostPort: 8080, ContainerPort: 9090, Protocol: "tcp"}},
+		{{ContainerPort: 8080}, {HostPort: 8080, ContainerPort: 9090, Protocol: "TCP"}}, // implicit hostPort conflict
+		{{HostPort: 8080, ContainerPort: 0, Protocol: "tcp"}},
+		{{HostPort: 8080, ContainerPort: 65536, Protocol: "tcp"}},
+		{{HostPort: -1, ContainerPort: 8080, Protocol: "tcp"}},
+		{{HostPort: 70000, ContainerPort: 8080, Protocol: "tcp"}},
+		{{HostPort: 8080, ContainerPort: 8080, Protocol: "sctp"}},
+		tooMany,
+	}
+	for i, ports := range badPortCases {
+		bad := base
+		bad.Ports = ports
+		if _, err := RenderPreview(bad, ""); err == nil {
+			t.Fatalf("badPortCases[%d]: expected validation error", i)
+		}
+	}
+}
+
+func TestMultiPortJSONAndProfilePersistence(t *testing.T) {
+	base := BuildSpec{
+		ProjectKind:   "go-binary",
+		ImageName:     "demo/worker",
+		ImageTag:      "1.0.0",
+		TargetArch:    "amd64",
+		EngineMode:    "local",
+		ArchiveFormat: "tar.gz",
+	}
+
+	// 1. Nil Ports must be omitted in JSON (never "ports":null).
+	legacy := base
+	legacy.Port = 8080
+	legacyBytes, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal legacy spec: %v", err)
+	}
+	if strings.Contains(string(legacyBytes), `"ports"`) {
+		t.Fatalf("expected nil Ports to be omitted from JSON, got: %s", string(legacyBytes))
+	}
+
+	// 2. Explicit empty Ports must marshal as "ports":[] (not omitted, not null).
+	empty := base
+	empty.Ports = []PortMapping{}
+	emptyBytes, err := json.Marshal(empty)
+	if err != nil {
+		t.Fatalf("marshal empty ports spec: %v", err)
+	}
+	if !strings.Contains(string(emptyBytes), `"ports":[]`) || strings.Contains(string(emptyBytes), `"ports":null`) {
+		t.Fatalf("expected explicit empty Ports as \"ports\":[], got: %s", string(emptyBytes))
+	}
+	var decodedEmpty BuildSpec
+	if err := json.Unmarshal(emptyBytes, &decodedEmpty); err != nil {
+		t.Fatalf("unmarshal empty ports spec: %v", err)
+	}
+	if decodedEmpty.Ports == nil || len(decodedEmpty.Ports) != 0 {
+		t.Fatalf("expected non-nil empty Ports after JSON round-trip, got %#v", decodedEmpty.Ports)
+	}
+
+	// 3. Nil *BuildSpec inside Task must still be omitted.
+	deployTaskBytes, err := json.Marshal(Task{ID: "t1", Kind: "deploy"})
+	if err != nil {
+		t.Fatalf("marshal deploy task: %v", err)
+	}
+	if strings.Contains(string(deployTaskBytes), `"spec"`) {
+		t.Fatalf("expected nil Task.Spec to be omitted, got: %s", string(deployTaskBytes))
+	}
+
+	// 4. SQLite profile round-trip via Service for empty, legacy, and multi-port specs.
+	svc, _, _, _ := openTestService(t, nil, nil)
+
+	savedEmpty := callRPC[BuildProfile](t, svc, "image.profile.save", BuildProfile{
+		Name: "无端口 Worker", Description: "explicit 0 ports", Spec: empty,
+	})
+	if savedEmpty.Spec.Ports == nil || len(savedEmpty.Spec.Ports) != 0 {
+		t.Fatalf("expected empty Ports preserved on save response: %#v", savedEmpty.Spec.Ports)
+	}
+	savedLegacy := callRPC[BuildProfile](t, svc, "image.profile.save", BuildProfile{
+		Name: "旧单端口方案", Description: "legacy port only", Spec: legacy,
+	})
+	if savedLegacy.Spec.Ports != nil || savedLegacy.Spec.Port != 8080 {
+		t.Fatalf("expected legacy Port preserved without Ports: %+v", savedLegacy.Spec)
+	}
+	multi := base
+	multi.Ports = []PortMapping{
+		{HostPort: 18080, ContainerPort: 8080, Protocol: "tcp"},
+		{HostPort: 19090, ContainerPort: 9090, Protocol: "udp"},
+	}
+	savedMulti := callRPC[BuildProfile](t, svc, "image.profile.save", BuildProfile{
+		Name: "多端口方案", Description: "multi ports", Spec: multi,
+	})
+	if savedMulti.Spec.Port != 8080 || len(savedMulti.Spec.Ports) != 2 {
+		t.Fatalf("expected multi-port profile saved with synced Port: %+v", savedMulti.Spec)
+	}
+
+	// Verify listed profiles preserve exact empty vs nil vs multi-port semantics.
+	listed := callRPC[[]BuildProfile](t, svc, "image.profile.list", struct{}{})
+	byID := make(map[string]BuildProfile, len(listed))
+	for _, p := range listed {
+		byID[p.ID] = p
+	}
+	reloadedEmpty := byID[savedEmpty.ID]
+	if reloadedEmpty.Spec.Ports == nil || len(reloadedEmpty.Spec.Ports) != 0 {
+		t.Fatalf("expected explicit empty Ports preserved after SQLite reload, got %#v", reloadedEmpty.Spec.Ports)
+	}
+	emptyPreview := callRPC[BuildPreview](t, svc, "image.preview", map[string]any{"spec": reloadedEmpty.Spec})
+	if strings.Contains(emptyPreview.Dockerfile, "EXPOSE") || strings.Contains(emptyPreview.DockerRun, " -p ") || strings.Contains(emptyPreview.DockerCompose, "ports:") {
+		t.Fatalf("reloaded 0-port profile unexpectedly emitted port config: df=%s run=%s compose=%s", emptyPreview.Dockerfile, emptyPreview.DockerRun, emptyPreview.DockerCompose)
+	}
+	reloadedMulti := byID[savedMulti.ID]
+	multiPreview := callRPC[BuildPreview](t, svc, "image.preview", map[string]any{"spec": reloadedMulti.Spec})
+	if !strings.Contains(multiPreview.Dockerfile, "EXPOSE 8080 9090/udp\n") ||
+		!strings.Contains(multiPreview.DockerRun, "-p 18080:8080 -p 19090:9090/udp") ||
+		!strings.Contains(multiPreview.DockerCompose, "\"19090:9090/udp\"") {
+		t.Fatalf("reloaded multi-port profile preview mismatch: df=%s run=%s compose=%s", multiPreview.Dockerfile, multiPreview.DockerRun, multiPreview.DockerCompose)
+	}
+}
