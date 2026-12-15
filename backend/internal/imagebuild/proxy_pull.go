@@ -146,16 +146,19 @@ func shouldPrePull(spec BuildSpec, proxy *runtimeProxyConfig) bool {
 	return spec.ProjectKind == "custom-dockerfile" && strings.TrimSpace(spec.RegistryMirror) != ""
 }
 
-func parseBuildxVersion(text string) (major, minor int, ok bool) {
+func parseMajorMinorVersion(text string) (major, minor int, ok bool) {
 	// Skip leading module path like "github.com/docker/buildx" and match version token.
 	for _, field := range strings.Fields(text) {
+		trimmed := strings.TrimPrefix(strings.TrimPrefix(field, "v"), "V")
+		if trimmed == "" || trimmed[0] < '0' || trimmed[0] > '9' {
+			continue
+		}
 		m := buildxVersionRe.FindStringSubmatch(field)
 		if len(m) < 3 {
 			continue
 		}
-		// Reject commit hashes or paths that don't start with optional 'v' + digit.
-		trimmed := strings.TrimPrefix(field, "v")
-		if trimmed == "" || trimmed[0] < '0' || trimmed[0] > '9' {
+		// Reject tokens like "3a1.2" where the major.minor match is not at the start.
+		if !strings.HasPrefix(trimmed, m[1]+"."+m[2]) {
 			continue
 		}
 		maj, err1 := strconv.Atoi(m[1])
@@ -167,12 +170,20 @@ func parseBuildxVersion(text string) (major, minor int, ok bool) {
 	return 0, 0, false
 }
 
-func buildxSupportsOCILayout(versionText string) bool {
-	major, minor, ok := parseBuildxVersion(versionText)
+func versionAtLeast(text string, minMajor, minMinor int) bool {
+	maj, minV, ok := parseMajorMinorVersion(text)
 	if !ok {
 		return false
 	}
-	return major > 0 || (major == 0 && minor >= 10)
+	return maj > minMajor || (maj == minMajor && minV >= minMinor)
+}
+
+func parseBuildxVersion(text string) (major, minor int, ok bool) {
+	return parseMajorMinorVersion(text)
+}
+
+func buildxSupportsOCILayout(versionText string) bool {
+	return versionAtLeast(versionText, 0, 10)
 }
 
 func parseBuildxDriver(inspectText string) string {
@@ -184,6 +195,204 @@ func parseBuildxDriver(inspectText string) string {
 		}
 	}
 	return ""
+}
+
+// parseBuildxBuildKitVersion extracts the BuildKit version reported by
+// `docker buildx inspect` (supporting both modern "BuildKit version:" and
+// Buildx v0.10 "Buildkit:" output). When multiple nodes are present, it
+// returns the lowest parsed version so capability checks stay conservative.
+func parseBuildxBuildKitVersion(inspectText string) string {
+	var best string
+	var bestMaj, bestMin int
+	var hasBestParsed bool
+	scanner := bufio.NewScanner(strings.NewReader(inspectText))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		var raw string
+		switch {
+		case strings.HasPrefix(line, "BuildKit version:"):
+			raw = strings.TrimSpace(strings.TrimPrefix(line, "BuildKit version:"))
+		case strings.HasPrefix(line, "Buildkit:"):
+			raw = strings.TrimSpace(strings.TrimPrefix(line, "Buildkit:"))
+		default:
+			continue
+		}
+		if raw == "" {
+			continue
+		}
+		maj, minV, ok := parseMajorMinorVersion(raw)
+		if !ok {
+			if best == "" {
+				best = raw
+			}
+			continue
+		}
+		if !hasBestParsed || maj < bestMaj || (maj == bestMaj && minV < bestMin) {
+			best = raw
+			bestMaj, bestMin = maj, minV
+			hasBestParsed = true
+		}
+	}
+	return best
+}
+
+func parseBuildxHasContainerdSnapshotter(inspectText string) bool {
+	scanner := bufio.NewScanner(strings.NewReader(inspectText))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, "org.mobyproject.buildkit.worker.snapshotter:") ||
+			strings.HasPrefix(line, "org.mobyproject.buildkit.worker.snapshotter=") {
+			return true
+		}
+	}
+	return false
+}
+
+func parseDockerInfoHasContainerdSnapshotter(driverStatusJSON string) bool {
+	trimmed := strings.TrimSpace(driverStatusJSON)
+	if trimmed == "" || trimmed == "null" {
+		return false
+	}
+	var pairs [][2]string
+	if err := json.Unmarshal([]byte(trimmed), &pairs); err == nil {
+		for _, pair := range pairs {
+			if strings.Contains(pair[0], "io.containerd.snapshotter.v1") ||
+				strings.Contains(pair[1], "io.containerd.snapshotter.v1") {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.Contains(trimmed, "io.containerd.snapshotter.v1")
+}
+
+type dockerCapabilityInput struct {
+	BuildxAvailable          bool
+	BuildxVersion            string
+	BuildxDriver             string
+	BuildKitVersion          string
+	ServerVersion            string
+	HasContainerdSnapshotter bool
+}
+
+type dockerCapabilities struct {
+	SupportsOCILayout      bool
+	SupportsDockerExporter bool
+	IsolatedDriver         bool
+}
+
+// evaluateDockerCapabilities derives real backend BuildKit/Buildx support for
+// `--build-context ...=oci-layout://...` and `--output type=docker,dest=...`.
+// Classic Moby graphdriver (`Driver: docker` without containerd image store)
+// never registers the `oci-layout` source scheme and does not support the
+// Buildx docker tar exporter.
+func evaluateDockerCapabilities(in dockerCapabilityInput) dockerCapabilities {
+	if !in.BuildxAvailable {
+		return dockerCapabilities{}
+	}
+	driver := strings.ToLower(strings.TrimSpace(in.BuildxDriver))
+	isolated := driver != "" && driver != "docker"
+	supportsExporter := isolated || in.HasContainerdSnapshotter
+
+	var supportsOCI bool
+	if buildxSupportsOCILayout(in.BuildxVersion) {
+		bkTrim := strings.TrimSpace(in.BuildKitVersion)
+		bkMaj, bkMin, bkOK := parseMajorMinorVersion(bkTrim)
+		bkSupported := bkOK && (bkMaj > 0 || (bkMaj == 0 && bkMin >= 11))
+		if isolated {
+			// Standalone buildkitd (docker-container / remote / kubernetes):
+			// supports oci-layout when BuildKit >= 0.11 or when the builder is
+			// currently inactive / version unknown.
+			supportsOCI = !bkOK || bkSupported
+		} else if in.HasContainerdSnapshotter {
+			// Embedded docker driver supports oci-layout only with containerd
+			// image store enabled AND BuildKit >= 0.11 (Docker Engine >= 24.0).
+			if bkOK {
+				supportsOCI = bkSupported
+			} else {
+				supportsOCI = versionAtLeast(in.ServerVersion, 24, 0)
+			}
+		}
+	}
+
+	return dockerCapabilities{
+		SupportsOCILayout:      supportsOCI,
+		SupportsDockerExporter: supportsExporter,
+		IsolatedDriver:         isolated,
+	}
+}
+
+func hasPrePullableFrom(spec BuildSpec, proxy *runtimeProxyConfig, reqs []fromRequirement) bool {
+	for _, req := range reqs {
+		pullRef := req.OriginalRef
+		mirrored := false
+		if spec.ProjectKind == "custom-dockerfile" && spec.RegistryMirror != "" {
+			rewritten := applyRegistryMirror(req.OriginalRef, spec.RegistryMirror)
+			if rewritten != req.OriginalRef {
+				pullRef = rewritten
+				mirrored = true
+			}
+		}
+		if !proxy.Active() && !mirrored {
+			continue
+		}
+		parsed, err := parseImageReference(pullRef)
+		if err != nil {
+			return true
+		}
+		if proxy.Active() && !mirrored && isRegistryNoProxy(parsed, proxy.NoProxy) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isolatedDriverOCILayoutError(scope, driver, buildxVer, buildkitVer string) error {
+	detail := fmt.Sprintf("Buildx 驱动 %s 运行在独立 BuildKit 实例中，无法读取宿主机 docker load 导入的基础镜像", driver)
+	reason := "当前环境不支持 oci-layout 注入"
+	if !buildxSupportsOCILayout(buildxVer) {
+		reason = fmt.Sprintf("当前 Buildx 版本（%s）低于 0.10，不支持 oci-layout 注入", strings.TrimSpace(buildxVer))
+	} else if strings.TrimSpace(buildkitVer) != "" {
+		reason = fmt.Sprintf("当前 BuildKit 版本（%s）低于 0.11，不支持 oci-layout 注入", strings.TrimSpace(buildkitVer))
+	}
+	return rpc.Error("IMAGE_BASE_PULL_FAILED",
+		fmt.Sprintf("%s%s，且%s；请升级 Buildx（>= 0.10）与 BuildKit（>= 0.11），或切换回默认 docker 驱动（docker buildx use default）后重试", scope, detail, reason))
+}
+
+func validatePrePullInjectionCapability(
+	scope string,
+	spec BuildSpec,
+	dockerfile, daemonArch string,
+	proxy *runtimeProxyConfig,
+	caps dockerCapabilities,
+	buildxVer, buildxDriver, buildkitVer string,
+) error {
+	if caps.SupportsOCILayout || !caps.IsolatedDriver {
+		return nil
+	}
+	reqs := parseDockerfileFroms(dockerfile, spec.TargetArch, daemonArch)
+	if !hasPrePullableFrom(spec, proxy, reqs) {
+		return nil
+	}
+	return isolatedDriverOCILayoutError(scope, buildxDriver, buildxVer, buildkitVer)
+}
+
+func dockerLoadFallbackReason(status EngineStatus, buildxVer, buildkitVer string, hasContainerd bool) string {
+	if !status.BuildxAvailable {
+		return "当前环境未启用 Buildx 插件"
+	}
+	if !buildxSupportsOCILayout(buildxVer) {
+		return fmt.Sprintf("当前 Buildx 版本（%s）低于 0.10，不支持 oci-layout 注入", strings.TrimSpace(buildxVer))
+	}
+	if !hasContainerd {
+		return "当前 Buildx docker 驱动使用传统存储后端（未启用 containerd 镜像存储，不支持 oci-layout 注入）"
+	}
+	bk := strings.TrimSpace(buildkitVer)
+	if bk == "" {
+		bk = "未知"
+	}
+	return fmt.Sprintf("当前 Docker/BuildKit 版本不支持 oci-layout 注入（Docker %s，BuildKit %s）", strings.TrimSpace(status.ServerVersion), bk)
 }
 
 // parseDockerfileFroms extracts all external FROM image references from a
@@ -1654,9 +1863,12 @@ func writeDockerLoadTar(ctx context.Context, bundles []pulledImageBundle, target
 		repo, tag, hasRepoTag := dockerLoadRepoTag(b.FromRef)
 		if !hasRepoTag {
 			if logFn != nil {
-				logFn(fmt.Sprintf("[pull] 警告：基础镜像 %s 仅包含摘要而无标签，docker load 回退模式无法为其绑定 RepoTag，已跳过导入（建议升级 Buildx >= 0.10 以支持 --build-context 注入）", b.FromRef))
+				logFn(fmt.Sprintf("[pull] 警告：基础镜像 %s 仅包含摘要而无标签，docker load 回退模式无法为其绑定 RepoTag，已跳过导入（如需离线注入摘要镜像，请在启用 containerd 镜像存储或 BuildKit >= 0.11 的 docker-container 驱动且 Buildx >= 0.10 的环境构建）", b.FromRef))
 			}
 			continue
+		}
+		if strings.Contains(b.FromRef, "@") && logFn != nil {
+			logFn(fmt.Sprintf("[pull] 警告：基础镜像 %s 同时包含标签与摘要，docker load 回退模式仅能按标签 %s:%s 导入且不会写入清单摘要，传统存储后端构建时可能仍需回源校验摘要", b.FromRef, repo, tag))
 		}
 
 		// Prefer targetArch when a single reference has multiple platform manifests
@@ -1674,7 +1886,7 @@ func writeDockerLoadTar(ctx context.Context, bundles []pulledImageBundle, target
 			for _, candidate := range b.Images {
 				arches = append(arches, candidate.Arch)
 			}
-			logFn(fmt.Sprintf("[pull] 警告：docker load 回退模式无法为同一镜像标签 %s 同时加载多平台清单（%s），将仅导入目标平台 linux/%s（建议升级 Buildx >= 0.10 以支持多平台 OCI 布局）",
+			logFn(fmt.Sprintf("[pull] 警告：docker load 回退模式无法为同一镜像标签 %s 同时加载多平台清单（%s），将仅导入目标平台 linux/%s（如需多平台 OCI 布局注入，请启用 containerd 镜像存储或 BuildKit >= 0.11 的 docker-container 驱动）",
 				b.FromRef, strings.Join(arches, "/"), img.Arch))
 		}
 

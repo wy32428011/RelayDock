@@ -62,19 +62,34 @@ printf 'RD_SUDO=%s\n' "$SUDO"
 printf 'RD_VER=%s\n' "$VER"
 DISK=$(df -Pm /tmp 2>/dev/null | awk 'NR==2{print $4}')
 printf 'RD_DISK=%s\n' "$DISK"
+DRIVER_STATUS=$($DC info --format '{{json .DriverStatus}}' 2>/dev/null | tr -d '\r\n')
+printf 'RD_DRIVER_STATUS=%s\n' "$DRIVER_STATUS"
 if $DC buildx version >/dev/null 2>&1; then
   printf 'RD_BUILDX=1\n'
   printf 'RD_BUILDX_VER=%s\n' "$($DC buildx version 2>/dev/null | head -n 1)"
-  $DC buildx inspect 2>/dev/null | grep -E '^[[:space:]]*(Driver|Platforms):' | head -n 6
+  $DC buildx inspect 2>/dev/null | grep -E '^[[:space:]]*((Driver|Platforms|BuildKit version|Buildkit):|org\.mobyproject\.buildkit\.worker\.snapshotter[:=])' | head -n 32 || true
 else
   printf 'RD_BUILDX=0\n'
 fi
+exit 0
 `
 
 type remoteProbeMeta struct {
-	buildxVersion           string
-	buildxSupportsOCILayout bool
-	buildxDriver            string
+	buildxVersion            string
+	buildxDriver             string
+	buildkitVersion          string
+	hasContainerdSnapshotter bool
+	supportsOCILayout        bool
+	supportsDockerExporter   bool
+	isolatedDriver           bool
+}
+
+func (m remoteProbeMeta) capabilities() dockerCapabilities {
+	return dockerCapabilities{
+		SupportsOCILayout:      m.supportsOCILayout,
+		SupportsDockerExporter: m.supportsDockerExporter,
+		IsolatedDriver:         m.isolatedDriver,
+	}
 }
 
 func probeRemoteDocker(ctx context.Context, c *ssh.Client, host state.Host) (EngineStatus, error) {
@@ -97,33 +112,9 @@ func probeRemoteDockerDetail(ctx context.Context, c *ssh.Client, host state.Host
 	probeCtx, cancel := context.WithTimeout(ctx, remoteProbeTimeout)
 	defer cancel()
 
-	var rdStatus, rdVer string
-	var buildxLines []string
+	var lines []string
 	err := remote.Run(probeCtx, c, remoteDockerProbeScript, func(line string) {
-		trimmed := strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(trimmed, "RD_STATUS="):
-			rdStatus = strings.TrimPrefix(trimmed, "RD_STATUS=")
-		case strings.HasPrefix(trimmed, "RD_SUDO="):
-			status.CanUseSudo = strings.TrimPrefix(trimmed, "RD_SUDO=") == "1"
-		case strings.HasPrefix(trimmed, "RD_VER="):
-			rdVer = strings.TrimPrefix(trimmed, "RD_VER=")
-		case strings.HasPrefix(trimmed, "RD_BUILDX="):
-			status.BuildxAvailable = strings.TrimPrefix(trimmed, "RD_BUILDX=") == "1"
-		case strings.HasPrefix(trimmed, "RD_BUILDX_VER="):
-			meta.buildxVersion = strings.TrimSpace(strings.TrimPrefix(trimmed, "RD_BUILDX_VER="))
-			meta.buildxSupportsOCILayout = buildxSupportsOCILayout(meta.buildxVersion)
-		case strings.HasPrefix(trimmed, "RD_DISK="):
-			if mb, parseErr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(trimmed, "RD_DISK=")), 10, 64); parseErr == nil {
-				status.DiskFreeMiB = mb
-			}
-		case strings.HasPrefix(trimmed, "Driver:"):
-			if meta.buildxDriver == "" {
-				meta.buildxDriver = parseBuildxDriver(trimmed)
-			}
-		case strings.HasPrefix(trimmed, "Platforms:"):
-			buildxLines = append(buildxLines, trimmed)
-		}
+		lines = append(lines, line)
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -133,26 +124,67 @@ func probeRemoteDockerDetail(ctx context.Context, c *ssh.Client, host state.Host
 		return status, meta, nil
 	}
 
+	status, meta = parseRemoteDockerProbeOutput(lines, host)
+	return status, meta, nil
+}
+
+func parseRemoteDockerProbeOutput(lines []string, host state.Host) (EngineStatus, remoteProbeMeta) {
+	status := EngineStatus{
+		Mode:               "remote",
+		HostID:             host.ID,
+		SupportedPlatforms: []string{},
+	}
+	var meta remoteProbeMeta
+	var rdStatus, rdVer, rdDriverStatus string
+	var buildxLines []string
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(trimmed, "RD_STATUS="):
+			rdStatus = strings.TrimPrefix(trimmed, "RD_STATUS=")
+		case strings.HasPrefix(trimmed, "RD_SUDO="):
+			status.CanUseSudo = strings.TrimPrefix(trimmed, "RD_SUDO=") == "1"
+		case strings.HasPrefix(trimmed, "RD_VER="):
+			rdVer = strings.TrimPrefix(trimmed, "RD_VER=")
+		case strings.HasPrefix(trimmed, "RD_DRIVER_STATUS="):
+			rdDriverStatus = strings.TrimSpace(strings.TrimPrefix(trimmed, "RD_DRIVER_STATUS="))
+		case strings.HasPrefix(trimmed, "RD_BUILDX="):
+			status.BuildxAvailable = strings.TrimPrefix(trimmed, "RD_BUILDX=") == "1"
+		case strings.HasPrefix(trimmed, "RD_BUILDX_VER="):
+			meta.buildxVersion = strings.TrimSpace(strings.TrimPrefix(trimmed, "RD_BUILDX_VER="))
+		case strings.HasPrefix(trimmed, "RD_DISK="):
+			if mb, parseErr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(trimmed, "RD_DISK=")), 10, 64); parseErr == nil {
+				status.DiskFreeMiB = mb
+			}
+		default:
+			buildxLines = append(buildxLines, trimmed)
+		}
+	}
+
 	switch rdStatus {
 	case "NO_DOCKER":
 		status.Message = fmt.Sprintf("远端主机 %s 未安装 Docker，可前往「工作区」使用离线安装 Docker 26.1.4。", host.Name)
-		return status, meta, nil
+		return status, meta
 	case "NO_PERM":
 		status.Message = fmt.Sprintf("远端账号 %s 缺少访问 Docker 的权限，请将其加入 docker 组或配置无密码 sudo。", host.Username)
-		return status, meta, nil
+		return status, meta
 	case "DAEMON_DOWN":
 		status.Message = fmt.Sprintf("远端主机 %s 已安装 Docker CLI，但 Docker 服务未运行。", host.Name)
-		return status, meta, nil
+		return status, meta
 	case "OK":
 	default:
 		status.Message = "远端主机未返回有效的 Docker 探测结果。"
-		return status, meta, nil
+		return status, meta
 	}
 
 	parts := strings.Split(rdVer, "|")
 	if len(parts) < 4 {
 		status.Message = "无法解析远端 Docker 版本与架构信息。"
-		return status, meta, nil
+		return status, meta
 	}
 	status.ClientVersion = strings.TrimSpace(parts[0])
 	status.ServerVersion = strings.TrimSpace(parts[1])
@@ -161,15 +193,35 @@ func probeRemoteDockerDetail(ctx context.Context, c *ssh.Client, host state.Host
 	if status.DaemonOS == "linux" && status.DaemonArch != "" {
 		status.SupportedPlatforms = append(status.SupportedPlatforms, "linux/"+status.DaemonArch)
 	}
-	for _, p := range parseBuildxPlatforms(strings.Join(buildxLines, "\n")) {
-		if !slices.Contains(status.SupportedPlatforms, p) {
-			status.SupportedPlatforms = append(status.SupportedPlatforms, p)
+
+	inspectText := strings.Join(buildxLines, "\n")
+	if status.BuildxAvailable {
+		meta.buildxDriver = parseBuildxDriver(inspectText)
+		meta.buildkitVersion = parseBuildxBuildKitVersion(inspectText)
+		for _, p := range parseBuildxPlatforms(inspectText) {
+			if !slices.Contains(status.SupportedPlatforms, p) {
+				status.SupportedPlatforms = append(status.SupportedPlatforms, p)
+			}
 		}
 	}
+	meta.hasContainerdSnapshotter = parseDockerInfoHasContainerdSnapshotter(rdDriverStatus) ||
+		(status.BuildxAvailable && parseBuildxHasContainerdSnapshotter(inspectText))
+
+	caps := evaluateDockerCapabilities(dockerCapabilityInput{
+		BuildxAvailable:          status.BuildxAvailable,
+		BuildxVersion:            meta.buildxVersion,
+		BuildxDriver:             meta.buildxDriver,
+		BuildKitVersion:          meta.buildkitVersion,
+		ServerVersion:            status.ServerVersion,
+		HasContainerdSnapshotter: meta.hasContainerdSnapshotter,
+	})
+	meta.supportsOCILayout = caps.SupportsOCILayout
+	meta.supportsDockerExporter = caps.SupportsDockerExporter
+	meta.isolatedDriver = caps.IsolatedDriver
 
 	if status.DaemonOS != "linux" || status.DaemonArch == "" {
 		status.Message = fmt.Sprintf("远端 Docker 平台不受支持（%s/%s）。", status.DaemonOS, parts[3])
-		return status, meta, nil
+		return status, meta
 	}
 
 	status.Available = true
@@ -183,7 +235,7 @@ func probeRemoteDockerDetail(ctx context.Context, c *ssh.Client, host state.Host
 	}
 	status.Message = fmt.Sprintf("远端主机 %s Docker %s 就绪（linux/%s%s%s；支持平台：%s）",
 		host.Name, status.ServerVersion, status.DaemonArch, sudoHint, diskHint, strings.Join(status.SupportedPlatforms, ", "))
-	return status, meta, nil
+	return status, meta
 }
 
 func dockerCmdPrefix(canUseSudo bool) string {
@@ -239,6 +291,7 @@ func planRemoteRunProxy(hostName string, proxy *runtimeProxyConfig, canUseSudo b
 func buildRemoteDockerCommand(
 	spec BuildSpec,
 	status EngineStatus,
+	remoteMeta remoteProbeMeta,
 	crossArch bool,
 	dc, remoteWork, remoteCtxFile, dfRel, ref, targetPlatform, remoteExportTar string,
 	remoteBaseDir string,
@@ -254,7 +307,7 @@ func buildRemoteDockerCommand(
 		fmt.Fprintf(&b, ". %s && rm -f -- %s && ", shellQuote(remoteEnvFile), shellQuote(remoteEnvFile))
 	}
 
-	useBuildxDirect = status.BuildxAvailable && crossArch && !spec.KeepRemoteImage
+	useBuildxDirect = status.BuildxAvailable && remoteMeta.supportsDockerExporter && crossArch && !spec.KeepRemoteImage
 	if useBuildxDirect {
 		fmt.Fprintf(&b, "%s buildx build --platform %s -t %s -f %s --progress=plain",
 			dc, shellQuote(targetPlatform), shellQuote(ref), shellQuote(dfRel))
@@ -266,7 +319,7 @@ func buildRemoteDockerCommand(
 			dc, shellQuote(targetPlatform), shellQuote(ref), shellQuote(dfRel))
 	}
 
-	if status.BuildxAvailable && remoteBaseDir != "" {
+	if status.BuildxAvailable && remoteMeta.supportsOCILayout && remoteBaseDir != "" {
 		for _, bc := range pulledContexts {
 			ctxArg := bc.FromRef + "=oci-layout://" + path.Join(remoteBaseDir, bc.RelDir)
 			fmt.Fprintf(&b, " --build-context %s", shellQuote(ctxArg))
@@ -368,13 +421,20 @@ func (s *Service) buildRemote(
 	var pulled prePullResult
 	var remoteBaseDir string
 	if shouldPrePull(spec, runtimeOpts.Proxy) {
+		if err := validatePrePullInjectionCapability(
+			fmt.Sprintf("远端主机 %s ", host.Name), spec, runtimeOpts.Dockerfile, status.DaemonArch, runtimeOpts.Proxy,
+			remoteMeta.capabilities(), remoteMeta.buildxVersion, remoteMeta.buildxDriver, remoteMeta.buildkitVersion,
+		); err != nil {
+			return localBuildResult{}, err
+		}
+
 		localPullDir, mkErr := os.MkdirTemp(s.workRoot, "remote-base-*")
 		if mkErr != nil {
 			return localBuildResult{}, mkErr
 		}
 		defer os.RemoveAll(localPullDir)
 
-		preferOCILayout := status.BuildxAvailable && remoteMeta.buildxSupportsOCILayout
+		preferOCILayout := status.BuildxAvailable && remoteMeta.supportsOCILayout
 		pullOpts := ociPullOptions{
 			Spec:            spec,
 			Dockerfile:      runtimeOpts.Dockerfile,
@@ -428,8 +488,17 @@ func (s *Service) buildRemote(
 			if err := remote.Run(ctx, c, extractCmd, nil); err != nil {
 				return localBuildResult{}, rpc.Error("IMAGE_BASE_PULL_FAILED", "无法在远端主机解压预拉取的基础镜像")
 			}
-			logFn(fmt.Sprintf("[remote:%s] 基础镜像 OCI 布局上传并校验通过（%d 字节，将通过 --build-context 注入）", host.Name, baseBytes))
+			driverName := remoteMeta.buildxDriver
+			if driverName == "" {
+				driverName = "docker"
+			}
+			logFn(fmt.Sprintf("[remote:%s] 基础镜像 OCI 布局上传并校验通过（%d 字节，Buildx 驱动：%s，将通过 --build-context 注入）", host.Name, baseBytes, driverName))
 		} else if pulled.LoadTarPath != "" {
+			if remoteMeta.isolatedDriver {
+				return localBuildResult{}, isolatedDriverOCILayoutError(
+					fmt.Sprintf("远端主机 %s ", host.Name), remoteMeta.buildxDriver, remoteMeta.buildxVersion, remoteMeta.buildkitVersion,
+				)
+			}
 			remoteBaseTar := path.Join(remoteDir, "base-load.tar")
 			progressFn("pulling", 31, "正在上传预拉取的基础镜像到远端构建机")
 			baseUpCtx, baseUpCancel := context.WithTimeout(ctx, remoteTransferTimeout)
@@ -447,7 +516,8 @@ func (s *Service) buildRemote(
 				return localBuildResult{}, rpc.Error("IMAGE_BASE_PULL_FAILED", "远端基础镜像归档 SHA-256 校验失败")
 			}
 			progressFn("pulling", 33, "正在远端执行 docker load 注入基础镜像")
-			logFn(fmt.Sprintf("[remote:%s] 基础镜像上传并校验通过（%d 字节），正在执行 docker load 注入", host.Name, baseBytes))
+			reason := dockerLoadFallbackReason(status, remoteMeta.buildxVersion, remoteMeta.buildkitVersion, remoteMeta.hasContainerdSnapshotter)
+			logFn(fmt.Sprintf("[remote:%s] %s；基础镜像上传并校验通过（%d 字节），正在执行 docker load 注入", host.Name, reason, baseBytes))
 			loadCmd := fmt.Sprintf("%s load -i %s && rm -f -- %s", dc, shellQuote(remoteBaseTar), shellQuote(remoteBaseTar))
 			if err := remote.Run(ctx, c, loadCmd, func(line string) {
 				if clean := safeLineWithRedact(line, 2000, runtimeOpts.Redact); clean != "" {
@@ -490,7 +560,7 @@ func (s *Service) buildRemote(
 
 	remoteExportTar := path.Join(remoteDir, "image.tar")
 	buildCmd, useBuildxDirect := buildRemoteDockerCommand(
-		spec, status, crossArch, dc, remoteWork, remoteCtxFile, dfRel, ref, targetPlatform, remoteExportTar,
+		spec, status, remoteMeta, crossArch, dc, remoteWork, remoteCtxFile, dfRel, ref, targetPlatform, remoteExportTar,
 		remoteBaseDir, pulled.Contexts, remoteEnvFile, runProxyPlan,
 	)
 

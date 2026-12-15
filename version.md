@@ -4,6 +4,25 @@
 
 ---
 
+## v0.1.17（2026-12-15）
+
+### 变更内容：修复「镜像打包」经典 graphdriver 宿主下 `unknown scheme oci-layout: not found` 报错并完善 Buildx 能力探测与回退
+
+1. **完善本机与远端 Docker/Buildx 后端存储与 BuildKit 能力探测**
+   - 在 `backend/internal/imagebuild/proxy_pull.go` 新增 `parseMajorMinorVersion`、`versionAtLeast`、`parseBuildxBuildKitVersion`（兼容新版 `BuildKit version:` 与 Buildx v0.10 `Buildkit:`，多节点按最保守版本取值）、`parseBuildxHasContainerdSnapshotter`（`org.mobyproject.buildkit.worker.snapshotter`）与 `parseDockerInfoHasContainerdSnapshotter`（`io.containerd.snapshotter.v1`），并统一经 `evaluateDockerCapabilities` 计算 `SupportsOCILayout`、`SupportsDockerExporter` 与 `IsolatedDriver`。
+   - 更新 `backend/internal/imagebuild/engine_local.go`（`probeLocalDetail` / `populateLocalProbeMeta`）与 `backend/internal/imagebuild/engine_remote.go`（`remoteDockerProbeScript` / `parseRemoteDockerProbeOutput`），同步采集 `docker info --format '{{json .DriverStatus}}'` 与 `buildx inspect` 的 `Driver`、`Platforms`、`BuildKit version` 及 containerd snapshotter 标签，并对远端 `grep` 管道加固 `|| true` 与 `exit 0` 以兼容 `pipefail` 远端 Shell。
+2. **修复经典 graphdriver 宿主 `oci-layout://` 与 `--output type=docker,dest=` 兼容性问题并加固隔离驱动守卫**
+   - 在 `Driver: docker` 且未启用 containerd 镜像存储（如 Docker 26.x + `overlay2`）的本机与远端宿主机上，不再向 Buildx 传入受限的 `--build-context <ref>=oci-layout://...`，改为回退至目标架构优先的 `docker load -i` 离线注入并输出准确的存储驱动说明日志；同步补齐 `writeDockerLoadTar` 对仅 digest、`tag@digest` 及同 tag 双架构 `FROM` 的诊断提示。
+   - 当宿主机 `BuildxAvailable && !supportsDockerExporter` 时，本机与远端均不再传入 `--output type=docker,dest=`，改为使用 `docker buildx build --load` 后执行 `docker save` 导出并在结束时清理临时镜像（`docker image rm -f`），避免经典 graphdriver 报错失败。
+   - 新增独立隔离驱动守卫（`validatePrePullInjectionCapability` / `isolatedDriverOCILayoutError`）：在 `docker-container`、`remote`、`kubernetes` 等隔离驱动且不支持 `oci-layout`（如 BuildKit `< 0.11` 或 Buildx `< 0.10`）时，若存在需预拉取的 `FROM`，直接返回明确可操作的中文 `IMAGE_BASE_PULL_FAILED` 错误，禁止静默回退至宿主机 `docker load`（不影响仅 `FROM scratch` 或纯 `NO_PROXY` 场景）。
+3. **修复 Windows 本机构建 `oci-layout://` 盘符冒号与反斜杠解析问题并补齐回归单测**
+   - 在 `backend/internal/imagebuild/engine_local.go` 中通过 `filepath.Abs(tmpDir)` 设置 `cmd.Dir = tmpDir` 并以 `formatLocalOCILayoutContextPath` 生成相对斜杠路径 `oci-layout://base-images/oci-0`，彻底避免 Windows 盘符冒号与反斜杠导致 Buildx 解析失败，同时保持 `-f`、构建上下文与导出路径为绝对路径不受工作目录切换影响。
+   - 在 `backend/internal/imagebuild/proxy_pull_test.go` 补齐能力矩阵、隔离驱动守卫、本机与远端参数门控、真实 Docker 26.1.4 `overlay2` / Docker 29 containerd / `docker-container` 探测解析以及 Windows 相对路径处理等全套单元测试。
+4. **同步升级版本号至 `0.1.17`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 版本号为 `0.1.17`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.16（2026-12-15）
 
 ### 变更内容：「镜像打包」配置新增网络代理与镜像加速支持，确保受限网络下基础镜像可靠拉取

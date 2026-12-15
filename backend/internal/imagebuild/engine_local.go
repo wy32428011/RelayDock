@@ -40,9 +40,21 @@ type buildRuntimeOpts struct {
 }
 
 type localProbeMeta struct {
-	buildxVersion           string
-	buildxSupportsOCILayout bool
-	buildxDriver            string
+	buildxVersion            string
+	buildxDriver             string
+	buildkitVersion          string
+	hasContainerdSnapshotter bool
+	supportsOCILayout        bool
+	supportsDockerExporter   bool
+	isolatedDriver           bool
+}
+
+func (m localProbeMeta) capabilities() dockerCapabilities {
+	return dockerCapabilities{
+		SupportsOCILayout:      m.supportsOCILayout,
+		SupportsDockerExporter: m.supportsDockerExporter,
+		IsolatedDriver:         m.isolatedDriver,
+	}
 }
 
 type localEngine interface {
@@ -125,14 +137,16 @@ func (e *cliLocalEngine) probeLocalDetail(ctx context.Context) (EngineStatus, lo
 		status.SupportedPlatforms = append(status.SupportedPlatforms, "linux/"+status.DaemonArch)
 	}
 
-	// Probe buildx version, driver, and multi-platform capabilities.
+	// Probe storage driver status, buildx version, driver, BuildKit version, and multi-platform capabilities.
+	var driverStatusJSON, buildxVer, inspectStr string
+	if infoOut, infoErr := exec.CommandContext(probeCtx, bin, "info", "--format", "{{json .DriverStatus}}").Output(); infoErr == nil {
+		driverStatusJSON = strings.TrimSpace(string(infoOut))
+	}
 	if bxOut, bxErr := exec.CommandContext(probeCtx, bin, "buildx", "version").Output(); bxErr == nil {
 		status.BuildxAvailable = true
-		meta.buildxVersion = strings.TrimSpace(string(bxOut))
-		meta.buildxSupportsOCILayout = buildxSupportsOCILayout(meta.buildxVersion)
+		buildxVer = strings.TrimSpace(string(bxOut))
 		if inspectOut, inspErr := exec.CommandContext(probeCtx, bin, "buildx", "inspect").Output(); inspErr == nil {
-			inspectStr := string(inspectOut)
-			meta.buildxDriver = parseBuildxDriver(inspectStr)
+			inspectStr = string(inspectOut)
 			for _, p := range parseBuildxPlatforms(inspectStr) {
 				if !slices.Contains(status.SupportedPlatforms, p) {
 					status.SupportedPlatforms = append(status.SupportedPlatforms, p)
@@ -140,6 +154,7 @@ func (e *cliLocalEngine) probeLocalDetail(ctx context.Context) (EngineStatus, lo
 			}
 		}
 	}
+	meta = populateLocalProbeMeta(status, buildxVer, inspectStr, driverStatusJSON)
 
 	if status.DaemonOS != "linux" {
 		status.Available = false
@@ -151,6 +166,31 @@ func (e *cliLocalEngine) probeLocalDetail(ctx context.Context) (EngineStatus, lo
 	status.Message = fmt.Sprintf("本机 Docker %s 就绪（Daemon linux/%s；支持平台：%s）",
 		status.ServerVersion, status.DaemonArch, strings.Join(status.SupportedPlatforms, ", "))
 	return status, meta
+}
+
+func populateLocalProbeMeta(status EngineStatus, buildxVersion, inspectText, driverStatusJSON string) localProbeMeta {
+	meta := localProbeMeta{
+		buildxVersion: strings.TrimSpace(buildxVersion),
+	}
+	if status.BuildxAvailable {
+		meta.buildxDriver = parseBuildxDriver(inspectText)
+		meta.buildkitVersion = parseBuildxBuildKitVersion(inspectText)
+	}
+	meta.hasContainerdSnapshotter = parseDockerInfoHasContainerdSnapshotter(driverStatusJSON) ||
+		(status.BuildxAvailable && parseBuildxHasContainerdSnapshotter(inspectText))
+
+	caps := evaluateDockerCapabilities(dockerCapabilityInput{
+		BuildxAvailable:          status.BuildxAvailable,
+		BuildxVersion:            meta.buildxVersion,
+		BuildxDriver:             meta.buildxDriver,
+		BuildKitVersion:          meta.buildkitVersion,
+		ServerVersion:            status.ServerVersion,
+		HasContainerdSnapshotter: meta.hasContainerdSnapshotter,
+	})
+	meta.supportsOCILayout = caps.SupportsOCILayout
+	meta.supportsDockerExporter = caps.SupportsDockerExporter
+	meta.isolatedDriver = caps.IsolatedDriver
+	return meta
 }
 
 func parseBuildxPlatforms(text string) []string {
@@ -179,16 +219,48 @@ func parseBuildxPlatforms(text string) []string {
 	return out
 }
 
+func toSlashPathClean(p string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
+	for strings.HasSuffix(s, "/") && len(s) > 1 {
+		s = strings.TrimSuffix(s, "/")
+	}
+	return s
+}
+
+// formatLocalOCILayoutContextPath builds the `oci-layout://...` value for
+// `docker buildx build --build-context`. When workDir is provided (and set as
+// cmd.Dir), a slash-normalized relative path (e.g. `oci-layout://base-images/oci-0`)
+// is emitted so Windows drive letters (`C:\...`) never trigger Buildx < 0.31's
+// `strings.Cut(localPath, ":")` colon-splitting bug or backslash issues.
+func formatLocalOCILayoutContextPath(workDir string, bc pulledBuildContext) string {
+	layoutSlash := toSlashPathClean(bc.OCILayoutDir)
+	workSlash := toSlashPathClean(workDir)
+	if workSlash != "" && layoutSlash != "" {
+		prefix := workSlash + "/"
+		if workSlash == "/" {
+			prefix = "/"
+		}
+		if strings.HasPrefix(layoutSlash, prefix) {
+			rel := strings.TrimPrefix(layoutSlash, prefix)
+			if rel != "" && !strings.HasPrefix(rel, "/") && !strings.ContainsAny(rel, ":@") {
+				return "oci-layout://" + rel
+			}
+		}
+	}
+	return "oci-layout://" + layoutSlash
+}
+
 func buildLocalDockerArgsAndEnv(
 	spec BuildSpec,
-	targetPlatform, ref, dfAbs, ctxDir, rawTar string,
+	targetPlatform, ref, dfAbs, ctxDir, rawTar, workDir string,
 	status EngineStatus,
 	meta localProbeMeta,
 	pulled prePullResult,
 	proxy *runtimeProxyConfig,
 	hostOS string,
-) (args []string, extraEnv []string, notes []string) {
-	if status.BuildxAvailable {
+) (args []string, extraEnv []string, notes []string, useBuildxDirect bool) {
+	useBuildxDirect = status.BuildxAvailable && meta.supportsDockerExporter
+	if useBuildxDirect {
 		args = []string{
 			"buildx", "build",
 			"--platform", targetPlatform,
@@ -197,11 +269,23 @@ func buildLocalDockerArgsAndEnv(
 			"--progress=plain",
 			"--output", "type=docker,dest=" + rawTar,
 		}
-		for _, bc := range pulled.Contexts {
-			args = append(args, "--build-context", bc.FromRef+"=oci-layout://"+bc.OCILayoutDir)
+	} else if status.BuildxAvailable {
+		args = []string{
+			"buildx", "build",
+			"--load",
+			"--platform", targetPlatform,
+			"-t", ref,
+			"-f", dfAbs,
+			"--progress=plain",
 		}
+		notes = append(notes, "[local] 当前 Buildx docker 驱动未启用 containerd 镜像存储，将改用 --load 构建并通过 docker save 导出镜像包")
 	} else {
 		args = []string{"build", "--platform", targetPlatform, "-t", ref, "-f", dfAbs}
+	}
+	if status.BuildxAvailable && meta.supportsOCILayout {
+		for _, bc := range pulled.Contexts {
+			args = append(args, "--build-context", bc.FromRef+"="+formatLocalOCILayoutContextPath(workDir, bc))
+		}
 	}
 	if spec.ProjectKind == "custom-dockerfile" && spec.DockerfileTarget != "" {
 		args = append(args, "--target", spec.DockerfileTarget)
@@ -235,7 +319,7 @@ func buildLocalDockerArgsAndEnv(
 	}
 
 	args = append(args, ctxDir)
-	return args, extraEnv, notes
+	return args, extraEnv, notes, useBuildxDirect
 }
 
 func mergeProcessEnv(base, overrides []string) []string {
@@ -290,6 +374,9 @@ func (e *cliLocalEngine) BuildAndExport(
 	if err != nil {
 		return localBuildResult{}, err
 	}
+	if absTmp, absErr := filepath.Abs(tmpDir); absErr == nil {
+		tmpDir = absTmp
+	}
 	defer os.RemoveAll(tmpDir)
 
 	ctxDir := filepath.Join(tmpDir, "ctx")
@@ -312,7 +399,13 @@ func (e *cliLocalEngine) BuildAndExport(
 		if diskBytes, readErr := os.ReadFile(dfAbs); readErr == nil && len(diskBytes) > 0 {
 			dfContent = string(diskBytes)
 		}
-		preferOCILayout := status.BuildxAvailable && meta.buildxSupportsOCILayout
+		if err := validatePrePullInjectionCapability(
+			"本机 ", spec, dfContent, status.DaemonArch, runtimeOpts.Proxy,
+			meta.capabilities(), meta.buildxVersion, meta.buildxDriver, meta.buildkitVersion,
+		); err != nil {
+			return localBuildResult{}, err
+		}
+		preferOCILayout := status.BuildxAvailable && meta.supportsOCILayout
 		pulled, err = prePullBaseImages(buildCtx, ociPullOptions{
 			Spec:            spec,
 			Dockerfile:      dfContent,
@@ -330,10 +423,20 @@ func (e *cliLocalEngine) BuildAndExport(
 		if err != nil {
 			return localBuildResult{}, err
 		}
-		if !preferOCILayout && pulled.LoadTarPath != "" {
+		if preferOCILayout && len(pulled.Contexts) > 0 {
+			driverName := meta.buildxDriver
+			if driverName == "" {
+				driverName = "docker"
+			}
+			logFn(fmt.Sprintf("[local] 已准备 %d 个基础镜像 OCI 布局（Buildx 驱动：%s，将通过 --build-context oci-layout:// 注入）", len(pulled.Contexts), driverName))
+		} else if !preferOCILayout && pulled.LoadTarPath != "" {
+			if meta.isolatedDriver {
+				return localBuildResult{}, isolatedDriverOCILayoutError("本机 ", meta.buildxDriver, meta.buildxVersion, meta.buildkitVersion)
+			}
 			progressFn("pulling", 24, "正在向本机 Docker 注入预拉取的基础镜像")
-			logFn("[local] 当前本机环境未启用 Buildx >= 0.10，将通过 docker load 注入预拉取的基础镜像")
-			if loadErr := runLocalCommandStream(buildCtx, bin, []string{"load", "-i", pulled.LoadTarPath}, nil, runtimeOpts.Redact, logFn); loadErr != nil {
+			reason := dockerLoadFallbackReason(status, meta.buildxVersion, meta.buildkitVersion, meta.hasContainerdSnapshotter)
+			logFn(fmt.Sprintf("[local] %s，将通过 docker load 注入预拉取的基础镜像", reason))
+			if loadErr := runLocalCommandStream(buildCtx, bin, []string{"load", "-i", pulled.LoadTarPath}, nil, "", runtimeOpts.Redact, logFn); loadErr != nil {
 				if ctx.Err() != nil {
 					return localBuildResult{}, ctx.Err()
 				}
@@ -345,29 +448,46 @@ func (e *cliLocalEngine) BuildAndExport(
 	progressFn("building", 25, fmt.Sprintf("正在通过本机 Docker 构建 %s（%s）", ref, targetPlatform))
 	logFn(fmt.Sprintf("[local] 开始构建镜像 %s，目标平台 %s", ref, targetPlatform))
 
-	args, extraEnv, notes := buildLocalDockerArgsAndEnv(spec, targetPlatform, ref, dfAbs, ctxDir, rawTar, status, meta, pulled, runtimeOpts.Proxy, runtime.GOOS)
+	var localImageBuilt bool
+	defer func() {
+		if localImageBuilt {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cleanCancel()
+			_ = exec.CommandContext(cleanCtx, bin, "image", "rm", "-f", ref).Run()
+		}
+	}()
+
+	args, extraEnv, notes, useBuildxDirect := buildLocalDockerArgsAndEnv(spec, targetPlatform, ref, dfAbs, ctxDir, rawTar, tmpDir, status, meta, pulled, runtimeOpts.Proxy, runtime.GOOS)
 	for _, note := range notes {
 		logFn(note)
 	}
 
-	if status.BuildxAvailable {
-		if err := runLocalCommandStream(buildCtx, bin, args, extraEnv, runtimeOpts.Redact, logFn); err != nil {
+	if useBuildxDirect {
+		if err := runLocalCommandStream(buildCtx, bin, args, extraEnv, tmpDir, runtimeOpts.Redact, logFn); err != nil {
 			if ctx.Err() != nil {
 				return localBuildResult{}, ctx.Err()
 			}
 			return localBuildResult{}, rpc.Error("IMAGE_BUILD_FAILED", "本机 Docker Buildx 构建失败，请查看构建日志")
 		}
 	} else {
-		// Classic same-arch fallback when buildx plugin is absent.
-		if err := runLocalCommandStream(buildCtx, bin, args, extraEnv, runtimeOpts.Redact, logFn); err != nil {
+		// Load into local daemon then export via docker save (used when buildx is absent
+		// or when Buildx docker driver uses classic graphdriver without containerd store).
+		if err := runLocalCommandStream(buildCtx, bin, args, extraEnv, tmpDir, runtimeOpts.Redact, logFn); err != nil {
 			if ctx.Err() != nil {
 				return localBuildResult{}, ctx.Err()
 			}
+			if status.BuildxAvailable {
+				return localBuildResult{}, rpc.Error("IMAGE_BUILD_FAILED", "本机 Docker Buildx 构建失败，请查看构建日志")
+			}
 			return localBuildResult{}, rpc.Error("IMAGE_BUILD_FAILED", "本机 Docker 构建失败，请查看构建日志")
 		}
+		localImageBuilt = true
 		progressFn("exporting", 70, "正在执行 docker save 导出镜像包")
 		logFn("[local] 正在导出镜像归档...")
-		if err := runLocalCommandStream(buildCtx, bin, []string{"save", "-o", rawTar, ref}, nil, runtimeOpts.Redact, logFn); err != nil {
+		if err := runLocalCommandStream(buildCtx, bin, []string{"save", "-o", rawTar, ref}, nil, "", runtimeOpts.Redact, logFn); err != nil {
+			if ctx.Err() != nil {
+				return localBuildResult{}, ctx.Err()
+			}
 			return localBuildResult{}, rpc.Error("IMAGE_BUILD_FAILED", "本机 docker save 导出失败")
 		}
 	}
@@ -396,8 +516,11 @@ func (e *cliLocalEngine) BuildAndExport(
 	}, nil
 }
 
-func runLocalCommandStream(ctx context.Context, bin string, args []string, extraEnv []string, redact func(string) string, logFn func(string)) error {
+func runLocalCommandStream(ctx context.Context, bin string, args []string, extraEnv []string, workDir string, redact func(string) string, logFn func(string)) error {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
 	if len(extraEnv) > 0 {
 		cmd.Env = mergeProcessEnv(os.Environ(), extraEnv)
 	}

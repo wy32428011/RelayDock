@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"remoteinstaller.local/core/internal/rpc"
+	"remoteinstaller.local/core/internal/state"
 )
 
 func TestDockerfileFromParsing(t *testing.T) {
@@ -873,9 +874,9 @@ func TestLocalBuildxOfflineOCILayoutSmokeThroughProxy(t *testing.T) {
 	work := t.TempDir()
 	eng := &cliLocalEngine{workRoot: work}
 	status, meta := eng.probeLocalDetail(context.Background())
-	if !status.Available || !status.BuildxAvailable || !meta.buildxSupportsOCILayout || status.DaemonOS != "linux" ||
+	if !status.Available || !status.BuildxAvailable || !meta.supportsOCILayout || status.DaemonOS != "linux" ||
 		(status.DaemonArch != "amd64" && status.DaemonArch != "arm64") {
-		t.Skipf("local Linux Docker Buildx >= 0.10 unavailable: %s (ver=%s)", status.Message, meta.buildxVersion)
+		t.Skipf("local Linux Docker Buildx oci-layout unavailable: %s (ver=%s, driver=%s, containerd=%v)", status.Message, meta.buildxVersion, meta.buildxDriver, meta.hasContainerdSnapshotter)
 	}
 
 	proxyUser, proxyPass := "smokeuser", "Sm0ke!P@ss/Word"
@@ -981,7 +982,7 @@ func TestLocalAndRemoteRunProxyArgsAndSecurity(t *testing.T) {
 	statusBX := EngineStatus{BuildxAvailable: true, DaemonArch: "amd64"}
 
 	// 1. Local Linux docker driver: --network=host + key-only --build-arg (NO password in argv!).
-	argsLin, envLin, _ := buildLocalDockerArgsAndEnv(spec, "linux/amd64", "demo/app:1.0", "/tmp/Dockerfile", "/tmp/ctx", "/tmp/out.tar", statusBX, localProbeMeta{buildxDriver: "docker"}, prePullResult{}, proxyCfg, "linux")
+	argsLin, envLin, _, _ := buildLocalDockerArgsAndEnv(spec, "linux/amd64", "demo/app:1.0", "/tmp/Dockerfile", "/tmp/ctx", "/tmp/out.tar", "/tmp", statusBX, localProbeMeta{buildxDriver: "docker"}, prePullResult{}, proxyCfg, "linux")
 	argvLin := strings.Join(argsLin, " ")
 	if !strings.Contains(argvLin, "--network=host") {
 		t.Fatalf("expected --network=host on Linux docker driver: %s", argvLin)
@@ -997,7 +998,7 @@ func TestLocalAndRemoteRunProxyArgsAndSecurity(t *testing.T) {
 	}
 
 	// 2. Local Linux docker-container driver: MUST NOT pass --network=host; rewrites to host.docker.internal + --add-host.
-	argsDC, envDC, _ := buildLocalDockerArgsAndEnv(spec, "linux/amd64", "demo/app:1.0", "/tmp/Dockerfile", "/tmp/ctx", "/tmp/out.tar", statusBX, localProbeMeta{buildxDriver: "docker-container"}, prePullResult{}, proxyCfg, "linux")
+	argsDC, envDC, _, _ := buildLocalDockerArgsAndEnv(spec, "linux/amd64", "demo/app:1.0", "/tmp/Dockerfile", "/tmp/ctx", "/tmp/out.tar", "/tmp", statusBX, localProbeMeta{buildxDriver: "docker-container", supportsDockerExporter: true, supportsOCILayout: true, isolatedDriver: true}, prePullResult{}, proxyCfg, "linux")
 	argvDC := strings.Join(argsDC, " ")
 	if strings.Contains(argvDC, "--network=host") {
 		t.Fatalf("docker-container driver must NOT receive --network=host: %s", argvDC)
@@ -1011,7 +1012,7 @@ func TestLocalAndRemoteRunProxyArgsAndSecurity(t *testing.T) {
 
 	// 3. Local Windows/macOS: rewrites loopback to host.docker.internal, no --network=host.
 	for _, goos := range []string{"windows", "darwin"} {
-		argsOS, envOS, _ := buildLocalDockerArgsAndEnv(spec, "linux/amd64", "demo/app:1.0", "/tmp/Dockerfile", "/tmp/ctx", "/tmp/out.tar", statusBX, localProbeMeta{buildxDriver: "docker"}, prePullResult{}, proxyCfg, goos)
+		argsOS, envOS, _, _ := buildLocalDockerArgsAndEnv(spec, "linux/amd64", "demo/app:1.0", "/tmp/Dockerfile", "/tmp/ctx", "/tmp/out.tar", "/tmp", statusBX, localProbeMeta{buildxDriver: "docker"}, prePullResult{}, proxyCfg, goos)
 		if strings.Contains(strings.Join(argsOS, " "), "--network=host") {
 			t.Fatalf("%s must not pass --network=host", goos)
 		}
@@ -1043,7 +1044,7 @@ func TestLocalAndRemoteRunProxyArgsAndSecurity(t *testing.T) {
 	if nonSudoPlan.EnvFileContent == "" || !strings.Contains(nonSudoPlan.EnvFileContent, "export HTTP_PROXY=") {
 		t.Fatalf("expected env file content for non-sudo authenticated remote proxy: %+v", nonSudoPlan)
 	}
-	cmdStr, _ := buildRemoteDockerCommand(spec, statusBX, false, "docker", "/tmp/w/ctx", "/tmp/w/context.tar.gz", "Dockerfile", "demo/app:1.0", "linux/amd64", "/tmp/w/image.tar", "", nil, "/tmp/w/proxy.env", nonSudoPlan)
+	cmdStr, _ := buildRemoteDockerCommand(spec, statusBX, remoteProbeMeta{buildxDriver: "docker"}, false, "docker", "/tmp/w/ctx", "/tmp/w/context.tar.gz", "Dockerfile", "demo/app:1.0", "linux/amd64", "/tmp/w/image.tar", "", nil, "/tmp/w/proxy.env", nonSudoPlan)
 	if strings.Contains(cmdStr, secret) || strings.Contains(cmdStr, url.QueryEscape(secret)) || strings.Contains(cmdStr, userinfoEscapePassword(secret)) {
 		t.Fatalf("password leaked into remote SSH command string: %s", cmdStr)
 	}
@@ -1386,5 +1387,561 @@ func TestSOCKS5hProxyPullAndAuthFailure(t *testing.T) {
 	}
 	if strings.Contains(fault.Message, badPass) || strings.Contains(fault.Message, url.QueryEscape(badPass)) {
 		t.Fatalf("password leaked in SOCKS5h auth failure message: %s", fault.Message)
+	}
+}
+
+func TestEvaluateDockerCapabilitiesMatrix(t *testing.T) {
+	cases := []struct {
+		name string
+		in   dockerCapabilityInput
+		want dockerCapabilities
+	}{
+		{
+			name: "Docker26_Overlay2_Buildx014_ClassicGraphdriver",
+			in: dockerCapabilityInput{
+				BuildxAvailable:          true,
+				BuildxVersion:            "github.com/docker/buildx v0.14.1 171d91a",
+				BuildxDriver:             "docker",
+				BuildKitVersion:          "v0.13.2",
+				ServerVersion:            "26.1.4",
+				HasContainerdSnapshotter: false,
+			},
+			want: dockerCapabilities{
+				SupportsOCILayout:      false,
+				SupportsDockerExporter: false,
+				IsolatedDriver:         false,
+			},
+		},
+		{
+			name: "Docker29_Containerd_Buildx039_Labels",
+			in: dockerCapabilityInput{
+				BuildxAvailable:          true,
+				BuildxVersion:            "github.com/docker/buildx v0.39.0 360040a",
+				BuildxDriver:             "docker",
+				BuildKitVersion:          "v0.35.0",
+				ServerVersion:            "29.10.0",
+				HasContainerdSnapshotter: true,
+			},
+			want: dockerCapabilities{
+				SupportsOCILayout:      true,
+				SupportsDockerExporter: true,
+				IsolatedDriver:         false,
+			},
+		},
+		{
+			name: "Docker24_Containerd_Buildx010_EmptyBuildKitVersion_UsesServerVersion",
+			in: dockerCapabilityInput{
+				BuildxAvailable:          true,
+				BuildxVersion:            "github.com/docker/buildx v0.10.0",
+				BuildxDriver:             "docker",
+				BuildKitVersion:          "",
+				ServerVersion:            "24.0.9",
+				HasContainerdSnapshotter: true,
+			},
+			want: dockerCapabilities{
+				SupportsOCILayout:      true,
+				SupportsDockerExporter: true,
+				IsolatedDriver:         false,
+			},
+		},
+		{
+			name: "Docker23_Containerd_BuildKit010_NoOCILayout",
+			in: dockerCapabilityInput{
+				BuildxAvailable:          true,
+				BuildxVersion:            "github.com/docker/buildx v0.10.4",
+				BuildxDriver:             "docker",
+				BuildKitVersion:          "v0.10.6",
+				ServerVersion:            "23.0.6",
+				HasContainerdSnapshotter: true,
+			},
+			want: dockerCapabilities{
+				SupportsOCILayout:      false,
+				SupportsDockerExporter: true,
+				IsolatedDriver:         false,
+			},
+		},
+		{
+			name: "Docker23_Containerd_EmptyBuildKitVersion_ServerBelow24",
+			in: dockerCapabilityInput{
+				BuildxAvailable:          true,
+				BuildxVersion:            "github.com/docker/buildx v0.10.4",
+				BuildxDriver:             "",
+				BuildKitVersion:          "",
+				ServerVersion:            "23.0.6",
+				HasContainerdSnapshotter: true,
+			},
+			want: dockerCapabilities{
+				SupportsOCILayout:      false,
+				SupportsDockerExporter: true,
+				IsolatedDriver:         false,
+			},
+		},
+		{
+			name: "DockerContainer_BuildKit013_Overlay2Host",
+			in: dockerCapabilityInput{
+				BuildxAvailable:          true,
+				BuildxVersion:            "github.com/docker/buildx v0.14.1",
+				BuildxDriver:             "docker-container",
+				BuildKitVersion:          "v0.13.2",
+				ServerVersion:            "26.1.4",
+				HasContainerdSnapshotter: false,
+			},
+			want: dockerCapabilities{
+				SupportsOCILayout:      true,
+				SupportsDockerExporter: true,
+				IsolatedDriver:         true,
+			},
+		},
+		{
+			name: "DockerContainer_Inactive_UnknownBuildKitVersion",
+			in: dockerCapabilityInput{
+				BuildxAvailable:          true,
+				BuildxVersion:            "github.com/docker/buildx v0.14.1",
+				BuildxDriver:             "docker-container",
+				BuildKitVersion:          "",
+				ServerVersion:            "26.1.4",
+				HasContainerdSnapshotter: false,
+			},
+			want: dockerCapabilities{
+				SupportsOCILayout:      true,
+				SupportsDockerExporter: true,
+				IsolatedDriver:         true,
+			},
+		},
+		{
+			name: "DockerContainer_OldBuildKit010_BlocksOCILayout",
+			in: dockerCapabilityInput{
+				BuildxAvailable:          true,
+				BuildxVersion:            "github.com/docker/buildx v0.14.1",
+				BuildxDriver:             "docker-container",
+				BuildKitVersion:          "v0.10.6",
+				ServerVersion:            "26.1.4",
+				HasContainerdSnapshotter: false,
+			},
+			want: dockerCapabilities{
+				SupportsOCILayout:      false,
+				SupportsDockerExporter: true,
+				IsolatedDriver:         true,
+			},
+		},
+		{
+			name: "RemoteDriver_BuildKit012",
+			in: dockerCapabilityInput{
+				BuildxAvailable: true,
+				BuildxVersion:   "github.com/docker/buildx v0.12.1",
+				BuildxDriver:    "remote",
+				BuildKitVersion: "v0.12.5",
+			},
+			want: dockerCapabilities{
+				SupportsOCILayout:      true,
+				SupportsDockerExporter: true,
+				IsolatedDriver:         true,
+			},
+		},
+		{
+			name: "KubernetesDriver_BuildxBelow010",
+			in: dockerCapabilityInput{
+				BuildxAvailable: true,
+				BuildxVersion:   "github.com/docker/buildx v0.9.1",
+				BuildxDriver:    "kubernetes",
+				BuildKitVersion: "v0.12.0",
+			},
+			want: dockerCapabilities{
+				SupportsOCILayout:      false,
+				SupportsDockerExporter: true,
+				IsolatedDriver:         true,
+			},
+		},
+		{
+			name: "DockerDriver_Containerd_BuildxBelow010",
+			in: dockerCapabilityInput{
+				BuildxAvailable:          true,
+				BuildxVersion:            "github.com/docker/buildx v0.9.1",
+				BuildxDriver:             "docker",
+				BuildKitVersion:          "v0.13.2",
+				ServerVersion:            "26.1.4",
+				HasContainerdSnapshotter: true,
+			},
+			want: dockerCapabilities{
+				SupportsOCILayout:      false,
+				SupportsDockerExporter: true,
+				IsolatedDriver:         false,
+			},
+		},
+		{
+			name: "NoBuildxAvailable",
+			in: dockerCapabilityInput{
+				BuildxAvailable:          false,
+				ServerVersion:            "26.1.4",
+				HasContainerdSnapshotter: true,
+			},
+			want: dockerCapabilities{
+				SupportsOCILayout:      false,
+				SupportsDockerExporter: false,
+				IsolatedDriver:         false,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := evaluateDockerCapabilities(tc.in)
+			if got != tc.want {
+				t.Fatalf("evaluateDockerCapabilities(%+v) = %+v, want %+v", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// Verify multi-node BuildKit version parsing picks the conservative minimum and handles legacy "Buildkit:" label.
+	multiNodeInspect := `Name: cluster
+Driver: remote
+Nodes:
+Name: node-a
+BuildKit version: v0.13.2
+Name: node-b
+BuildKit version: v0.10.6`
+	if got := parseBuildxBuildKitVersion(multiNodeInspect); got != "v0.10.6" {
+		t.Fatalf("expected conservative lowest BuildKit version v0.10.6, got %q", got)
+	}
+	if got := parseBuildxBuildKitVersion("Buildkit:\tv0.11.6\nPlatforms: linux/amd64"); got != "v0.11.6" {
+		t.Fatalf("expected Buildx v0.10 Buildkit: v0.11.6, got %q", got)
+	}
+}
+
+func TestIsolatedDriverGuardBlocksDockerLoadFallback(t *testing.T) {
+	proxyCfg, err := buildCustomRuntimeProxy(&ImageBuildProxy{
+		Mode:      "custom",
+		HTTPProxy: "http://127.0.0.1:7890",
+		NoProxy:   "corp.internal",
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := BuildSpec{ProjectKind: "java-jar", TargetArch: "amd64"}
+
+	// 1. Isolated docker-container with BuildKit < 0.11 + external FROM -> MUST return actionable IMAGE_BASE_PULL_FAILED.
+	oldBK := evaluateDockerCapabilities(dockerCapabilityInput{
+		BuildxAvailable: true,
+		BuildxVersion:   "github.com/docker/buildx v0.14.1",
+		BuildxDriver:    "docker-container",
+		BuildKitVersion: "v0.10.6",
+	})
+	err = validatePrePullInjectionCapability("远端主机 srv-1 ", spec, "FROM ubuntu/jdk:25-26.04_stable\n", "amd64", proxyCfg, oldBK, "v0.14.1", "docker-container", "v0.10.6")
+	var fault *rpc.Fault
+	if !errors.As(err, &fault) || fault.Code != "IMAGE_BASE_PULL_FAILED" {
+		t.Fatalf("expected IMAGE_BASE_PULL_FAILED for isolated driver with BuildKit < 0.11, got %v", err)
+	}
+	if !strings.Contains(fault.Message, "docker-container") || !strings.Contains(fault.Message, "v0.10.6") || !strings.Contains(fault.Message, "docker buildx use default") {
+		t.Fatalf("expected actionable Chinese error message, got: %s", fault.Message)
+	}
+
+	// 2. Isolated driver with Buildx < 0.10 -> also rejected with Buildx version hint.
+	oldBX := evaluateDockerCapabilities(dockerCapabilityInput{
+		BuildxAvailable: true,
+		BuildxVersion:   "github.com/docker/buildx v0.9.1",
+		BuildxDriver:    "remote",
+		BuildKitVersion: "v0.12.5",
+	})
+	err = validatePrePullInjectionCapability("本机 ", spec, "FROM ubuntu/jdk:25-26.04_stable\n", "amd64", proxyCfg, oldBX, "v0.9.1", "remote", "v0.12.5")
+	if !errors.As(err, &fault) || fault.Code != "IMAGE_BASE_PULL_FAILED" || !strings.Contains(fault.Message, "0.10") {
+		t.Fatalf("expected IMAGE_BASE_PULL_FAILED mentioning Buildx 0.10, got %v", err)
+	}
+
+	// 3. Isolated driver with BuildKit < 0.11 + FROM scratch or NO_PROXY-only FROM -> allowed (no base image injection needed).
+	if err := validatePrePullInjectionCapability("本机 ", spec, "FROM scratch\n", "amd64", proxyCfg, oldBK, "v0.14.1", "docker-container", "v0.10.6"); err != nil {
+		t.Fatalf("FROM scratch should not trigger isolated-driver error: %v", err)
+	}
+	if err := validatePrePullInjectionCapability("本机 ", spec, "FROM corp.internal/app/jdk:25\n", "amd64", proxyCfg, oldBK, "v0.14.1", "docker-container", "v0.10.6"); err != nil {
+		t.Fatalf("NO_PROXY-bypassed FROM should not trigger isolated-driver error: %v", err)
+	}
+
+	// 4. Classic graphdriver docker driver -> allowed (uses docker load fallback) and fallback reason explains classic storage.
+	graphCaps := evaluateDockerCapabilities(dockerCapabilityInput{
+		BuildxAvailable:          true,
+		BuildxVersion:            "github.com/docker/buildx v0.14.1",
+		BuildxDriver:             "docker",
+		BuildKitVersion:          "v0.13.2",
+		ServerVersion:            "26.1.4",
+		HasContainerdSnapshotter: false,
+	})
+	if err := validatePrePullInjectionCapability("本机 ", spec, "FROM ubuntu/jdk:25-26.04_stable\n", "amd64", proxyCfg, graphCaps, "v0.14.1", "docker", "v0.13.2"); err != nil {
+		t.Fatalf("classic docker driver should allow docker load fallback: %v", err)
+	}
+	reason := dockerLoadFallbackReason(EngineStatus{BuildxAvailable: true, ServerVersion: "26.1.4"}, "v0.14.1", "v0.13.2", false)
+	if !strings.Contains(reason, "containerd") || !strings.Contains(reason, "docker 驱动") {
+		t.Fatalf("expected fallback reason to explain graphdriver / missing containerd store, got: %s", reason)
+	}
+}
+
+func TestLocalAndRemoteBuildArgsCapabilityGating(t *testing.T) {
+	spec := BuildSpec{ProjectKind: "java-jar", ImageName: "demo/app", ImageTag: "1.0", TargetArch: "arm64"}
+	statusBX := EngineStatus{BuildxAvailable: true, DaemonArch: "amd64", ServerVersion: "26.1.4"}
+	pulled := prePullResult{
+		Contexts: []pulledBuildContext{{
+			FromRef:      "ubuntu/jdk:25-26.04_stable",
+			OCILayoutDir: "/tmp/local-build-1/base-images/oci-0",
+			RelDir:       "oci-0",
+		}},
+	}
+
+	// 1. Classic graphdriver Driver: docker (Docker 26.1.4 + Buildx 0.14.1):
+	//    MUST emit `buildx build --load`, MUST NOT emit `oci-layout://` or `--output type=docker,dest=`.
+	graphLocalMeta := populateLocalProbeMeta(
+		statusBX,
+		"github.com/docker/buildx v0.14.1 171d91a",
+		"Name: default\nDriver: docker\nBuildKit version: v0.13.2\nPlatforms: linux/amd64, linux/arm64\n",
+		`[["Backing Filesystem","extfs"]]`,
+	)
+	localArgs, _, localNotes, localDirect := buildLocalDockerArgsAndEnv(
+		spec, "linux/arm64", "demo/app:1.0", "/tmp/local-build-1/ctx/Dockerfile", "/tmp/local-build-1/ctx", "/tmp/local-build-1/image.tar", "/tmp/local-build-1",
+		statusBX, graphLocalMeta, pulled, nil, "linux",
+	)
+	localArgv := strings.Join(localArgs, " ")
+	if localDirect {
+		t.Fatalf("expected useBuildxDirect=false on classic graphdriver docker driver, args=%s", localArgv)
+	}
+	if !strings.Contains(localArgv, "buildx build --load") {
+		t.Fatalf("expected buildx build --load on graphdriver local build, got: %s", localArgv)
+	}
+	if strings.Contains(localArgv, "oci-layout://") {
+		t.Fatalf("graphdriver local build MUST NOT emit oci-layout://, got: %s", localArgv)
+	}
+	if strings.Contains(localArgv, "--output") || strings.Contains(localArgv, "type=docker,dest=") {
+		t.Fatalf("graphdriver local build MUST NOT emit --output type=docker,dest=, got: %s", localArgv)
+	}
+	if !strings.Contains(strings.Join(localNotes, "\n"), "docker save") {
+		t.Fatalf("expected clear --load + docker save note, got: %v", localNotes)
+	}
+
+	graphRemoteMeta := remoteProbeMeta{
+		buildxVersion:            "github.com/docker/buildx v0.14.1",
+		buildxDriver:             "docker",
+		buildkitVersion:          "v0.13.2",
+		hasContainerdSnapshotter: false,
+		supportsOCILayout:        false,
+		supportsDockerExporter:   false,
+	}
+	remoteCmd, remoteDirect := buildRemoteDockerCommand(
+		spec, statusBX, graphRemoteMeta, true, // crossArch=true, KeepRemoteImage=false
+		"docker", "/tmp/r/ctx", "/tmp/r/context.tar.gz", "Dockerfile", "demo/app:1.0", "linux/arm64", "/tmp/r/image.tar",
+		"/tmp/r/base-oci", pulled.Contexts, "", remoteRunProxyPlan{},
+	)
+	if remoteDirect {
+		t.Fatalf("expected remote useBuildxDirect=false on classic graphdriver docker driver, cmd=%s", remoteCmd)
+	}
+	if !strings.Contains(remoteCmd, "docker buildx build --load") {
+		t.Fatalf("expected remote buildx build --load on graphdriver, got: %s", remoteCmd)
+	}
+	if strings.Contains(remoteCmd, "oci-layout://") {
+		t.Fatalf("graphdriver remote build MUST NOT emit oci-layout://, got: %s", remoteCmd)
+	}
+	if strings.Contains(remoteCmd, "--output") || strings.Contains(remoteCmd, "type=docker,dest=") {
+		t.Fatalf("graphdriver remote build MUST NOT emit --output type=docker,dest=, got: %s", remoteCmd)
+	}
+
+	// 2. Containerd snapshotter Driver: docker -> supports BOTH oci-layout:// AND --output type=docker,dest=.
+	cdLocalMeta := populateLocalProbeMeta(
+		EngineStatus{BuildxAvailable: true, DaemonArch: "amd64", ServerVersion: "29.10.0"},
+		"github.com/docker/buildx v0.39.0 360040a",
+		"Name: default\nDriver: docker\nBuildKit version: v0.35.0\nLabels:\n org.mobyproject.buildkit.worker.snapshotter: overlayfs\n",
+		`[["driver-type","io.containerd.snapshotter.v1"]]`,
+	)
+	cdLocalArgs, _, _, cdLocalDirect := buildLocalDockerArgsAndEnv(
+		spec, "linux/arm64", "demo/app:1.0", "/tmp/local-build-1/ctx/Dockerfile", "/tmp/local-build-1/ctx", "/tmp/local-build-1/image.tar", "/tmp/local-build-1",
+		statusBX, cdLocalMeta, pulled, nil, "linux",
+	)
+	cdLocalArgv := strings.Join(cdLocalArgs, " ")
+	if !cdLocalDirect {
+		t.Fatalf("expected useBuildxDirect=true with containerd snapshotter, args=%s", cdLocalArgv)
+	}
+	if !strings.Contains(cdLocalArgv, "--output type=docker,dest=/tmp/local-build-1/image.tar") {
+		t.Fatalf("expected --output type=docker,dest= with containerd snapshotter, got: %s", cdLocalArgv)
+	}
+	if !strings.Contains(cdLocalArgv, "--build-context ubuntu/jdk:25-26.04_stable=oci-layout://base-images/oci-0") {
+		t.Fatalf("expected relative oci-layout://base-images/oci-0 build context, got: %s", cdLocalArgv)
+	}
+
+	cdRemoteMeta := remoteProbeMeta{
+		buildxVersion:            "github.com/docker/buildx v0.39.0",
+		buildxDriver:             "docker",
+		buildkitVersion:          "v0.35.0",
+		hasContainerdSnapshotter: true,
+		supportsOCILayout:        true,
+		supportsDockerExporter:   true,
+	}
+	cdRemoteCmd, cdRemoteDirect := buildRemoteDockerCommand(
+		spec, statusBX, cdRemoteMeta, true,
+		"docker", "/tmp/r/ctx", "/tmp/r/context.tar.gz", "Dockerfile", "demo/app:1.0", "linux/arm64", "/tmp/r/image.tar",
+		"/tmp/r/base-oci", pulled.Contexts, "", remoteRunProxyPlan{},
+	)
+	if !cdRemoteDirect {
+		t.Fatalf("expected remote useBuildxDirect=true for cross-arch containerd host, cmd=%s", cdRemoteCmd)
+	}
+	if !strings.Contains(cdRemoteCmd, "--output 'type=docker,dest=/tmp/r/image.tar'") ||
+		!strings.Contains(cdRemoteCmd, "--build-context 'ubuntu/jdk:25-26.04_stable=oci-layout:///tmp/r/base-oci/oci-0'") {
+		t.Fatalf("expected remote --output and --build-context oci-layout://, got: %s", cdRemoteCmd)
+	}
+}
+
+func TestProbeDetailParsingRealisticOutputs(t *testing.T) {
+	host := state.Host{ID: "h-1", Name: "prod-builder", Username: "ops", OS: "linux"}
+
+	// Ensure remoteDockerProbeScript captures DriverStatus, BuildKit version, and snapshotter label.
+	for _, needle := range []string{"DriverStatus", "RD_DRIVER_STATUS=", "BuildKit version", `org\.mobyproject\.buildkit\.worker\.snapshotter`} {
+		if !strings.Contains(remoteDockerProbeScript, needle) {
+			t.Fatalf("remoteDockerProbeScript missing %q", needle)
+		}
+	}
+
+	// 1. Realistic Docker CE 26.1.4 + overlay2 + Buildx 0.14.1 (RelayDock bundled offline Docker installer).
+	docker26Lines := []string{
+		"RD_STATUS=OK",
+		"RD_SUDO=0",
+		"RD_VER=26.1.4|26.1.4|linux|amd64",
+		"RD_DISK=20480",
+		`RD_DRIVER_STATUS=[["Backing Filesystem","extfs"],["Supports d_type","true"],["Using metacopy","false"],["Native Overlay Diff","true"],["userxattr","false"]]`,
+		"RD_BUILDX=1",
+		"RD_BUILDX_VER=github.com/docker/buildx v0.14.1 171d91a",
+		"Driver: docker",
+		"BuildKit version: v0.13.2",
+		"Platforms:        linux/amd64, linux/amd64/v2, linux/amd64/v3, linux/386",
+	}
+	st26, meta26 := parseRemoteDockerProbeOutput(docker26Lines, host)
+	if !st26.Available || !st26.BuildxAvailable || st26.ServerVersion != "26.1.4" || st26.DaemonArch != "amd64" {
+		t.Fatalf("unexpected Docker 26.1.4 status: %+v", st26)
+	}
+	if meta26.buildxDriver != "docker" || meta26.buildkitVersion != "v0.13.2" || meta26.hasContainerdSnapshotter ||
+		meta26.supportsOCILayout || meta26.supportsDockerExporter || meta26.isolatedDriver {
+		t.Fatalf("Docker 26.1.4 overlay2 must NOT report oci-layout or docker exporter support: %+v", meta26)
+	}
+
+	// 2. Realistic Docker 29.10.0 + containerd image store + Buildx 0.39.0.
+	docker29Lines := []string{
+		"RD_STATUS=OK",
+		"RD_SUDO=1",
+		"RD_VER=29.10.0|29.10.0|linux|amd64",
+		"RD_DISK=51200",
+		`RD_DRIVER_STATUS=[["driver-type","io.containerd.snapshotter.v1"]]`,
+		"RD_BUILDX=1",
+		"RD_BUILDX_VER=github.com/docker/buildx v0.39.0 360040a",
+		"Driver: docker",
+		"BuildKit version: v0.35.0",
+		"Platforms:        linux/amd64, linux/arm64/v8",
+		" org.mobyproject.buildkit.worker.snapshotter:          overlayfs",
+	}
+	st29, meta29 := parseRemoteDockerProbeOutput(docker29Lines, host)
+	if !st29.Available || !st29.CanUseSudo || !st29.BuildxAvailable {
+		t.Fatalf("unexpected Docker 29 status: %+v", st29)
+	}
+	if !meta29.hasContainerdSnapshotter || !meta29.supportsOCILayout || !meta29.supportsDockerExporter || meta29.isolatedDriver {
+		t.Fatalf("Docker 29 containerd should support oci-layout and docker exporter: %+v", meta29)
+	}
+
+	// 3. Docker 24.0.9 + containerd detected solely via DriverStatus + Buildx v0.10.0 ("Buildkit:" without Labels).
+	docker24Lines := []string{
+		"RD_STATUS=OK",
+		"RD_SUDO=0",
+		"RD_VER=24.0.9|24.0.9|linux|arm64",
+		"RD_DISK=10240",
+		`RD_DRIVER_STATUS=[["driver-type","io.containerd.snapshotter.v1"]]`,
+		"RD_BUILDX=1",
+		"RD_BUILDX_VER=github.com/docker/buildx v0.10.0 8764628",
+		"Driver: docker",
+		"Buildkit: v0.11.6",
+		"Platforms: linux/arm64",
+	}
+	st24, meta24 := parseRemoteDockerProbeOutput(docker24Lines, host)
+	if !st24.Available || !meta24.hasContainerdSnapshotter || meta24.buildkitVersion != "v0.11.6" || !meta24.supportsOCILayout || !meta24.supportsDockerExporter {
+		t.Fatalf("Docker 24.0.9 containerd + Buildx v0.10.0 should support oci-layout: status=%+v meta=%+v", st24, meta24)
+	}
+
+	// 4. Docker 26.1.4 host with overlay2 + standalone docker-container builder (BuildKit v0.13.2).
+	dcLines := []string{
+		"RD_STATUS=OK",
+		"RD_SUDO=0",
+		"RD_VER=26.1.4|26.1.4|linux|amd64",
+		"RD_DISK=10240",
+		`RD_DRIVER_STATUS=[["Backing Filesystem","extfs"]]`,
+		"RD_BUILDX=1",
+		"RD_BUILDX_VER=github.com/docker/buildx v0.14.1 171d91a",
+		"Driver: docker-container",
+		"BuildKit version: v0.13.2",
+		"Platforms: linux/amd64, linux/arm64",
+	}
+	_, metaDC := parseRemoteDockerProbeOutput(dcLines, host)
+	if !metaDC.isolatedDriver || !metaDC.supportsOCILayout || !metaDC.supportsDockerExporter {
+		t.Fatalf("docker-container BuildKit v0.13.2 should support oci-layout and docker exporter: %+v", metaDC)
+	}
+
+	// 5. Local probe metadata helper mirrors the exact same behavior.
+	local26 := populateLocalProbeMeta(
+		EngineStatus{BuildxAvailable: true, ServerVersion: "26.1.4"},
+		"github.com/docker/buildx v0.14.1 171d91a",
+		"Name: default\nDriver: docker\nBuildKit version: v0.13.2\nLabels:\n org.mobyproject.buildkit.worker.executor: moby\n",
+		`[["Backing Filesystem","extfs"]]`,
+	)
+	if local26.hasContainerdSnapshotter || local26.supportsOCILayout || local26.supportsDockerExporter {
+		t.Fatalf("local Docker 26.1.4 overlay2 should not report oci-layout/docker-exporter: %+v", local26)
+	}
+	local29 := populateLocalProbeMeta(
+		EngineStatus{BuildxAvailable: true, ServerVersion: "29.10.0"},
+		"github.com/docker/buildx v0.39.0 360040a",
+		"Name: default\nDriver: docker\nBuildKit version: v0.35.0\nLabels:\n org.mobyproject.buildkit.worker.snapshotter: overlayfs\n",
+		"",
+	)
+	if !local29.hasContainerdSnapshotter || !local29.supportsOCILayout || !local29.supportsDockerExporter {
+		t.Fatalf("local Docker 29 snapshotter label should enable oci-layout & docker exporter: %+v", local29)
+	}
+}
+
+func TestWindowsLocalOCILayoutPathHandling(t *testing.T) {
+	spec := BuildSpec{ProjectKind: "java-jar", ImageName: "demo/app", ImageTag: "1.0", TargetArch: "amd64"}
+	statusBX := EngineStatus{BuildxAvailable: true, DaemonArch: "amd64", ServerVersion: "26.1.4"}
+	// Windows Docker Desktop with Buildx 0.14.1 (< 0.31) + containerd snapshotter enabled.
+	winMeta := populateLocalProbeMeta(
+		statusBX,
+		"github.com/docker/buildx v0.14.1-desktop.2 abcdef",
+		"Name: desktop-linux\nDriver: docker\nBuildKit version: v0.13.2\nLabels:\n org.mobyproject.buildkit.worker.snapshotter: overlayfs\n",
+		`[["driver-type","io.containerd.snapshotter.v1"]]`,
+	)
+	workDir := `C:\Users\Ops User\AppData\Local\RelayDock\work\local-build-123`
+	pulled := prePullResult{
+		Contexts: []pulledBuildContext{{
+			FromRef:      "ubuntu/jdk:25-26.04_stable",
+			OCILayoutDir: workDir + `\base-images\oci-0`,
+			RelDir:       "oci-0",
+		}},
+	}
+	args, _, _, direct := buildLocalDockerArgsAndEnv(
+		spec, "linux/amd64", "demo/app:1.0",
+		workDir+`\ctx\Dockerfile`, workDir+`\ctx`, workDir+`\image.tar`, workDir,
+		statusBX, winMeta, pulled, nil, "windows",
+	)
+	if !direct {
+		t.Fatalf("expected direct docker exporter on Windows containerd snapshotter")
+	}
+	wantCtx := "ubuntu/jdk:25-26.04_stable=oci-layout://base-images/oci-0"
+	found := false
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--build-context" {
+			got := args[i+1]
+			if got != wantCtx {
+				t.Fatalf("Windows --build-context = %q, want %q", got, wantCtx)
+			}
+			// Must NOT contain Windows drive colon or backslashes after oci-layout://.
+			after := strings.TrimPrefix(got, "ubuntu/jdk:25-26.04_stable=oci-layout://")
+			if strings.ContainsAny(after, `:\`) {
+				t.Fatalf("Windows oci-layout path still contains drive colon or backslash: %q", after)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected --build-context flag in Windows args: %v", args)
+	}
+
+	// Fallback when workDir is empty still normalizes backslashes to forward slashes.
+	if got := formatLocalOCILayoutContextPath("", pulledBuildContext{OCILayoutDir: `C:\tmp\oci-0`}); got != "oci-layout://C:/tmp/oci-0" {
+		t.Fatalf("unexpected fallback slash-normalized path: %q", got)
 	}
 }
