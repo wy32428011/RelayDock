@@ -1457,6 +1457,23 @@
     justify-self: stretch;
   }
 }
+.rd-widgets .rd-w-field > :where(input, select, textarea)[aria-invalid='true'] {
+  border-color: var(--rd-w-error);
+}
+.rd-widgets .rd-w-field:has(> [aria-invalid='true']) > small {
+  color: var(--rd-w-error);
+}
+.rd-widgets .rd-img-proxy-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--rd-w-line);
+  border-radius: 8px;
+  background: var(--rd-w-panel);
+  font-size: .8125rem;
+}
 .rd-widgets .rd-res-stats {
   display: grid;
   gap: 8px;

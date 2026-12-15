@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Check, Code2, Copy, Cpu, Download, FileCode, FolderOpen, Hammer,
+  Check, Code2, Copy, Cpu, Download, FileCode, FolderOpen, Globe, Hammer,
   Plus, RefreshCw, Save, Server, Trash2, Upload,
 } from 'lucide-react';
 import type {
-  Bridge, Host, ImageBuildPreview, ImageBuildSpec, ImageEngineStatus,
-  ImageEnvEntry, ImagePortMapping, ImageProjectKind, ImageSourceInspection,
+  Bridge, Host, ImageBuildPreview, ImageBuildProxy, ImageBuildSpec, ImageEngineStatus,
+  ImageEnvEntry, ImagePortMapping, ImageProjectKind, ImageProxyMode, ImageSourceInspection,
+  Settings,
 } from '@relaydock/protocol';
 import { requestKey } from '../core';
 import {
@@ -14,9 +15,10 @@ import {
 } from './ui';
 import {
   MAX_IMAGE_PORTS, allProjectKinds, applyKindDefaults, formatPortMappingsSummary,
-  isLinuxOS, isValidPort, normalizeArch, normalizeImageSpec, normalizeSpecPorts,
-  projectKindLabels, suggestArchiveFileName, suggestNextPort, validatePortMappings,
-  withSpecPorts,
+  formatProxySummary, formatRegistryMirrorSummary, isLinuxOS, isValidPort, normalizeArch,
+  normalizeImageSpec, normalizeSpecPorts, projectKindLabels, proxyModeLabels,
+  redactProxyUrl, redactSecretText, sanitizeImageSpec, suggestArchiveFileName,
+  suggestNextPort, validateImageNetwork, validatePortMappings, withSpecPorts,
 } from './image-meta';
 
 type SourceGrant = { token: string; name: string; isDirectory: boolean };
@@ -26,6 +28,7 @@ export interface ImageSpecFormProps {
   api: Bridge;
   hosts: Host[];
   spec: ImageBuildSpec;
+  specResetKey?: number;
   onChangeSpec: (next: ImageBuildSpec) => void;
   source: SourceGrant | undefined;
   inspection: ImageSourceInspection | undefined;
@@ -36,7 +39,7 @@ export interface ImageSpecFormProps {
 }
 
 export function ImageSpecForm({
-  api, hosts, spec, onChangeSpec, source, inspection, onSourceSelected,
+  api, hosts, spec, specResetKey = 0, onChangeSpec, source, inspection, onSourceSelected,
   onTaskSubmitted, onProfileSaved, onOpenDeploy,
 }: ImageSpecFormProps) {
   const action = useAction();
@@ -52,6 +55,11 @@ export function ImageSpecForm({
   const [profileDesc, setProfileDesc] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
   const [customSaved, setCustomSaved] = useState(false);
+  const [proxyPassword, setProxyPassword] = useState('');
+  const [systemSettings, setSystemSettings] = useState<Settings>();
+  const [loadingSystemProxy, setLoadingSystemProxy] = useState(false);
+  const [systemProxyLoadError, setSystemProxyLoadError] = useState('');
+  const [systemProxyRevision, setSystemProxyRevision] = useState(0);
 
   const linuxHosts = useMemo(
     () => hosts.filter(host => canConnect(host) && isLinuxOS(host.os)),
@@ -59,6 +67,48 @@ export function ImageSpecForm({
   );
   const ports = useMemo(() => normalizeSpecPorts(spec), [spec]);
   const portError = useMemo(() => validatePortMappings(ports), [ports]);
+  const proxyMode: ImageProxyMode = spec.proxy?.mode ?? 'none';
+  const systemProxyUrl = (systemSettings?.proxyUrl ?? '').trim();
+  const systemProxyChecked = proxyMode === 'system' && !loadingSystemProxy && Boolean(systemSettings);
+  const systemProxyConfigured = Boolean(systemProxyUrl);
+  const networkValidation = useMemo(
+    () => validateImageNetwork(spec, proxyPassword, { systemProxyChecked, systemProxyConfigured }),
+    [proxyPassword, spec, systemProxyChecked, systemProxyConfigured],
+  );
+  const previewSpecJson = useMemo(
+    () => JSON.stringify(sanitizeImageSpec(spec, { dropInvalidNetwork: true })),
+    [spec],
+  );
+
+  // Clear one-time password whenever loading a saved profile/task spec or leaving custom proxy mode.
+  useEffect(() => {
+    setProxyPassword('');
+  }, [specResetKey]);
+
+  useEffect(() => {
+    if (proxyMode !== 'custom') setProxyPassword('');
+  }, [proxyMode]);
+
+  useEffect(() => {
+    if (proxyMode !== 'system') return;
+    let live = true;
+    setLoadingSystemProxy(true);
+    setSystemProxyLoadError('');
+    void api.call('settings.get', {})
+      .then(next => {
+        if (!live) return;
+        setSystemSettings(next);
+      })
+      .catch((error: unknown) => {
+        if (!live) return;
+        setSystemSettings(undefined);
+        setSystemProxyLoadError(faultText(error));
+      })
+      .finally(() => {
+        if (live) setLoadingSystemProxy(false);
+      });
+    return () => { live = false; };
+  }, [api, proxyMode, systemProxyRevision]);
 
   const probeEngine = useCallback(async (mode: ImageBuildSpec['engineMode'], hostId?: string) => {
     if (mode === 'remote' && !hostId) {
@@ -87,7 +137,7 @@ export function ImageSpecForm({
     void probeEngine(spec.engineMode, spec.remoteHostId);
   }, [probeEngine, spec.engineMode, spec.remoteHostId]);
 
-  // Refresh Dockerfile / Compose preview whenever spec or source changes.
+  // Refresh Dockerfile / Compose preview whenever sanitized spec or source changes.
   useEffect(() => {
     if (portError) {
       setPreview(undefined);
@@ -95,7 +145,7 @@ export function ImageSpecForm({
       return;
     }
     let live = true;
-    const normalizedSpec = withSpecPorts(spec, ports);
+    const normalizedSpec = JSON.parse(previewSpecJson) as ImageBuildSpec;
     const timer = window.setTimeout(() => {
       void api.call('image.preview', { spec: normalizedSpec, ...(source ? { sourceToken: source.token } : {}) })
         .then(next => {
@@ -110,10 +160,39 @@ export function ImageSpecForm({
         });
     }, 180);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [api, portError, ports, source, spec]);
+  }, [api, portError, previewSpecJson, source]);
 
   function update<K extends keyof ImageBuildSpec>(key: K, value: ImageBuildSpec[K]) {
     onChangeSpec({ ...spec, [key]: value });
+  }
+
+  function changeProxyMode(nextMode: ImageProxyMode) {
+    if (nextMode !== 'custom') setProxyPassword('');
+    if (nextMode === 'none') {
+      const next: ImageBuildSpec = { ...spec };
+      delete next.proxy;
+      onChangeSpec(next);
+      return;
+    }
+    onChangeSpec({
+      ...spec,
+      proxy: {
+        ...(spec.proxy ?? {}),
+        mode: nextMode,
+      },
+    });
+  }
+
+  function updateProxyField(key: 'httpProxy' | 'httpsProxy' | 'noProxy', value: string) {
+    const current: ImageBuildProxy = spec.proxy ?? { mode: 'custom' };
+    onChangeSpec({
+      ...spec,
+      proxy: {
+        ...current,
+        mode: 'custom',
+        [key]: value,
+      },
+    });
   }
 
   function switchProjectKind(nextKind: ImageProjectKind) {
@@ -181,6 +260,8 @@ export function ImageSpecForm({
         remoteHostId: spec.remoteHostId,
         archiveFormat: spec.archiveFormat,
         keepRemoteImage: spec.keepRemoteImage,
+        ...(spec.proxy ? { proxy: { ...spec.proxy } } : {}),
+        ...(spec.registryMirror !== undefined ? { registryMirror: spec.registryMirror } : {}),
       });
       onSourceSelected({ token: picked.token, name: picked.name, isDirectory: info.isDirectory }, info);
       onChangeSpec(merged);
@@ -255,14 +336,18 @@ export function ImageSpecForm({
       action.setNotice({ tone: 'error', text: portError });
       return;
     }
-    const normalizedSpec = withSpecPorts(spec, ports);
+    if (networkValidation.formatError) {
+      action.setNotice({ tone: 'error', text: networkValidation.formatError });
+      return;
+    }
+    const cleanSpec = sanitizeImageSpec(spec);
     void action.run(async current => {
       const saved = await api.call('image.profile.save', {
         id: '',
         name: profileName.trim(),
         description: profileDesc.trim(),
         lastSourceName: source?.name ?? '',
-        spec: normalizedSpec,
+        spec: cleanSpec,
       });
       if (!current()) return;
       setProfileOpen(false);
@@ -286,14 +371,29 @@ export function ImageSpecForm({
       action.setNotice({ tone: 'error', text: portError });
       return;
     }
-    const normalizedSpec = withSpecPorts(spec, ports);
+    if (proxyMode === 'system' && loadingSystemProxy) {
+      action.setNotice({ tone: 'info', text: '正在读取系统设置中的代理配置，请稍候。' });
+      return;
+    }
+    if (networkValidation.buildError) {
+      action.setNotice({ tone: 'error', text: networkValidation.buildError });
+      return;
+    }
+    const cleanSpec = sanitizeImageSpec(spec);
     const portSummary = formatPortMappingsSummary(ports);
     const targetPlatform = `linux/${spec.targetArch}`;
     const remoteHost = spec.engineMode === 'remote' ? linuxHosts.find(h => h.id === spec.remoteHostId) : undefined;
+    const hasOneTimePassword = proxyMode === 'custom' && proxyPassword.length > 0;
+    const proxySummary = formatProxySummary(cleanSpec.proxy, {
+      hasOneTimePassword,
+      systemProxyUrl: systemSettings?.proxyUrl,
+      systemProxyPasswordSet: systemSettings?.proxyPasswordSet,
+    });
+    const mirrorSummary = formatRegistryMirrorSummary(cleanSpec.registryMirror);
     void action.run(async current => {
       const output = await api.call('dialog.pick', {
         purpose: 'imageExport',
-        defaultName: suggestArchiveFileName(normalizedSpec),
+        defaultName: suggestArchiveFileName(cleanSpec),
       });
       if (!output || !current()) return;
       confirm({
@@ -309,17 +409,27 @@ export function ImageSpecForm({
           ['目标架构', <code>{targetPlatform}</code>],
           ['端口映射', ports.length ? <code>{portSummary}</code> : portSummary],
           ['构建引擎', spec.engineMode === 'remote' && remoteHost ? `远端构建 · ${remoteTarget(remoteHost)}` : '本机 Docker 引擎'],
+          ['网络代理', proxySummary],
+          ['镜像加速源', cleanSpec.registryMirror ? <code>{mirrorSummary}</code> : mirrorSummary],
           ['导出文件', <code>{output.name}</code>],
         ],
         perform: () => {
+          const oneTimePassword = proxyMode === 'custom' && proxyPassword ? proxyPassword : undefined;
+          setProxyPassword('');
           void action.run(async alive => {
-            const res = await api.call('image.build', {
-              requestKey: requestKey(),
-              spec: normalizedSpec,
-              sourceToken: source.token,
-              outputToken: output.token,
-              confirmed: true,
-            });
+            let res: { taskId: string };
+            try {
+              res = await api.call('image.build', {
+                requestKey: requestKey(),
+                spec: cleanSpec,
+                sourceToken: source.token,
+                outputToken: output.token,
+                confirmed: true,
+                ...(oneTimePassword ? { proxyPassword: oneTimePassword } : {}),
+              });
+            } catch (error) {
+              throw new Error(redactSecretText(faultText(error), [oneTimePassword]));
+            }
             if (!alive()) return;
             onTaskSubmitted(res.taskId);
           });
@@ -399,7 +509,7 @@ export function ImageSpecForm({
           <Field label="说明（可选）"><input value={profileDesc} onChange={e => setProfileDesc(e.target.value)} placeholder="备注用途或部署环境" maxLength={512} /></Field>
         </div>
         <div className="rd-w-actions">
-          <Button type="submit" variant="primary" disabled={action.busy || !profileName.trim() || Boolean(portError)}>确认保存方案</Button>
+          <Button type="submit" variant="primary" disabled={action.busy || !profileName.trim() || Boolean(portError) || Boolean(networkValidation.formatError)}>确认保存方案</Button>
           <Button onClick={() => setProfileOpen(false)}>取消</Button>
         </div>
       </form>}
@@ -714,6 +824,160 @@ export function ImageSpecForm({
         </>}
       </div>
 
+      <section className="rd-w-subcard rd-w-stack" aria-label="网络代理与镜像加速">
+        <div className="rd-w-toolbar">
+          <div className="rd-w-actions">
+            <Globe aria-hidden="true" size={15} />
+            <strong>网络代理与镜像加速</strong>
+            <span className={`rd-w-chip${proxyMode === 'custom' ? ' rd-w-chip--accent' : proxyMode === 'system' ? (systemProxyConfigured ? ' rd-w-chip--good' : ' rd-w-chip--warning') : ''}`}>
+              {proxyModeLabels[proxyMode]}
+            </span>
+            {Boolean(spec.registryMirror?.trim()) && !networkValidation.registryMirrorError && (
+              <span className="rd-w-chip rd-w-chip--accent">已启用镜像加速</span>
+            )}
+          </div>
+          {proxyMode === 'system' && (
+            <Button disabled={loadingSystemProxy || action.busy} onClick={() => setSystemProxyRevision(n => n + 1)}>
+              <RefreshCw aria-hidden="true" size={14} />刷新系统代理
+            </Button>
+          )}
+        </div>
+        <p className="rd-w-subtle">
+          用于在受限网络下拉取基础镜像（FROM）与构建期依赖（RUN）；一次性代理密码仅本次打包发送，不会保存到方案、日志或数据库。
+        </p>
+
+        <div className="rd-w-form-grid">
+          <Field label="代理模式" hint="支持直连、复用「系统设置」全局代理，或为本次打包单独指定代理。">
+            <select
+              aria-label="代理模式"
+              value={proxyMode}
+              disabled={action.busy}
+              onChange={e => changeProxyMode(e.target.value as ImageProxyMode)}
+            >
+              <option value="none">不使用代理</option>
+              <option value="system">复用系统设置代理</option>
+              <option value="custom">自定义代理</option>
+            </select>
+          </Field>
+          <Field
+            label="镜像加速前缀（可选）"
+            hint={networkValidation.registryMirrorError || '仅对 Docker Hub 官方/默认镜像生效，可与代理独立或组合使用（不支持 http://）。'}
+          >
+            <input
+              className="rd-w-mono"
+              aria-label="镜像加速前缀（可选）"
+              inputMode="url"
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={512}
+              placeholder="docker.m.daocloud.io 或 harbor.local/dockerhub"
+              value={spec.registryMirror ?? ''}
+              disabled={action.busy}
+              aria-invalid={Boolean(networkValidation.registryMirrorError)}
+              onChange={e => update('registryMirror', e.target.value)}
+            />
+          </Field>
+        </div>
+
+        {proxyMode === 'system' && (
+          loadingSystemProxy ? (
+            <p className="rd-w-subtle" role="status">正在读取系统设置中的代理配置…</p>
+          ) : systemProxyLoadError ? (
+            <Notice value={{ tone: 'error', text: `读取系统代理配置失败：${systemProxyLoadError}` }} />
+          ) : systemProxyConfigured ? (
+            <div className="rd-img-proxy-status" aria-label="系统代理状态">
+              <span className="rd-w-chip rd-w-chip--good">已配置系统代理</span>
+              <code>{redactProxyUrl(systemProxyUrl)}</code>
+              <span className={`rd-w-chip${systemSettings?.proxyPasswordSet ? ' rd-w-chip--accent' : ''}`}>
+                {systemSettings?.proxyPasswordSet ? '已设置系统代理密码（不回显）' : '未设置系统代理密码'}
+              </span>
+            </div>
+          ) : systemProxyChecked ? (
+            <Notice value={{
+              tone: 'error',
+              text: '当前「系统设置」中尚未配置全局代理地址，无法复用系统代理。请先前往「系统设置」配置代理，或切换为「自定义代理」/「不使用代理」。',
+            }} />
+          ) : null
+        )}
+
+        {proxyMode === 'custom' && <>
+          <div className="rd-w-form-grid">
+            <Field
+              label="代理地址"
+              hint={networkValidation.httpProxyError || '支持 http://、https://、socks5://、socks5h://，可带 username@；禁止在地址中直接嵌入密码。'}
+            >
+              <input
+                className="rd-w-mono"
+                aria-label="代理地址"
+                inputMode="url"
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={2048}
+                placeholder="http://127.0.0.1:7890 或 socks5://user@proxy.corp:1080"
+                value={spec.proxy?.httpProxy ?? ''}
+                disabled={action.busy}
+                aria-invalid={Boolean(networkValidation.httpProxyError)}
+                onChange={e => updateProxyField('httpProxy', e.target.value)}
+              />
+            </Field>
+            <Field
+              label="HTTPS 代理（可选）"
+              hint={networkValidation.httpsProxyError || '留空时自动复用上方代理地址；同样禁止在地址中直接嵌入密码。'}
+            >
+              <input
+                className="rd-w-mono"
+                aria-label="HTTPS 代理（可选）"
+                inputMode="url"
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={2048}
+                placeholder="留空自动复用上方代理地址"
+                value={spec.proxy?.httpsProxy ?? ''}
+                disabled={action.busy}
+                aria-invalid={Boolean(networkValidation.httpsProxyError)}
+                onChange={e => updateProxyField('httpsProxy', e.target.value)}
+              />
+            </Field>
+            <Field
+              label="绕过代理（NO_PROXY，可选）"
+              hint={networkValidation.noProxyError || '逗号分隔的主机名、域名后缀、IP 或 CIDR，匹配的内网仓库将直连不走代理。'}
+            >
+              <input
+                className="rd-w-mono"
+                aria-label="绕过代理（NO_PROXY，可选）"
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={2048}
+                placeholder="localhost,127.0.0.1,.internal,10.0.0.0/8"
+                value={spec.proxy?.noProxy ?? ''}
+                disabled={action.busy}
+                aria-invalid={Boolean(networkValidation.noProxyError)}
+                onChange={e => updateProxyField('noProxy', e.target.value)}
+              />
+            </Field>
+            <Field
+              label="代理密码（仅本次打包有效，可选）"
+              hint={networkValidation.proxyPasswordError || '需在代理地址中包含 用户名@（如 http://user@proxy:8080）；提交后自动清空。'}
+            >
+              <input
+                aria-label="代理密码（仅本次打包有效，可选）"
+                type="password"
+                autoComplete="new-password"
+                maxLength={4096}
+                placeholder="仅本次打包发送，不写入方案或日志"
+                value={proxyPassword}
+                disabled={action.busy}
+                aria-invalid={Boolean(networkValidation.proxyPasswordError)}
+                onChange={e => setProxyPassword(e.target.value)}
+              />
+            </Field>
+          </div>
+          {!(spec.proxy?.httpProxy ?? '').trim() && !(spec.proxy?.httpsProxy ?? '').trim() && !networkValidation.proxyPasswordError && (
+            <Notice value={{ tone: 'error', text: '已选择「自定义代理」，请至少填写「代理地址」或「HTTPS 代理」。' }} />
+          )}
+        </>}
+      </section>
+
       <div>
         <Button variant="text" onClick={() => setShowAdvanced(v => !v)}>
           {showAdvanced ? '收起高级选项（时区、工作目录与环境变量）' : '展开高级选项（时区、工作目录与环境变量）'}
@@ -754,7 +1018,11 @@ export function ImageSpecForm({
       actions={
         <Button
           variant="primary"
-          disabled={action.busy || !source || Boolean(previewError) || Boolean(portError) || elfMismatch || elfInvalid}
+          disabled={
+            action.busy || !source || Boolean(previewError) || Boolean(portError) ||
+            Boolean(networkValidation.buildError) || (proxyMode === 'system' && loadingSystemProxy) ||
+            elfMismatch || elfInvalid
+          }
           onClick={startBuild}
         >
           <Hammer aria-hidden="true" size={16} />选择导出位置并打包

@@ -4,6 +4,25 @@
 
 ---
 
+## v0.1.16（2026-12-15）
+
+### 变更内容：「镜像打包」配置新增网络代理与镜像加速支持，确保受限网络下基础镜像可靠拉取
+
+1. **扩展跨进程镜像打包协议契约、主进程边界校验与错误码映射**
+   - 在 `packages/protocol/index.ts` 新增 `ImageProxyMode`（`'none' | 'system' | 'custom'`）与 `ImageBuildProxy`（`mode`、`httpProxy`、`httpsProxy`、`noProxy`），在 `ImageBuildSpec` 中新增可选 `proxy` 与 `registryMirror`（向后兼容历史方案与任务），并仅在 `image.build` 请求顶层新增一次性写只参数 `proxyPassword`（严禁进入 `ImageBuildSpec`、`image.preview`、`image.profile.save` 与持久化存储）。
+   - 在 `apps/desktop/src/main/validation.ts` 与 `faults.ts` 补齐代理地址（支持 `http`/`https`/`socks5`/`socks5h` 与可选 `username@`，禁止地址内嵌密码、控制字符与非法路径/端口）、`noProxy` 壳元字符拦截、`registryMirror` 白名单校验及 4 个稳定中文错误码（`IMAGE_PROXY_INVALID`、`IMAGE_PROXY_UNAVAILABLE`、`IMAGE_MIRROR_INVALID`、`IMAGE_BASE_PULL_FAILED`），并更新 `testdata/protocol.jsonl` 与 `apps/desktop/src/main/boundary.test.ts` 正反例边界测试。
+2. **Go 核心新增 OCI v2 代理基础镜像预拉取与本机/远端构建期代理注入**
+   - 在 `backend/internal/state/settings.go` 新增 `ResolveProxy`，供「复用系统设置代理」模式在 Go 核心内部直接读取全局代理与系统凭据库密码（密码仅驻留内存、不经 IPC）。
+   - 新增 `backend/internal/imagebuild/proxy_pull.go`，以纯 Go 标准库实现 OCI Registry v2 经代理预拉取基础镜像（解决 `dockerd` 拉取 `FROM` / 外部 `COPY --from=<image>` 不走 `--build-arg` 的痛点，且不修改宿主机 `daemon.json`）：支持 `http`/`https`/`socks5`/`socks5h`、Bearer 匿名鉴权、`NO_PROXY` 绕过、`--platform=$BUILDPLATFORM`、全量 Blob SHA-256 与目标架构强校验（ARM64 缺件直接报错，绝不回退 amd64）、多跳跨域重定向剥离认证头及阻止 HTTPS→HTTP 降级、代理 407 鉴权失败精准分类与私有仓库 401 优雅回退 Docker 原生凭据链。
+   - 更新 `template.go`、`types.go`、`service.go`、`engine_local.go` 与 `engine_remote.go`：支持 `registryMirror` 改写 Docker Hub 官方/默认镜像并在预览实时可见；本机与远端引擎支持通过 Buildx `--build-context <ref>=oci-layout://<dir>` 离线注入（旧版回退目标架构优先的 `docker load` tar，远端支持 SFTP 上传校验与非回环内网代理 SSH 拨号回退）；构建期 `RUN` 代理采用 `cmd.Env` + 键名形式 `--build-arg`（密码绝不进入 `argv` 与远端 `sudo` 命令行），配合任务级多形态脱敏器擦除密码原文、URL 编码及 `Basic` Base64，并补齐 `proxy_pull_test.go`、`imagebuild_test.go`、`store_test.go` 与 `tests/core-stdio.test.mjs` 测试。
+3. **升级「镜像打包」工作区网络代理与镜像加速配置体验**
+   - 在 `apps/desktop/src/renderer/widgets/image-meta.ts`、`image-spec-form.tsx`、`image-workspace.tsx`、`image-tasks-panel.tsx` 与 `widgets.css` 新增「网络代理与镜像加速」子卡片，支持「不使用代理 / 复用系统设置代理 / 自定义代理」切换、系统代理状态实时回显与手动刷新、可选镜像加速前缀、防抖预览草稿安全清理、切换源码/类型与加载方案自动保留代理配置，以及确认弹窗和任务详情的脱敏摘要与 `pulling`（经代理拉取基础镜像）阶段展示。
+   - 一次性代理密码仅存于前端局部状态，提交、切换模式或加载方案即刻清空，并在前端错误展示层同步擦除敏感口令；同步在 `apps/desktop/src/renderer/widgets/image-workspace.test.tsx` 补齐组件交互与凭据隔离测试。
+4. **同步升级版本号至 `0.1.16`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 版本号为 `0.1.16`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.15（2026-12-15）
 
 ### 变更内容：将终端升级为独立功能，支持同时打开多台服务器终端与分屏协作

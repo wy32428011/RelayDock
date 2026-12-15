@@ -8,7 +8,7 @@ import { test } from 'vitest';
 import { MAX_FRAME, VERSION } from '@relaydock/protocol';
 import { BridgeError, coreFault } from './faults';
 import { parseMacPlistFilenames, parseUriList, parseUtf16PathBuffer } from './clipboard-files';
-import { FileGrants } from './file-grants';
+import { FileGrants, redactExport } from './file-grants';
 import { corePaths, rendererRequestAllowed, userDataPath } from './paths';
 import { FrameReader, encodeRequest } from './protocol';
 import type { CoreFrame } from './protocol';
@@ -252,6 +252,287 @@ test('image builder validation and FileGrants enforce token scope, reuse, and st
       ports: Array.from({ length: 33 }, (_, idx) => ({ containerPort: 8000 + idx })),
     },
   }), code('BAD_PARAMS'));
+}));
+
+test('image builder proxy, registryMirror, proxyPassword isolation, and fault mapping', () => fixture(async root => {
+  const jar = join(root, 'proxy-demo.jar');
+  const exportPath = join(root, 'proxy-out-arm64.tar.gz');
+  await writeFile(jar, 'jar-bytes');
+
+  const scope = {};
+  const grants = new FileGrants(() => 0);
+  const srcGrant = await grants.issue(scope, 'imageSourceFile', jar);
+  const outGrant = await grants.issue(scope, 'imageExport', exportPath);
+
+  const baseSpec = {
+    projectKind: 'java-jar' as const,
+    imageName: 'demo/app',
+    imageTag: '1.0.0',
+    targetArch: 'arm64' as const,
+    engineMode: 'local' as const,
+    archiveFormat: 'tar.gz' as const,
+  };
+
+  const validProxies = [
+    { mode: 'none' as const },
+    { mode: 'system' as const },
+    { mode: 'system' as const, noProxy: 'localhost,127.0.0.1,.corp.local' },
+    { mode: 'custom' as const, httpProxy: '', httpsProxy: '', noProxy: '' },
+    { mode: 'custom' as const, httpProxy: 'http://127.0.0.1:7890' },
+    { mode: 'custom' as const, httpProxy: 'http://127.0.0.1:7890/' },
+    {
+      mode: 'custom' as const,
+      httpProxy: 'http://alice@proxy.corp.local:8080',
+      httpsProxy: 'https://alice@proxy.corp.local:8443',
+      noProxy: 'localhost, 127.0.0.1, .corp.local, 10.0.0.0/8, [::1], *.internal:8080',
+    },
+    {
+      mode: 'custom' as const,
+      httpProxy: 'socks5://127.0.0.1:1080',
+      httpsProxy: 'socks5h://bob@[::1]:1080',
+    },
+    { mode: 'custom' as const, httpProxy: undefined, httpsProxy: undefined, noProxy: undefined },
+  ];
+
+  const validMirrors = [
+    '',
+    'docker.m.daocloud.io',
+    'docker.m.daocloud.io/',
+    'harbor.local:5000',
+    'harbor.local/dockerhub',
+    'harbor.local:5000/dockerhub/proxy',
+    'https://docker.m.daocloud.io',
+    'https://harbor.local:8443/dockerhub/',
+    'https://[::1]:5000/mirror',
+  ];
+
+  for (const proxy of validProxies) {
+    const specWithProxy = { ...baseSpec, proxy, registryMirror: 'docker.m.daocloud.io' };
+    assert.doesNotThrow(() => validate('image.preview', { spec: specWithProxy }));
+    assert.doesNotThrow(() => validate('image.build', {
+      requestKey: 'req-proxy-ok',
+      spec: specWithProxy,
+      sourceToken: srcGrant.token,
+      outputToken: outGrant.token,
+      confirmed: true,
+    }));
+    assert.doesNotThrow(() => validate('image.profile.save', {
+      id: '',
+      name: '代理方案',
+      description: '',
+      lastSourceName: 'proxy-demo.jar',
+      spec: specWithProxy,
+    }));
+  }
+
+  for (const registryMirror of validMirrors) {
+    const specWithMirror = { ...baseSpec, registryMirror };
+    assert.doesNotThrow(() => validate('image.preview', { spec: specWithMirror }), `expected mirror ${registryMirror} to pass preview`);
+    assert.doesNotThrow(() => validate('image.build', {
+      requestKey: 'req-mirror-ok',
+      spec: specWithMirror,
+      sourceToken: srcGrant.token,
+      outputToken: outGrant.token,
+      confirmed: true,
+    }), `expected mirror ${registryMirror} to pass build`);
+    assert.doesNotThrow(() => validate('image.profile.save', {
+      id: '',
+      name: '加速源方案',
+      description: '',
+      lastSourceName: 'proxy-demo.jar',
+      spec: specWithMirror,
+    }), `expected mirror ${registryMirror} to pass profile.save`);
+  }
+
+  // Top-level write-only proxyPassword is accepted on image.build and preserved intact through FileGrants translation.
+  const customProxySpec = {
+    ...baseSpec,
+    proxy: {
+      mode: 'custom' as const,
+      httpProxy: 'http://alice@proxy.corp.local:8080',
+      noProxy: 'localhost,127.0.0.1',
+    },
+    registryMirror: 'https://harbor.local:8443/dockerhub',
+  };
+  const buildWithPassword = {
+    requestKey: 'req-proxy-pw',
+    spec: customProxySpec,
+    sourceToken: srcGrant.token,
+    outputToken: outGrant.token,
+    confirmed: true,
+    proxyPassword: 'synthetic-proxy-password!@#',
+  };
+  assert.doesNotThrow(() => validate('image.build', buildWithPassword));
+  assert.doesNotThrow(() => validate('image.build', { ...buildWithPassword, proxyPassword: undefined }));
+  assert.doesNotThrow(() => validate('image.build', { ...buildWithPassword, proxyPassword: '' }));
+  assert.doesNotThrow(() => validate('image.build', { ...buildWithPassword, proxyPassword: 'p'.repeat(4096) }));
+  assert.deepEqual(
+    await grants.translate('image.build', buildWithPassword, scope),
+    {
+      requestKey: 'req-proxy-pw',
+      spec: customProxySpec,
+      sourceToken: jar,
+      outputToken: exportPath,
+      confirmed: true,
+      proxyPassword: 'synthetic-proxy-password!@#',
+    },
+  );
+
+  // Strict secret isolation: reject proxyPassword inside spec, spec.proxy, image.preview, or image.profile.save.
+  assert.throws(() => validate('image.preview', { spec: { ...baseSpec, proxyPassword: 'secret' } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.preview', { spec: baseSpec, proxyPassword: 'secret' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.preview', {
+    spec: { ...baseSpec, proxy: { mode: 'custom', httpProxy: 'http://alice@proxy.local:8080', proxyPassword: 'secret' } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.build', {
+    requestKey: 'req-bad-1',
+    spec: { ...baseSpec, proxyPassword: 'secret' },
+    sourceToken: srcGrant.token,
+    outputToken: outGrant.token,
+    confirmed: true,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.build', {
+    requestKey: 'req-bad-2',
+    spec: { ...baseSpec, proxy: { mode: 'custom', httpProxy: 'http://alice@proxy.local:8080', proxyPassword: 'secret' } },
+    sourceToken: srcGrant.token,
+    outputToken: outGrant.token,
+    confirmed: true,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.profile.save', {
+    id: '',
+    name: '禁止存密',
+    description: '',
+    lastSourceName: 'proxy-demo.jar',
+    spec: baseSpec,
+    proxyPassword: 'secret',
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.profile.save', {
+    id: '',
+    name: '禁止存密',
+    description: '',
+    lastSourceName: 'proxy-demo.jar',
+    spec: { ...baseSpec, proxy: { mode: 'custom', proxyPassword: 'secret' } },
+  }), code('BAD_PARAMS'));
+
+  // Reject overlong or control-character top-level proxyPassword.
+  assert.throws(() => validate('image.build', { ...buildWithPassword, proxyPassword: 'p'.repeat(4097) }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.build', { ...buildWithPassword, proxyPassword: 'bad\npass' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('image.build', { ...buildWithPassword, proxyPassword: 123 }), code('BAD_PARAMS'));
+
+  // Reject unknown proxy mode, missing mode, unknown fields, and non-object proxy.
+  for (const badProxy of [
+    null,
+    {},
+    { mode: 'auto' },
+    { mode: 'custom', extra: true },
+    { mode: 'none', httpProxy: 'http://u:p@host:8080' },
+  ]) {
+    assert.throws(() => validate('image.preview', { spec: { ...baseSpec, proxy: badProxy } }), code('BAD_PARAMS'));
+  }
+
+  // Reject embedded passwords, unsupported schemes, paths/queries/fragments, control chars, and malformed proxy URLs.
+  for (const badUrl of [
+    'http://u:p@host:8080',
+    'https://u:p@host:8443',
+    'socks5://u:p@host:1080',
+    'socks5h://u:p@host:1080',
+    'http://u:@host:8080',
+    'http://:p@host:8080',
+    'http://@host:8080',
+    'http://a@b@host:8080',
+    'ftp://host:21',
+    'proxy.local:8080',
+    'http://host:8080/path',
+    'http://host:8080?x=1',
+    'http://host:8080#frag',
+    'http://host:8080\\a',
+    'http://host:8080\nENV X=1',
+    'http://host:8080\r\n',
+    'http://host name:8080',
+    'http://host:0',
+    'http://host:70000',
+    'http://host:',
+    'socks5://proxy;rm:1080',
+    'http://',
+    `http://${'a'.repeat(2050)}:8080`,
+  ]) {
+    assert.throws(
+      () => validate('image.preview', { spec: { ...baseSpec, proxy: { mode: 'custom', httpProxy: badUrl } } }),
+      code('BAD_PARAMS'),
+      `expected httpProxy ${JSON.stringify(badUrl)} to fail`,
+    );
+    assert.throws(
+      () => validate('image.preview', { spec: { ...baseSpec, proxy: { mode: 'custom', httpsProxy: badUrl } } }),
+      code('BAD_PARAMS'),
+      `expected httpsProxy ${JSON.stringify(badUrl)} to fail`,
+    );
+  }
+
+  // Reject control chars, newlines, shell metacharacters, and overlong noProxy.
+  for (const badNoProxy of [
+    'localhost\nEVIL=1',
+    'localhost\r\n127.0.0.1',
+    'localhost;rm -rf /',
+    'localhost$(whoami)',
+    'localhost`id`',
+    'localhost|cat',
+    'localhost&evil',
+    'localhost>out',
+    'localhost"quoted"',
+    "localhost'quoted'",
+    'a'.repeat(2049),
+  ]) {
+    assert.throws(
+      () => validate('image.preview', { spec: { ...baseSpec, proxy: { mode: 'custom', noProxy: badNoProxy } } }),
+      code('BAD_PARAMS'),
+      `expected noProxy ${JSON.stringify(badNoProxy)} to fail`,
+    );
+  }
+
+  // Reject http://, credentials, whitespace, control chars, query/fragment, traversal, and malformed registryMirror.
+  for (const badMirror of [
+    'http://docker.m.daocloud.io',
+    'HTTP://docker.m.daocloud.io',
+    'ftp://docker.m.daocloud.io',
+    'http:docker.m.daocloud.io',
+    'user@harbor.local',
+    'https://user:pass@harbor.local',
+    'harbor.local?x=1',
+    'harbor.local#frag',
+    'harbor.local\\a',
+    ' harbor.local',
+    'harbor.local bad',
+    'harbor.local\nFROM evil',
+    'harbor.local/a/../b',
+    'harbor.local/a//b',
+    'docker.m.daocloud.io//',
+    'https://',
+    'https:///prefix',
+    '/prefix',
+    'harbor.local:0',
+    'harbor.local:70000',
+    'harbor.local:',
+    'harbor.local/a;rm',
+    `https://${'a'.repeat(510)}.local`,
+  ]) {
+    assert.throws(
+      () => validate('image.preview', { spec: { ...baseSpec, registryMirror: badMirror } }),
+      code('BAD_PARAMS'),
+      `expected registryMirror ${JSON.stringify(badMirror)} to fail`,
+    );
+  }
+
+  // Verify export fallback redacts proxy credentials and new fault codes map to static Chinese messages.
+  assert.equal(
+    redactExport('Proxy-Authorization: Basic dXNlcjpwYXNz\nsocks5h://bob:s3cr3t@127.0.0.1:1080\nproxyPassword="abc"'),
+    'Proxy-Authorization: Basic [已脱敏]\nsocks5h://[已脱敏]@127.0.0.1:1080\nproxyPassword=[已脱敏]',
+  );
+  for (const faultCode of ['IMAGE_PROXY_INVALID', 'IMAGE_PROXY_UNAVAILABLE', 'IMAGE_MIRROR_INVALID', 'IMAGE_BASE_PULL_FAILED']) {
+    const mapped = coreFault({ code: faultCode, message: 'raw secret detail should never leak', retryable: false }).fault;
+    assert.equal(mapped.code, faultCode);
+    assert.ok(!mapped.message.includes('raw secret'));
+    assert.notEqual(mapped.message, '镜像打包或分发操作未完成，请检查输入参数、构建环境与任务日志。');
+  }
 }));
 
 test('remote offline resources validation and resourceArchive grants enforce strict parameter shapes', () => fixture(async root => {

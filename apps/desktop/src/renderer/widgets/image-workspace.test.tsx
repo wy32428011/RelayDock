@@ -2,12 +2,15 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   Bridge, CoreEvent, Host, ImageBuildPreview, ImageBuildProfile,
-  ImageBuildSpec, ImageSourceInspection, ImageTask, Methods,
+  ImageBuildSpec, ImageSourceInspection, ImageTask, Methods, Settings,
 } from '@relaydock/protocol';
 import { WorkspacePane } from './index';
 import {
-  applyKindDefaults, defaultSpec, formatPortMappingsSummary,
-  normalizeSpecPorts, validatePortMappings,
+  applyKindDefaults, defaultSpec, formatPortMappingsSummary, formatProxySummary,
+  formatRegistryMirrorSummary, normalizeSpecPorts, proxyUrlHasUsername,
+  redactSecretText, sanitizeImageSpec, stageText, validateImageNetwork,
+  validateImageNoProxy, validateImageProxyUrl, validateImageRegistryMirror,
+  validatePortMappings,
 } from './image-meta';
 
 const armHost: Host = {
@@ -451,5 +454,474 @@ describe('镜像打包工作区（ImageWorkspace）', () => {
       { hostPort: 8080, containerPort: 8080, protocol: 'tcp' },
       { hostPort: 19090, containerPort: 9090, protocol: 'tcp' },
     ])).toBe('8080→8080/tcp, 19090→9090/tcp');
+  });
+
+  it('支持切换系统代理模式并调用 settings.get 回显已配置与未配置状态', async () => {
+    let settingsResponse: Settings = {
+      theme: 'dark',
+      connectionTimeoutSeconds: 15,
+      retryCount: 2,
+      retryIntervalSeconds: 2,
+      maxConcurrentHosts: 4,
+      repositoryUrl: '',
+      updateCheckUrl: '',
+      proxyUrl: 'https://ops@corp-proxy.local:8443',
+      cacheLimitMiB: 2048,
+      proxyPasswordSet: true,
+    };
+    const buildRequests: unknown[] = [];
+    const builtTask: ImageTask = {
+      id: 'img-task-sysproxy',
+      kind: 'build',
+      state: 'succeeded',
+      stage: 'succeeded',
+      percent: 100,
+      message: '完成',
+      createdAt: '2026-12-09T06:00:00Z',
+      updatedAt: '2026-12-09T06:01:00Z',
+      seq: 2,
+      imageRef: 'orders-service:1.0.0',
+      targetArch: 'arm64',
+      engineMode: 'local',
+      spec: { ...jarInspection.suggestedSpec, proxy: { mode: 'system' } },
+    };
+    const { api, call } = createFixture({
+      'image.engine.probe': () => ({
+        available: true, mode: 'local', buildxAvailable: true, supportedPlatforms: ['linux/amd64', 'linux/arm64'], message: '就绪',
+      }),
+      'image.profile.list': () => [] as ImageBuildProfile[],
+      'image.task.list': () => [],
+      'settings.get': () => settingsResponse,
+      'dialog.pick': params => {
+        const { purpose } = params as { purpose: string };
+        if (purpose === 'imageSourceFile') return { token: 'I'.repeat(43), name: 'orders-service.jar' };
+        if (purpose === 'imageExport') return { token: 'J'.repeat(43), name: 'orders-service-1.0.0-arm64.tar.gz' };
+        return null;
+      },
+      'image.inspect': () => jarInspection,
+      'image.preview': () => samplePreview,
+      'image.build': params => {
+        buildRequests.push(params);
+        return { taskId: builtTask.id };
+      },
+      'image.task.get': () => ({ task: builtTask, logs: [] }),
+    });
+
+    render(<WorkspacePane api={api} pane="images" hosts={[armHost]} catalog={[]} tasks={[]} onTheme={() => undefined} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '选择应用文件' }));
+    await waitFor(() => expect(screen.getByLabelText('来源识别结果')).toBeTruthy());
+
+    // Default mode is none: settings.get should not be called yet.
+    expect(call).not.toHaveBeenCalledWith('settings.get', expect.anything());
+
+    // Switch to system proxy mode -> configured state.
+    fireEvent.change(screen.getByLabelText('代理模式'), { target: { value: 'system' } });
+    await waitFor(() => expect(call).toHaveBeenCalledWith('settings.get', {}));
+    const statusBox = await screen.findByLabelText('系统代理状态');
+    expect(statusBox.textContent).toContain('https://ops@corp-proxy.local:8443');
+    expect(statusBox.textContent).toContain('已设置系统代理密码');
+
+    const buildButton = screen.getByRole('button', { name: '选择导出位置并打包' }) as HTMLButtonElement;
+    expect(buildButton.disabled).toBe(false);
+
+    // Simulate unconfigured system proxy after refreshing settings.
+    settingsResponse = { ...settingsResponse, proxyUrl: '', proxyPasswordSet: false };
+    fireEvent.click(screen.getByRole('button', { name: '刷新系统代理' }));
+    await waitFor(() => expect(screen.getByText(/尚未配置全局代理地址/)).toBeTruthy());
+    expect((screen.getByRole('button', { name: '选择导出位置并打包' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Restore configured system proxy and confirm build summary + payload.
+    settingsResponse = { ...settingsResponse, proxyUrl: 'https://ops@corp-proxy.local:8443', proxyPasswordSet: true };
+    fireEvent.click(screen.getByRole('button', { name: '刷新系统代理' }));
+    await waitFor(() => expect(screen.getByLabelText('系统代理状态')).toBeTruthy());
+    await waitFor(() => expect((screen.getByRole('button', { name: '选择导出位置并打包' }) as HTMLButtonElement).disabled).toBe(false));
+
+    fireEvent.click(screen.getByRole('button', { name: '选择导出位置并打包' }));
+    const confirmDialog = await screen.findByRole('dialog');
+    expect(confirmDialog.textContent).toContain('复用系统设置代理（https://ops@corp-proxy.local:8443 · 已配置系统代理密码）');
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认开始打包' }));
+
+    await waitFor(() => expect(buildRequests.length).toBe(1));
+    const req = buildRequests[0] as Record<string, unknown>;
+    expect(req.proxyPassword).toBeUndefined();
+    expect((req.spec as ImageBuildSpec).proxy).toEqual({ mode: 'system' });
+  });
+
+  it('拦截自定义代理嵌入密码、非法镜像加速源与密码缺少用户名，并保障草稿不触发 preview BAD_PARAMS', async () => {
+    const previewPayloads: Array<{ spec: ImageBuildSpec }> = [];
+    const { api } = createFixture({
+      'image.engine.probe': () => ({
+        available: true, mode: 'local', buildxAvailable: true, supportedPlatforms: ['linux/amd64', 'linux/arm64'], message: '就绪',
+      }),
+      'image.profile.list': () => [] as ImageBuildProfile[],
+      'image.task.list': () => [],
+      'dialog.pick': params => {
+        const { purpose } = params as { purpose: string };
+        if (purpose === 'imageSourceFile') return { token: 'K'.repeat(43), name: 'orders-service.jar' };
+        return null;
+      },
+      'image.inspect': () => jarInspection,
+      'image.preview': params => {
+        const payload = params as { spec: ImageBuildSpec };
+        previewPayloads.push(payload);
+        return {
+          ...samplePreview,
+          dockerfile: payload.spec.registryMirror
+            ? `FROM ${payload.spec.registryMirror}/library/eclipse-temurin:17-jre\n`
+            : samplePreview.dockerfile,
+        };
+      },
+    });
+
+    render(<WorkspacePane api={api} pane="images" hosts={[armHost]} catalog={[]} tasks={[]} onTheme={() => undefined} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '选择应用文件' }));
+    await waitFor(() => expect(screen.getByLabelText('来源识别结果')).toBeTruthy());
+    await waitFor(() => expect(screen.getByLabelText('Dockerfile 预览')).toBeTruthy());
+
+    // Switch to custom mode without filling proxy URL -> blocks build.
+    fireEvent.change(screen.getByLabelText('代理模式'), { target: { value: 'custom' } });
+    expect(screen.getByText(/请至少填写「代理地址」或「HTTPS 代理」/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: '选择导出位置并打包' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Embedded password in proxy URL -> inline error, blocks build, and omitted from image.preview.
+    const proxyInput = screen.getByLabelText('代理地址');
+    fireEvent.change(proxyInput, { target: { value: 'http://user:secret123@proxy.corp:8080' } });
+    expect(screen.getByText(/禁止在代理地址中直接嵌入密码/)).toBeTruthy();
+    expect(proxyInput.getAttribute('aria-invalid')).toBe('true');
+    expect((screen.getByRole('button', { name: '选择导出位置并打包' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Invalid registryMirror (http://) -> inline error and omitted from image.preview.
+    const mirrorInput = screen.getByLabelText('镜像加速前缀（可选）');
+    fireEvent.change(mirrorInput, { target: { value: 'http://insecure.mirror.local' } });
+    expect(screen.getByText(/镜像加速前缀不支持 http:\/\//)).toBeTruthy();
+    expect(mirrorInput.getAttribute('aria-invalid')).toBe('true');
+
+    // Fix mirror with leading/trailing spaces -> trimmed and reflected in Dockerfile preview!
+    fireEvent.change(mirrorInput, { target: { value: '  docker.m.daocloud.io  ' } });
+    await waitFor(() => expect(screen.getByLabelText('Dockerfile 预览').textContent).toContain('docker.m.daocloud.io/library/eclipse-temurin:17-jre'));
+    // Verify none of the preview calls ever carried the embedded-password URL or insecure http:// mirror.
+    for (const callPayload of previewPayloads) {
+      expect(callPayload.spec.proxy?.httpProxy ?? '').not.toContain('secret123');
+      expect(callPayload.spec.registryMirror ?? '').not.toContain('http://');
+      expect(Object.hasOwn(callPayload, 'proxyPassword')).toBe(false);
+      expect(Object.hasOwn(callPayload.spec, 'proxyPassword')).toBe(false);
+    }
+
+    // Valid proxy without username@ + filled one-time password -> inline pairing error, blocks build.
+    fireEvent.change(proxyInput, { target: { value: 'http://127.0.0.1:7890' } });
+    const pwdInput = screen.getByLabelText('代理密码（仅本次打包有效，可选）');
+    fireEvent.change(pwdInput, { target: { value: 'OneTimePwd!99' } });
+    expect(screen.getByText(/代理地址未包含用户名/)).toBeTruthy();
+    expect(pwdInput.getAttribute('aria-invalid')).toBe('true');
+    expect((screen.getByRole('button', { name: '选择导出位置并打包' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Add username@ -> pairing becomes valid and build button unlocks.
+    fireEvent.change(proxyInput, { target: { value: 'http://alice@proxy.corp:8080' } });
+    await waitFor(() => expect((screen.getByRole('button', { name: '选择导出位置并打包' }) as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it('严格隔离代理密码：preview 与 profile.save 绝不携带密码，build 仅顶层发送，确认弹窗与错误文案均脱敏且提交后清空', async () => {
+    const rawSecret = 'MyTopSecret#2026!';
+    const previewCalls: unknown[] = [];
+    const profileSaveCalls: unknown[] = [];
+    const buildCalls: unknown[] = [];
+    let failBuild = true;
+    const { api } = createFixture({
+      'image.engine.probe': () => ({
+        available: true, mode: 'local', buildxAvailable: true, supportedPlatforms: ['linux/amd64', 'linux/arm64'], message: '就绪',
+      }),
+      'image.profile.list': () => [] as ImageBuildProfile[],
+      'image.profile.save': params => {
+        profileSaveCalls.push(params);
+        return { ...(params as ImageBuildProfile), id: 'prof-proxy-1' };
+      },
+      'image.task.list': () => [],
+      'dialog.pick': params => {
+        const { purpose } = params as { purpose: string };
+        if (purpose === 'imageSourceFile') return { token: 'L'.repeat(43), name: 'orders-service.jar' };
+        if (purpose === 'imageExport') return { token: 'M'.repeat(43), name: 'orders-service-1.0.0-arm64.tar.gz' };
+        return null;
+      },
+      'image.inspect': () => jarInspection,
+      'image.preview': params => {
+        previewCalls.push(params);
+        return samplePreview;
+      },
+      'image.build': params => {
+        buildCalls.push(params);
+        if (failBuild) {
+          throw new Error(`代理认证失败：${rawSecret} / ${encodeURIComponent(rawSecret)}`);
+        }
+        return { taskId: 'task-proxy-ok' };
+      },
+      'image.task.get': () => ({
+        task: {
+          id: 'task-proxy-ok', kind: 'build', state: 'running', stage: 'pulling', percent: 20,
+          message: '正在拉取基础镜像', createdAt: '2026-12-09T06:00:00Z', updatedAt: '2026-12-09T06:00:05Z',
+          seq: 2, imageRef: 'orders-service:1.0.0', targetArch: 'arm64', engineMode: 'local',
+        },
+        logs: [],
+      }),
+    });
+
+    render(<WorkspacePane api={api} pane="images" hosts={[armHost]} catalog={[]} tasks={[]} onTheme={() => undefined} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '选择应用文件' }));
+    await waitFor(() => expect(screen.getByLabelText('来源识别结果')).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText('代理模式'), { target: { value: 'custom' } });
+    fireEvent.change(screen.getByLabelText('代理地址'), { target: { value: 'http://alice@proxy.corp:8080' } });
+    fireEvent.change(screen.getByLabelText('绕过代理（NO_PROXY，可选）'), { target: { value: 'localhost,.internal' } });
+    fireEvent.change(screen.getByLabelText('镜像加速前缀（可选）'), { target: { value: 'harbor.local/dockerhub' } });
+    const pwdInput = screen.getByLabelText('代理密码（仅本次打包有效，可选）') as HTMLInputElement;
+    fireEvent.change(pwdInput, { target: { value: rawSecret } });
+
+    // Save profile -> saves proxy & registryMirror, NEVER proxyPassword.
+    fireEvent.click(screen.getByRole('button', { name: '保存为方案' }));
+    fireEvent.change(screen.getByPlaceholderText(/订单服务 ARM64/), { target: { value: '内网代理方案' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认保存方案' }));
+    await waitFor(() => expect(profileSaveCalls.length).toBe(1));
+    expect(JSON.stringify(profileSaveCalls[0])).not.toContain(rawSecret);
+    expect(JSON.stringify(profileSaveCalls[0])).not.toContain('proxyPassword');
+    expect((profileSaveCalls[0] as ImageBuildProfile).spec.proxy).toEqual({
+      mode: 'custom',
+      httpProxy: 'http://alice@proxy.corp:8080',
+      noProxy: 'localhost,.internal',
+    });
+    expect((profileSaveCalls[0] as ImageBuildProfile).spec.registryMirror).toBe('harbor.local/dockerhub');
+
+    // Wait for debounced preview and assert password never appears in any preview call.
+    await waitFor(() => expect(previewCalls.some(c => JSON.stringify(c).includes('harbor.local/dockerhub'))).toBe(true));
+    for (const p of previewCalls) {
+      expect(JSON.stringify(p)).not.toContain(rawSecret);
+      expect(JSON.stringify(p)).not.toContain('proxyPassword');
+    }
+
+    // Open build confirmation dialog -> redacted summary, never raw password.
+    fireEvent.click(screen.getByRole('button', { name: '选择导出位置并打包' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.textContent).toContain('http://alice@proxy.corp:8080');
+    expect(dialog.textContent).toContain('已填写一次性密码');
+    expect(dialog.textContent).toContain('harbor.local/dockerhub');
+    expect(dialog.textContent).not.toContain(rawSecret);
+
+    // Submit build (1st attempt rejects with secret in error) -> payload sends proxyPassword ONLY at top level,
+    // input clears immediately, and error alert redacts both raw and URL-encoded secret!
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认开始打包' }));
+    await waitFor(() => expect(buildCalls.length).toBe(1));
+    const buildPayload = buildCalls[0] as { spec: Record<string, unknown>; proxyPassword?: string };
+    expect(buildPayload.proxyPassword).toBe(rawSecret);
+    expect(Object.hasOwn(buildPayload.spec, 'proxyPassword')).toBe(false);
+    expect(JSON.stringify(buildPayload.spec)).not.toContain(rawSecret);
+    expect(pwdInput.value).toBe('');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('[已脱敏]');
+    expect(alert.textContent).not.toContain(rawSecret);
+    expect(alert.textContent).not.toContain(encodeURIComponent(rawSecret));
+
+    // 2nd attempt succeeds without password (since input was cleared).
+    failBuild = false;
+    fireEvent.click(screen.getByRole('button', { name: '选择导出位置并打包' }));
+    const dialog2 = await screen.findByRole('dialog');
+    expect(dialog2.textContent).not.toContain('已填写一次性密码');
+    fireEvent.click(within(dialog2).getByRole('button', { name: '确认开始打包' }));
+    await waitFor(() => expect(buildCalls.length).toBe(2));
+    expect((buildCalls[1] as Record<string, unknown>).proxyPassword).toBeUndefined();
+  });
+
+  it('切换源码、切换应用类型保留代理与镜像加速，载入已保存方案恢复代理配置并清空一次性密码', async () => {
+    const savedProfile: ImageBuildProfile = {
+      id: 'prof-custom-proxy',
+      name: '带代理的 Go 方案',
+      description: '公司代理 + 加速源',
+      lastSourceName: 'go-app',
+      spec: {
+        projectKind: 'go-source',
+        imageName: 'go-api',
+        imageTag: '2.0.0',
+        targetArch: 'arm64',
+        engineMode: 'local',
+        archiveFormat: 'tar.gz',
+        baseImage: 'alpine:3.20',
+        builderImage: 'golang:1.24-alpine',
+        port: 8080,
+        proxy: {
+          mode: 'custom',
+          httpProxy: 'socks5://corp@10.1.2.3:1080',
+          noProxy: 'localhost,.corp.local',
+        },
+        registryMirror: 'docker.m.daocloud.io',
+      },
+      updatedAt: '2026-12-10T08:00:00Z',
+    };
+    const { api } = createFixture({
+      'image.engine.probe': () => ({
+        available: true, mode: 'local', buildxAvailable: true, supportedPlatforms: ['linux/amd64', 'linux/arm64'], message: '就绪',
+      }),
+      'image.profile.list': () => [savedProfile],
+      'image.task.list': () => [],
+      'dialog.pick': params => {
+        const { purpose } = params as { purpose: string };
+        if (purpose === 'imageSourceFile') return { token: 'N'.repeat(43), name: 'orders-service.jar' };
+        return null;
+      },
+      'image.inspect': () => jarInspection,
+      'image.preview': () => samplePreview,
+    });
+
+    render(<WorkspacePane api={api} pane="images" hosts={[armHost]} catalog={[]} tasks={[]} onTheme={() => undefined} />);
+
+    // Configure proxy, password, and mirror before picking source & switching kind.
+    fireEvent.change(screen.getByLabelText('代理模式'), { target: { value: 'custom' } });
+    fireEvent.change(screen.getByLabelText('代理地址'), { target: { value: 'http://bob@proxy.local:7890' } });
+    fireEvent.change(screen.getByLabelText('镜像加速前缀（可选）'), { target: { value: 'harbor.local/hub' } });
+    fireEvent.change(screen.getByLabelText('代理密码（仅本次打包有效，可选）'), { target: { value: 'TempPass123' } });
+
+    // Pick source -> preserves proxy & registryMirror.
+    fireEvent.click(screen.getByRole('button', { name: '选择应用文件' }));
+    await waitFor(() => expect(screen.getByLabelText('来源识别结果')).toBeTruthy());
+    expect((screen.getByLabelText('代理模式') as HTMLSelectElement).value).toBe('custom');
+    expect((screen.getByLabelText('代理地址') as HTMLInputElement).value).toBe('http://bob@proxy.local:7890');
+    expect((screen.getByLabelText('镜像加速前缀（可选）') as HTMLInputElement).value).toBe('harbor.local/hub');
+
+    // Switch project kind -> preserves proxy & registryMirror.
+    fireEvent.change(screen.getByLabelText('项目类型'), { target: { value: 'node-backend' } });
+    expect((screen.getByLabelText('代理模式') as HTMLSelectElement).value).toBe('custom');
+    expect((screen.getByLabelText('代理地址') as HTMLInputElement).value).toBe('http://bob@proxy.local:7890');
+    expect((screen.getByLabelText('镜像加速前缀（可选）') as HTMLInputElement).value).toBe('harbor.local/hub');
+
+    // Load saved profile -> restores profile's proxy & mirror AND resets one-time password to empty.
+    fireEvent.click(screen.getByRole('tab', { name: /已保存方案/ }));
+    await waitFor(() => expect(screen.getByText('带代理的 Go 方案')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '载入参数' }));
+
+    await waitFor(() => expect((screen.getByLabelText('代理地址') as HTMLInputElement).value).toBe('socks5://corp@10.1.2.3:1080'));
+    expect((screen.getByLabelText('绕过代理（NO_PROXY，可选）') as HTMLInputElement).value).toBe('localhost,.corp.local');
+    expect((screen.getByLabelText('镜像加速前缀（可选）') as HTMLInputElement).value).toBe('docker.m.daocloud.io');
+    expect((screen.getByLabelText('代理密码（仅本次打包有效，可选）') as HTMLInputElement).value).toBe('');
+  });
+
+  it('任务详情面板正确渲染 pulling 阶段标签与脱敏后的代理/镜像加速源摘要', async () => {
+    const pullingTask: ImageTask = {
+      id: 'img-task-pulling',
+      kind: 'build',
+      state: 'running',
+      stage: 'pulling',
+      percent: 25,
+      message: '正在经代理拉取 eclipse-temurin:17-jre（linux/arm64）',
+      createdAt: '2026-12-10T09:00:00Z',
+      updatedAt: '2026-12-10T09:00:10Z',
+      seq: 4,
+      imageRef: 'orders-service:1.0.0',
+      targetArch: 'arm64',
+      engineMode: 'local',
+      spec: {
+        ...jarInspection.suggestedSpec,
+        proxy: {
+          mode: 'custom',
+          httpProxy: 'http://ops@proxy.corp:8080',
+          noProxy: 'localhost,.internal',
+        },
+        registryMirror: 'docker.m.daocloud.io',
+      },
+    };
+    const { api } = createFixture({
+      'image.engine.probe': () => ({
+        available: true, mode: 'local', buildxAvailable: true, supportedPlatforms: ['linux/amd64', 'linux/arm64'], message: '就绪',
+      }),
+      'image.profile.list': () => [] as ImageBuildProfile[],
+      'image.task.list': () => [pullingTask],
+      'image.task.get': () => ({
+        task: pullingTask,
+        logs: [{ seq: 3, text: '[pull] 通过代理拉取基础镜像 linux/arm64', at: '2026-12-10T09:00:08Z' }],
+      }),
+      'image.preview': () => samplePreview,
+    });
+
+    render(<WorkspacePane api={api} pane="images" hosts={[armHost]} catalog={[]} tasks={[]} onTheme={() => undefined} />);
+
+    fireEvent.click(screen.getByRole('tab', { name: /任务与分发/ }));
+    await waitFor(() => expect(screen.getByText('orders-service:1.0.0')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '日志' }));
+
+    await waitFor(() => expect(screen.getByText(/经代理拉取基础镜像/)).toBeTruthy());
+    expect(screen.getByText(/自定义代理（http:\/\/ops@proxy\.corp:8080 · 绕过: localhost,\.internal）/)).toBeTruthy();
+    expect(screen.getByText('docker.m.daocloud.io')).toBeTruthy();
+  });
+
+  it('image-meta 代理与加速源校验、清理、脱敏与摘要纯函数覆盖边界用例', () => {
+    expect(stageText('pulling')).toBe('经代理拉取基础镜像');
+
+    const withProxy: ImageBuildSpec = {
+      ...defaultSpec(),
+      proxy: { mode: 'custom', httpProxy: 'http://127.0.0.1:7890', noProxy: 'localhost' },
+      registryMirror: 'docker.m.daocloud.io',
+    };
+    const switched = applyKindDefaults(withProxy, 'go-source');
+    expect(switched.proxy).toEqual(withProxy.proxy);
+    expect(switched.registryMirror).toBe('docker.m.daocloud.io');
+
+    // Proxy URL validation
+    expect(validateImageProxyUrl('')).toBe('');
+    expect(validateImageProxyUrl('http://127.0.0.1:7890')).toBe('');
+    expect(validateImageProxyUrl('https://alice@proxy.corp:8443')).toBe('');
+    expect(validateImageProxyUrl('socks5://[::1]:1080')).toBe('');
+    expect(validateImageProxyUrl('socks5h://user@proxy.corp:1080/')).toBe('');
+    expect(validateImageProxyUrl('http://user:pass@proxy.corp:8080')).toContain('禁止在代理地址中直接嵌入密码');
+    expect(validateImageProxyUrl('http://user:@proxy.corp:8080')).toContain('禁止在代理地址中直接嵌入密码');
+    expect(validateImageProxyUrl('http://:pass@proxy.corp:8080')).toContain('禁止在代理地址中直接嵌入密码');
+    expect(validateImageProxyUrl('http://127.0.0.1:7890/path')).toContain('不能包含路径');
+    expect(validateImageProxyUrl('http://127.0.0.1:7890?a=1')).toContain('查询参数');
+    expect(validateImageProxyUrl('ftp://127.0.0.1:21')).toContain('不受支持');
+    expect(validateImageProxyUrl('http://127.0.0.1:70000')).toContain('端口无效');
+
+    // Username detection
+    expect(proxyUrlHasUsername('http://alice@proxy.corp:8080')).toBe(true);
+    expect(proxyUrlHasUsername('http://127.0.0.1:7890')).toBe(false);
+    expect(proxyUrlHasUsername('http://alice:secret@proxy.corp:8080')).toBe(false);
+
+    // NO_PROXY validation
+    expect(validateImageNoProxy('localhost,127.0.0.1,.internal,10.0.0.0/8,[::1]')).toBe('');
+    expect(validateImageNoProxy('localhost;rm -rf /')).toContain('不允许的特殊字符');
+    expect(validateImageNoProxy('localhost\n127.0.0.1')).toContain('控制字符');
+
+    // Registry mirror validation
+    expect(validateImageRegistryMirror('')).toBe('');
+    expect(validateImageRegistryMirror('docker.m.daocloud.io')).toBe('');
+    expect(validateImageRegistryMirror('  https://harbor.local:8443/dockerhub/  ')).toBe('');
+    expect(validateImageRegistryMirror('http://docker.m.daocloud.io')).toContain('不支持 http://');
+    expect(validateImageRegistryMirror('user@docker.m.daocloud.io')).toContain('凭据');
+    expect(validateImageRegistryMirror('harbor.local/../evil')).toContain('..');
+    expect(validateImageRegistryMirror('harbor.local/a?b=1')).toContain('查询参数');
+
+    // Sanitize for preview drops invalid drafts and strips password/whitespace
+    const dirtySpec = {
+      ...defaultSpec(),
+      proxy: { mode: 'custom' as const, httpProxy: 'http://user:secret@bad:8080', noProxy: '  localhost  ' },
+      registryMirror: '  docker.m.daocloud.io  ',
+      proxyPassword: 'leaked',
+    } as unknown as ImageBuildSpec;
+    const previewSafe = sanitizeImageSpec(dirtySpec, { dropInvalidNetwork: true });
+    expect(previewSafe.proxy).toEqual({ mode: 'custom', noProxy: 'localhost' });
+    expect(previewSafe.registryMirror).toBe('docker.m.daocloud.io');
+    expect(Object.hasOwn(previewSafe, 'proxyPassword')).toBe(false);
+
+    // Validation + summaries + redaction
+    const badNet = validateImageNetwork(
+      { ...defaultSpec(), proxy: { mode: 'custom', httpProxy: 'http://127.0.0.1:7890' } },
+      'secret!',
+    );
+    expect(badNet.proxyPasswordError).toContain('未包含用户名');
+    expect(badNet.buildError).toBeTruthy();
+
+    expect(formatProxySummary(undefined)).toBe('不使用代理（直连）');
+    expect(formatProxySummary({ mode: 'custom', httpProxy: 'http://user:leak@proxy:8080' }, { hasOneTimePassword: true }))
+      .toBe('自定义代理（http://user:[已脱敏]@proxy:8080 · 已填写一次性密码）');
+    expect(formatRegistryMirrorSummary('')).toBe('未配置（默认源）');
+    expect(formatRegistryMirrorSummary('docker.m.daocloud.io')).toBe('docker.m.daocloud.io');
+    expect(redactSecretText('err s#1 and s%231', ['s#1'])).toBe('err [已脱敏] and [已脱敏]');
   });
 });

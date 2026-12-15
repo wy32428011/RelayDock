@@ -102,6 +102,119 @@ const imageEnvList: Rule = (value, budget) => Array.isArray(value) && value.leng
 const imagePortMapping = shape({ containerPort: port }, { hostPort: port, protocol: oneOf(['tcp', 'udp']) });
 const imagePortList: Rule = (value, budget) => Array.isArray(value) && value.length <= 32 &&
   Array.from(value).every(entry => imagePortMapping(entry, budget));
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+const imageProxyProtocols = new Set(['http:', 'https:', 'socks5:', 'socks5h:']);
+const imageHostnameRe = /^(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]{0,253}[A-Za-z0-9])?)$/u;
+const imageNoProxyRe = /^[A-Za-z0-9.,:/*_[\] -]*$/u;
+const imageMirrorSegmentRe = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
+
+function isValidHostPort(hostPort: string): boolean {
+  if (!hostPort || hostPort.endsWith(':')) return false;
+  let host: string;
+  let portText = '';
+  if (hostPort.startsWith('[')) {
+    const match = /^\[([0-9a-fA-F:.]+)\](?::([1-9][0-9]{0,4}))?$/u.exec(hostPort);
+    if (!match) return false;
+    host = `[${match[1]}]`;
+    portText = match[2] ?? '';
+  } else {
+    const colonIndex = hostPort.indexOf(':');
+    if (colonIndex >= 0) {
+      if (hostPort.indexOf(':', colonIndex + 1) >= 0) return false;
+      host = hostPort.slice(0, colonIndex);
+      portText = hostPort.slice(colonIndex + 1);
+      if (!/^[1-9][0-9]{0,4}$/u.test(portText)) return false;
+    } else {
+      host = hostPort;
+    }
+  }
+  if (!host || host.includes('..') || !imageHostnameRe.test(host)) return false;
+  if (portText !== '') {
+    const portNum = Number(portText);
+    if (!Number.isSafeInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+  }
+  try {
+    const parsed = new URL(`https://${hostPort}`);
+    return parsed.protocol === 'https:' && parsed.username === '' && parsed.password === '' &&
+      parsed.hostname !== '' && parsed.pathname === '/' && parsed.search === '' && parsed.hash === '';
+  } catch {
+    return false;
+  }
+}
+
+const imageProxyUrl: Rule = (value, budget) => {
+  if (!str(2048)(value, budget) || typeof value !== 'string') return false;
+  if (hasControlChar(value)) return false;
+  const trimmed = value.trim();
+  if (trimmed === '') return true;
+  if (/\s/u.test(trimmed) || /[\\?#]/u.test(trimmed)) return false;
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//u.exec(trimmed);
+  if (!schemeMatch) return false;
+  const rest = trimmed.slice(schemeMatch[0].length);
+  const slashIndex = rest.indexOf('/');
+  const authority = slashIndex >= 0 ? rest.slice(0, slashIndex) : rest;
+  const trailingPath = slashIndex >= 0 ? rest.slice(slashIndex) : '';
+  if (!authority || (trailingPath !== '' && trailingPath !== '/')) return false;
+  const atIndex = authority.indexOf('@');
+  let hostPort = authority;
+  if (atIndex >= 0) {
+    // Reject multiple '@', empty username ('@host'), or embedded password ('user:pass@', 'user:@', ':pass@').
+    if (authority.indexOf('@', atIndex + 1) >= 0) return false;
+    const userinfo = authority.slice(0, atIndex);
+    if (!userinfo || userinfo.length > 256 || userinfo.includes(':')) return false;
+    hostPort = authority.slice(atIndex + 1);
+  }
+  if (!isValidHostPort(hostPort)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return imageProxyProtocols.has(parsed.protocol) && parsed.password === '' &&
+      (parsed.pathname === '' || parsed.pathname === '/') && parsed.search === '' && parsed.hash === '';
+  } catch {
+    return false;
+  }
+};
+
+const imageNoProxy: Rule = (value, budget) =>
+  str(2048)(value, budget) && typeof value === 'string' && !hasControlChar(value) && imageNoProxyRe.test(value);
+
+const imageRegistryMirror: Rule = (value, budget) => {
+  if (!str(512)(value, budget) || typeof value !== 'string') return false;
+  if (value === '') return true;
+  if (hasControlChar(value) || /\s/u.test(value) || /[@\\?#]/u.test(value)) return false;
+  let rest = value;
+  if (value.includes('://')) {
+    if (!/^https:\/\//iu.test(value)) return false;
+    rest = value.slice('https://'.length);
+  }
+  if (!rest || rest.startsWith('/')) return false;
+  const slashIndex = rest.indexOf('/');
+  const hostPort = slashIndex >= 0 ? rest.slice(0, slashIndex) : rest;
+  const rawPrefix = slashIndex >= 0 ? rest.slice(slashIndex + 1) : '';
+  if (!isValidHostPort(hostPort)) return false;
+  if (rawPrefix === '') return true;
+  if (rawPrefix.startsWith('/')) return false;
+  const prefix = rawPrefix.endsWith('/') ? rawPrefix.slice(0, -1) : rawPrefix;
+  if (!prefix) return false;
+  return prefix.split('/').every(segment => imageMirrorSegmentRe.test(segment) && !segment.includes('..'));
+};
+
+const imageProxyPassword: Rule = (value, budget) =>
+  str(4096)(value, budget) && typeof value === 'string' && !hasControlChar(value);
+
+const imageProxy = shape({ mode: oneOf(['none', 'system', 'custom']) }, {
+  httpProxy: imageProxyUrl,
+  httpsProxy: imageProxyUrl,
+  noProxy: imageNoProxy,
+});
+
 const imageSpec = shape({
   projectKind: imageProjectKind,
   imageName: str(256, 1),
@@ -140,6 +253,8 @@ const imageSpec = shape({
   dockerfilePath: str(512),
   dockerfileTarget: str(128),
   env: imageEnvList,
+  proxy: imageProxy,
+  registryMirror: imageRegistryMirror,
 });
 const imageEngineProbe = shape({ mode: imageEngineMode }, { hostId: id });
 const imageDeploy = shape({ requestKey: id, hostId: id, confirmed: bool }, { taskId: id, archiveToken: token });
@@ -236,7 +351,10 @@ const schemas = {
     ((value.mode === 'remote') === (value.hostId !== undefined)),
   'image.inspect': shape({ sourceToken: token }),
   'image.preview': shape({ spec: imageSpec }, { sourceToken: token }),
-  'image.build': shape({ requestKey: id, spec: imageSpec, sourceToken: token, outputToken: token, confirmed: bool }),
+  'image.build': shape(
+    { requestKey: id, spec: imageSpec, sourceToken: token, outputToken: token, confirmed: bool },
+    { proxyPassword: imageProxyPassword },
+  ),
   'image.deploy': (value, budget) => imageDeploy(value, budget) && isRecord(value) &&
     ((value.taskId !== undefined) !== (value.archiveToken !== undefined)),
   'image.task.list': shape({}, { limit, offset, kind: imageTaskKind, state }),

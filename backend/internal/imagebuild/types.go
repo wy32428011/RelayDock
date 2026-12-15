@@ -4,12 +4,18 @@
 package imagebuild
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
 	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 
 	"remoteinstaller.local/core/internal/rpc"
@@ -61,10 +67,14 @@ var (
 	targetStagePattern   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 	safeURLPattern       = regexp.MustCompile(`^[A-Za-z0-9._:/@,%+=-]{1,512}$`)
 	containerNameCleanRe = regexp.MustCompile(`[^a-zA-Z0-9_.-]+`)
+	imageHostnameRe      = regexp.MustCompile(`^(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]{0,253}[A-Za-z0-9])?)$`)
+	imagePortRe          = regexp.MustCompile(`^[1-9][0-9]{0,4}$`)
+	imageNoProxyRe       = regexp.MustCompile(`^[A-Za-z0-9.,:/*_\[\] -]*$`)
+	imageMirrorSegmentRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 	redactPrivateKeyRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)`)
 	redactURLCredsRe   = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@<>"']+@`)
-	redactAuthHeaderRe = regexp.MustCompile(`(?i)(\bauthorization["']?\s*[:=]\s*["']?(?:basic|bearer)[ \t]+)[^\s,"';]+`)
+	redactAuthHeaderRe = regexp.MustCompile(`(?i)(\b(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:basic|bearer|digest)[ \t]+)[^\s,"';]+`)
 	redactSecretKVRe   = regexp.MustCompile(`(?i)(\b(?:[\w-]*(?:password|passwd|passphrase|token|secret)|api[-_ ]?key)["']?\s*[:=]\s*)(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\s,;&]+)`)
 	secretKeyNameRe    = regexp.MustCompile(`(?i)(password|passwd|passphrase|token|secret|api[-_]?key|private[-_]?key|credential)`)
 )
@@ -95,43 +105,52 @@ type PortMapping struct {
 	Protocol      string `json:"protocol,omitempty"`
 }
 
+type ImageBuildProxy struct {
+	Mode       string `json:"mode"`
+	HTTPProxy  string `json:"httpProxy,omitempty"`
+	HTTPSProxy string `json:"httpsProxy,omitempty"`
+	NoProxy    string `json:"noProxy,omitempty"`
+}
+
 type BuildSpec struct {
-	ProjectKind       string        `json:"projectKind"`
-	ImageName         string        `json:"imageName"`
-	ImageTag          string        `json:"imageTag"`
-	TargetArch        string        `json:"targetArch"`
-	EngineMode        string        `json:"engineMode"`
-	RemoteHostID      string        `json:"remoteHostId,omitempty"`
-	ArchiveFormat     string        `json:"archiveFormat"`
-	KeepRemoteImage   bool          `json:"keepRemoteImage,omitempty"`
-	BaseImage         string        `json:"baseImage,omitempty"`
-	BuilderImage      string        `json:"builderImage,omitempty"`
-	Port              int           `json:"port,omitempty"`
-	Ports             []PortMapping `json:"ports,omitempty"`
-	WorkDir           string        `json:"workDir,omitempty"`
-	Timezone          string        `json:"timezone,omitempty"`
-	JavaOpts          string        `json:"javaOpts,omitempty"`
-	CatalinaOpts      string        `json:"catalinaOpts,omitempty"`
-	WarContextPath    string        `json:"warContextPath,omitempty"`
-	JavaBuildTool     string        `json:"javaBuildTool,omitempty"`
-	JavaPackaging     string        `json:"javaPackaging,omitempty"`
-	BuildCommand      string        `json:"buildCommand,omitempty"`
-	ArtifactPattern   string        `json:"artifactPattern,omitempty"`
-	GoMainPath        string        `json:"goMainPath,omitempty"`
-	GoCgoEnabled      bool          `json:"goCgoEnabled,omitempty"`
-	GoProxy           string        `json:"goProxy,omitempty"`
-	PackageManager    string        `json:"packageManager,omitempty"`
-	StartCommand      string        `json:"startCommand,omitempty"`
-	StartArgs         string        `json:"startArgs,omitempty"`
-	PythonDepsFile    string        `json:"pythonDepsFile,omitempty"`
-	PipIndexUrl       string        `json:"pipIndexUrl,omitempty"`
-	NpmRegistry       string        `json:"npmRegistry,omitempty"`
-	FrontendOutputDir string        `json:"frontendOutputDir,omitempty"`
-	SpaFallback       *bool         `json:"spaFallback,omitempty"`
-	EnableGzip        *bool         `json:"enableGzip,omitempty"`
-	DockerfilePath    string        `json:"dockerfilePath,omitempty"`
-	DockerfileTarget  string        `json:"dockerfileTarget,omitempty"`
-	Env               []EnvEntry    `json:"env,omitempty"`
+	ProjectKind       string           `json:"projectKind"`
+	ImageName         string           `json:"imageName"`
+	ImageTag          string           `json:"imageTag"`
+	TargetArch        string           `json:"targetArch"`
+	EngineMode        string           `json:"engineMode"`
+	RemoteHostID      string           `json:"remoteHostId,omitempty"`
+	ArchiveFormat     string           `json:"archiveFormat"`
+	KeepRemoteImage   bool             `json:"keepRemoteImage,omitempty"`
+	BaseImage         string           `json:"baseImage,omitempty"`
+	BuilderImage      string           `json:"builderImage,omitempty"`
+	Port              int              `json:"port,omitempty"`
+	Ports             []PortMapping    `json:"ports,omitempty"`
+	WorkDir           string           `json:"workDir,omitempty"`
+	Timezone          string           `json:"timezone,omitempty"`
+	JavaOpts          string           `json:"javaOpts,omitempty"`
+	CatalinaOpts      string           `json:"catalinaOpts,omitempty"`
+	WarContextPath    string           `json:"warContextPath,omitempty"`
+	JavaBuildTool     string           `json:"javaBuildTool,omitempty"`
+	JavaPackaging     string           `json:"javaPackaging,omitempty"`
+	BuildCommand      string           `json:"buildCommand,omitempty"`
+	ArtifactPattern   string           `json:"artifactPattern,omitempty"`
+	GoMainPath        string           `json:"goMainPath,omitempty"`
+	GoCgoEnabled      bool             `json:"goCgoEnabled,omitempty"`
+	GoProxy           string           `json:"goProxy,omitempty"`
+	PackageManager    string           `json:"packageManager,omitempty"`
+	StartCommand      string           `json:"startCommand,omitempty"`
+	StartArgs         string           `json:"startArgs,omitempty"`
+	PythonDepsFile    string           `json:"pythonDepsFile,omitempty"`
+	PipIndexUrl       string           `json:"pipIndexUrl,omitempty"`
+	NpmRegistry       string           `json:"npmRegistry,omitempty"`
+	FrontendOutputDir string           `json:"frontendOutputDir,omitempty"`
+	SpaFallback       *bool            `json:"spaFallback,omitempty"`
+	EnableGzip        *bool            `json:"enableGzip,omitempty"`
+	DockerfilePath    string           `json:"dockerfilePath,omitempty"`
+	DockerfileTarget  string           `json:"dockerfileTarget,omitempty"`
+	Env               []EnvEntry       `json:"env,omitempty"`
+	Proxy             *ImageBuildProxy `json:"proxy,omitempty"`
+	RegistryMirror    string           `json:"registryMirror,omitempty"`
 }
 
 // MarshalJSON ensures a nil Ports slice is omitted (never emitted as JSON null,
@@ -610,7 +629,553 @@ func validateSpec(spec *BuildSpec) error {
 		seenEnv[k] = true
 		spec.Env[i].Key = k
 	}
+	if err := validateProxySpec(spec.Proxy); err != nil {
+		return err
+	}
+	mirror, err := normalizeRegistryMirror(spec.RegistryMirror)
+	if err != nil {
+		return err
+	}
+	spec.RegistryMirror = mirror
 	return nil
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidHostPort(hostPort string) bool {
+	if hostPort == "" || strings.HasSuffix(hostPort, ":") {
+		return false
+	}
+	var host, portText string
+	if strings.HasPrefix(hostPort, "[") {
+		end := strings.Index(hostPort, "]")
+		if end <= 1 {
+			return false
+		}
+		ipLiteral := hostPort[1:end]
+		if addr, err := netip.ParseAddr(ipLiteral); err != nil || !addr.Is6() {
+			return false
+		}
+		host = hostPort[:end+1]
+		rest := hostPort[end+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") {
+				return false
+			}
+			portText = rest[1:]
+			if !imagePortRe.MatchString(portText) {
+				return false
+			}
+		}
+	} else {
+		if colon := strings.Index(hostPort, ":"); colon >= 0 {
+			if strings.Index(hostPort[colon+1:], ":") >= 0 {
+				return false
+			}
+			host = hostPort[:colon]
+			portText = hostPort[colon+1:]
+			if !imagePortRe.MatchString(portText) {
+				return false
+			}
+		} else {
+			host = hostPort
+		}
+	}
+	if host == "" || strings.Contains(host, "..") || !imageHostnameRe.MatchString(host) {
+		return false
+	}
+	if portText != "" {
+		p, err := strconv.Atoi(portText)
+		if err != nil || p < 1 || p > 65535 {
+			return false
+		}
+	}
+	parsed, err := url.Parse("https://" + hostPort)
+	if err != nil || parsed == nil || parsed.Scheme != "https" || parsed.User != nil ||
+		parsed.Hostname() == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false
+	}
+	return true
+}
+
+func parseProxyURL(raw string) (*url.URL, error) {
+	bad := rpc.Error("IMAGE_PROXY_INVALID", "代理地址格式无效；仅支持 http/https/socks5/socks5h，可带用户名但严禁在 URL 中嵌入密码或路径")
+	if len(raw) > 2048 || hasControlChar(raw) {
+		return nil, bad
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n\\?#") {
+		return nil, bad
+	}
+	schemePart, rest, hasScheme := strings.Cut(trimmed, "://")
+	if !hasScheme || schemePart == "" {
+		return nil, bad
+	}
+	scheme := strings.ToLower(schemePart)
+	if scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h" {
+		return nil, bad
+	}
+	authority, trailingPath := rest, ""
+	if slash := strings.Index(rest, "/"); slash >= 0 {
+		authority = rest[:slash]
+		trailingPath = rest[slash:]
+	}
+	if authority == "" || (trailingPath != "" && trailingPath != "/") {
+		return nil, bad
+	}
+	hostPort := authority
+	if at := strings.Index(authority, "@"); at >= 0 {
+		// Reject multiple '@', empty username ('@host'), or embedded password ('u:p@', 'u:@', ':p@').
+		if strings.Index(authority[at+1:], "@") >= 0 {
+			return nil, bad
+		}
+		userinfo := authority[:at]
+		if userinfo == "" || len(userinfo) > 256 || strings.Contains(userinfo, ":") {
+			return nil, bad
+		}
+		hostPort = authority[at+1:]
+	}
+	if !isValidHostPort(hostPort) {
+		return nil, bad
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil || u.Hostname() == "" || u.Opaque != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return nil, bad
+	}
+	if u.Path != "" && u.Path != "/" {
+		return nil, bad
+	}
+	if u.User != nil {
+		if _, set := u.User.Password(); set || u.User.Username() == "" || len(u.User.Username()) > 256 {
+			return nil, bad
+		}
+	}
+	u.Scheme = scheme
+	u.Host = strings.ToLower(hostPort)
+	u.Path, u.RawPath = "", ""
+	return u, nil
+}
+
+func normalizeRegistryMirror(raw string) (string, error) {
+	bad := rpc.Error("IMAGE_MIRROR_INVALID", "镜像仓库加速前缀无效，请填写合法的域名或 HTTPS 前缀（不含凭据、空白、查询参数与 http://）")
+	if len(raw) > 512 || hasControlChar(raw) {
+		return "", bad
+	}
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(v, " \t\r\n@\\?#") {
+		return "", bad
+	}
+	if strings.Contains(v, "://") {
+		if !strings.HasPrefix(strings.ToLower(v), "https://") {
+			return "", bad
+		}
+		v = v[len("https://"):]
+	}
+	if v == "" || strings.HasPrefix(v, "/") {
+		return "", bad
+	}
+	hostPort, rawPrefix := v, ""
+	if slash := strings.Index(v, "/"); slash >= 0 {
+		hostPort = v[:slash]
+		rawPrefix = v[slash+1:]
+	}
+	if !isValidHostPort(hostPort) {
+		return "", bad
+	}
+	hostPort = strings.ToLower(hostPort)
+	if rawPrefix == "" {
+		return hostPort, nil
+	}
+	if strings.HasPrefix(rawPrefix, "/") {
+		return "", bad
+	}
+	prefix := strings.TrimSuffix(rawPrefix, "/")
+	if prefix == "" {
+		return hostPort, nil
+	}
+	for _, seg := range strings.Split(prefix, "/") {
+		if seg == "" || strings.Contains(seg, "..") || !imageMirrorSegmentRe.MatchString(seg) {
+			return "", bad
+		}
+	}
+	return hostPort + "/" + strings.ToLower(prefix), nil
+}
+
+func validateProxySpec(p *ImageBuildProxy) error {
+	if p == nil {
+		return nil
+	}
+	mode := strings.TrimSpace(p.Mode)
+	if mode != "none" && mode != "system" && mode != "custom" {
+		return rpc.Error("IMAGE_PROXY_INVALID", "代理模式仅支持 none、system 或 custom")
+	}
+	p.Mode = mode
+	httpU, err := parseProxyURL(p.HTTPProxy)
+	if err != nil {
+		return err
+	}
+	httpsU, err := parseProxyURL(p.HTTPSProxy)
+	if err != nil {
+		return err
+	}
+	if httpU != nil {
+		p.HTTPProxy = httpU.String()
+	} else {
+		p.HTTPProxy = ""
+	}
+	if httpsU != nil {
+		p.HTTPSProxy = httpsU.String()
+	} else {
+		p.HTTPSProxy = ""
+	}
+	if len(p.NoProxy) > 2048 || hasControlChar(p.NoProxy) {
+		return rpc.Error("IMAGE_PROXY_INVALID", "NO_PROXY 格式无效或包含非法字符")
+	}
+	noProxy := strings.TrimSpace(p.NoProxy)
+	if !imageNoProxyRe.MatchString(noProxy) {
+		return rpc.Error("IMAGE_PROXY_INVALID", "NO_PROXY 格式无效或包含非法字符")
+	}
+	p.NoProxy = noProxy
+	return nil
+}
+
+func validateBuildProxyInput(p *ImageBuildProxy, proxyPassword string) error {
+	if len(proxyPassword) > 4096 || hasControlChar(proxyPassword) {
+		return rpc.Error("IMAGE_PROXY_INVALID", "代理密码格式无效或长度超限")
+	}
+	mode := "none"
+	if p != nil && p.Mode != "" {
+		mode = p.Mode
+	}
+	if mode != "custom" {
+		if proxyPassword != "" {
+			return rpc.Error("IMAGE_PROXY_INVALID", "一次性代理密码仅适用于自定义代理模式，系统代理密码请在「系统设置」中管理")
+		}
+		return nil
+	}
+	if p == nil || (p.HTTPProxy == "" && p.HTTPSProxy == "") {
+		return rpc.Error("IMAGE_PROXY_INVALID", "自定义代理模式至少需要填写 HTTP 代理或 HTTPS 代理地址")
+	}
+	httpU, err := parseProxyURL(p.HTTPProxy)
+	if err != nil {
+		return err
+	}
+	httpsU, err := parseProxyURL(p.HTTPSProxy)
+	if err != nil {
+		return err
+	}
+	if proxyPassword != "" {
+		hasUser := (httpU != nil && httpU.User != nil && httpU.User.Username() != "") ||
+			(httpsU != nil && httpsU.User != nil && httpsU.User.Username() != "")
+		if !hasUser {
+			return rpc.Error("IMAGE_PROXY_INVALID", "填写代理密码时，代理地址必须显式包含用户名（如 http://user@host:port）")
+		}
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || h == "0.0.0.0" || h == "::" || h == "::1" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.IsLoopback() || ip.IsUnspecified()
+	}
+	return false
+}
+
+func cloneURL(u *url.URL) *url.URL {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	if u.User != nil {
+		if pw, ok := u.User.Password(); ok {
+			cp.User = url.UserPassword(u.User.Username(), pw)
+		} else {
+			cp.User = url.User(u.User.Username())
+		}
+	}
+	return &cp
+}
+
+// runtimeProxyConfig holds resolved proxy URLs (including in-memory credentials)
+// solely for the duration of a single build task. It must never be JSON-encoded,
+// persisted to SQLite, or emitted in RPC events.
+type runtimeProxyConfig struct {
+	Mode       string
+	HTTPProxy  *url.URL
+	HTTPSProxy *url.URL
+	NoProxy    string
+	Secrets    []string
+}
+
+func buildCustomRuntimeProxy(p *ImageBuildProxy, proxyPassword string) (*runtimeProxyConfig, error) {
+	if err := validateBuildProxyInput(p, proxyPassword); err != nil {
+		return nil, err
+	}
+	httpU, err := parseProxyURL(p.HTTPProxy)
+	if err != nil {
+		return nil, err
+	}
+	httpsU, err := parseProxyURL(p.HTTPSProxy)
+	if err != nil {
+		return nil, err
+	}
+	if httpsU == nil && httpU != nil {
+		httpsU = cloneURL(httpU)
+	}
+	if proxyPassword != "" {
+		if httpU != nil && httpU.User != nil && httpU.User.Username() != "" {
+			httpU.User = url.UserPassword(httpU.User.Username(), proxyPassword)
+		}
+		if httpsU != nil && httpsU.User != nil && httpsU.User.Username() != "" {
+			httpsU.User = url.UserPassword(httpsU.User.Username(), proxyPassword)
+		}
+	}
+	cfg := &runtimeProxyConfig{
+		Mode:       "custom",
+		HTTPProxy:  httpU,
+		HTTPSProxy: httpsU,
+		NoProxy:    p.NoProxy,
+	}
+	cfg.Secrets = collectProxySecrets(cfg, proxyPassword)
+	return cfg, nil
+}
+
+func buildSystemRuntimeProxy(sysURL *url.URL, noProxy string) *runtimeProxyConfig {
+	if sysURL == nil {
+		return nil
+	}
+	cfg := &runtimeProxyConfig{
+		Mode:       "system",
+		HTTPProxy:  cloneURL(sysURL),
+		HTTPSProxy: cloneURL(sysURL),
+		NoProxy:    strings.TrimSpace(noProxy),
+	}
+	cfg.Secrets = collectProxySecrets(cfg, "")
+	return cfg
+}
+
+func (c *runtimeProxyConfig) Active() bool {
+	return c != nil && (c.HTTPProxy != nil || c.HTTPSProxy != nil)
+}
+
+func (c *runtimeProxyConfig) HasPassword() bool {
+	if c == nil {
+		return false
+	}
+	for _, u := range []*url.URL{c.HTTPProxy, c.HTTPSProxy} {
+		if u != nil && u.User != nil {
+			if pw, ok := u.User.Password(); ok && pw != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *runtimeProxyConfig) IsLoopback() bool {
+	if c == nil {
+		return false
+	}
+	for _, u := range []*url.URL{c.HTTPProxy, c.HTTPSProxy} {
+		if u != nil && isLoopbackHost(u.Hostname()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *runtimeProxyConfig) AllProxyURL() *url.URL {
+	if c == nil {
+		return nil
+	}
+	for _, u := range []*url.URL{c.HTTPSProxy, c.HTTPProxy} {
+		if u != nil && (u.Scheme == "socks5" || u.Scheme == "socks5h") {
+			return u
+		}
+	}
+	return nil
+}
+
+func redactProxyURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	cp := cloneURL(u)
+	if cp.User != nil {
+		cp.User = url.User(cp.User.Username())
+	}
+	return cp.String()
+}
+
+func (c *runtimeProxyConfig) RedactedSummary() string {
+	if !c.Active() {
+		return "未启用"
+	}
+	parts := make([]string, 0, 3)
+	if c.HTTPProxy != nil {
+		parts = append(parts, "HTTP="+redactProxyURL(c.HTTPProxy))
+	}
+	if c.HTTPSProxy != nil && (c.HTTPProxy == nil || redactProxyURL(c.HTTPSProxy) != redactProxyURL(c.HTTPProxy)) {
+		parts = append(parts, "HTTPS="+redactProxyURL(c.HTTPSProxy))
+	}
+	if c.NoProxy != "" {
+		parts = append(parts, "NO_PROXY="+c.NoProxy)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func rewriteURLHostIfLoopback(u *url.URL, replacementHost string) *url.URL {
+	if u == nil {
+		return nil
+	}
+	cp := cloneURL(u)
+	if replacementHost == "" || !isLoopbackHost(cp.Hostname()) {
+		return cp
+	}
+	if port := cp.Port(); port != "" {
+		cp.Host = net.JoinHostPort(replacementHost, port)
+	} else {
+		cp.Host = replacementHost
+	}
+	return cp
+}
+
+// buildArgEnvEntries returns environment variable KEY=VALUE pairs (for cmd.Env
+// or a 0600 env file) and the matching key-only names for --build-arg KEY.
+func (c *runtimeProxyConfig) buildArgEnvEntries(rewriteLoopbackHost string) (envPairs []string, argNames []string) {
+	if !c.Active() {
+		return nil, nil
+	}
+	add := func(upper, lower, val string) {
+		if val == "" {
+			return
+		}
+		envPairs = append(envPairs, upper+"="+val, lower+"="+val)
+		argNames = append(argNames, upper, lower)
+	}
+	if c.HTTPProxy != nil {
+		u := rewriteURLHostIfLoopback(c.HTTPProxy, rewriteLoopbackHost)
+		add("HTTP_PROXY", "http_proxy", u.String())
+	}
+	if c.HTTPSProxy != nil {
+		u := rewriteURLHostIfLoopback(c.HTTPSProxy, rewriteLoopbackHost)
+		add("HTTPS_PROXY", "https_proxy", u.String())
+	}
+	if allU := c.AllProxyURL(); allU != nil {
+		u := rewriteURLHostIfLoopback(allU, rewriteLoopbackHost)
+		add("ALL_PROXY", "all_proxy", u.String())
+	}
+	if c.NoProxy != "" {
+		add("NO_PROXY", "no_proxy", c.NoProxy)
+	}
+	return envPairs, argNames
+}
+
+func userinfoEscapePassword(pw string) string {
+	u := &url.URL{User: url.UserPassword("u", pw)}
+	if after, ok := strings.CutPrefix(u.User.String(), "u:"); ok {
+		return after
+	}
+	return pw
+}
+
+func collectProxySecrets(cfg *runtimeProxyConfig, extraPassword string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(s string) {
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	addPassword := func(user, pw string) {
+		if pw == "" {
+			return
+		}
+		add(pw)
+		add(url.QueryEscape(pw))
+		add(url.PathEscape(pw))
+		add(userinfoEscapePassword(pw))
+		if user != "" {
+			add(base64.StdEncoding.EncodeToString([]byte(user + ":" + pw)))
+		}
+	}
+	addPassword("", extraPassword)
+	if cfg != nil {
+		for _, u := range []*url.URL{cfg.HTTPProxy, cfg.HTTPSProxy} {
+			if u != nil && u.User != nil {
+				if pw, ok := u.User.Password(); ok && pw != "" {
+					addPassword(u.User.Username(), pw)
+				}
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+	return out
+}
+
+func newTaskRedactor(secrets ...string) func(string) string {
+	var variants []string
+	seen := make(map[string]bool)
+	add := func(s string) {
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		variants = append(variants, s)
+	}
+	for _, s := range secrets {
+		if s == "" {
+			continue
+		}
+		add(s)
+		add(url.QueryEscape(s))
+		add(url.PathEscape(s))
+		add(userinfoEscapePassword(s))
+	}
+	if len(variants) == 0 {
+		return redactText
+	}
+	slices.SortFunc(variants, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+	pairs := make([]string, 0, len(variants)*2)
+	for _, v := range variants {
+		pairs = append(pairs, v, "[已脱敏]")
+	}
+	replacer := strings.NewReplacer(pairs...)
+	return func(text string) string {
+		return redactText(replacer.Replace(text))
+	}
 }
 
 func redactText(text string) string {
@@ -639,6 +1204,22 @@ func sanitizeSpecForStorage(spec BuildSpec) BuildSpec {
 			cloned.Env[i] = EnvEntry{Key: entry.Key, Value: v}
 		}
 	}
+	if spec.Proxy != nil {
+		p := *spec.Proxy
+		if u, err := parseProxyURL(p.HTTPProxy); err == nil && u != nil {
+			p.HTTPProxy = redactProxyURL(u)
+		} else {
+			p.HTTPProxy = redactText(p.HTTPProxy)
+		}
+		if u, err := parseProxyURL(p.HTTPSProxy); err == nil && u != nil {
+			p.HTTPSProxy = redactProxyURL(u)
+		} else {
+			p.HTTPSProxy = redactText(p.HTTPSProxy)
+		}
+		p.NoProxy = redactText(p.NoProxy)
+		cloned.Proxy = &p
+	}
+	cloned.RegistryMirror = redactText(cloned.RegistryMirror)
 	cloned.GoProxy = redactText(cloned.GoProxy)
 	cloned.PipIndexUrl = redactText(cloned.PipIndexUrl)
 	cloned.NpmRegistry = redactText(cloned.NpmRegistry)
@@ -646,7 +1227,14 @@ func sanitizeSpecForStorage(spec BuildSpec) BuildSpec {
 }
 
 func safeLine(text string, limit int) string {
-	clean := strings.TrimSpace(redactText(text))
+	return safeLineWithRedact(text, limit, redactText)
+}
+
+func safeLineWithRedact(text string, limit int, redact func(string) string) string {
+	if redact == nil {
+		redact = redactText
+	}
+	clean := strings.TrimSpace(redact(text))
 	clean = strings.ReplaceAll(clean, "\r", "")
 	if len(clean) > limit {
 		return clean[:limit] + "…"

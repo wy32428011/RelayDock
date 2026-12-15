@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -63,21 +64,34 @@ DISK=$(df -Pm /tmp 2>/dev/null | awk 'NR==2{print $4}')
 printf 'RD_DISK=%s\n' "$DISK"
 if $DC buildx version >/dev/null 2>&1; then
   printf 'RD_BUILDX=1\n'
-  $DC buildx inspect 2>/dev/null | grep -E '^[[:space:]]*Platforms:' | head -n 4
+  printf 'RD_BUILDX_VER=%s\n' "$($DC buildx version 2>/dev/null | head -n 1)"
+  $DC buildx inspect 2>/dev/null | grep -E '^[[:space:]]*(Driver|Platforms):' | head -n 6
 else
   printf 'RD_BUILDX=0\n'
 fi
 `
 
+type remoteProbeMeta struct {
+	buildxVersion           string
+	buildxSupportsOCILayout bool
+	buildxDriver            string
+}
+
 func probeRemoteDocker(ctx context.Context, c *ssh.Client, host state.Host) (EngineStatus, error) {
+	status, _, err := probeRemoteDockerDetail(ctx, c, host)
+	return status, err
+}
+
+func probeRemoteDockerDetail(ctx context.Context, c *ssh.Client, host state.Host) (EngineStatus, remoteProbeMeta, error) {
 	status := EngineStatus{
 		Mode:               "remote",
 		HostID:             host.ID,
 		SupportedPlatforms: []string{},
 	}
+	var meta remoteProbeMeta
 	if canonicalOS(host.OS) == "windows" {
 		status.Message = "远端构建与分发仅支持 Linux Docker 主机，当前所选主机为 Windows。"
-		return status, nil
+		return status, meta, nil
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, remoteProbeTimeout)
@@ -96,9 +110,16 @@ func probeRemoteDocker(ctx context.Context, c *ssh.Client, host state.Host) (Eng
 			rdVer = strings.TrimPrefix(trimmed, "RD_VER=")
 		case strings.HasPrefix(trimmed, "RD_BUILDX="):
 			status.BuildxAvailable = strings.TrimPrefix(trimmed, "RD_BUILDX=") == "1"
+		case strings.HasPrefix(trimmed, "RD_BUILDX_VER="):
+			meta.buildxVersion = strings.TrimSpace(strings.TrimPrefix(trimmed, "RD_BUILDX_VER="))
+			meta.buildxSupportsOCILayout = buildxSupportsOCILayout(meta.buildxVersion)
 		case strings.HasPrefix(trimmed, "RD_DISK="):
 			if mb, parseErr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(trimmed, "RD_DISK=")), 10, 64); parseErr == nil {
 				status.DiskFreeMiB = mb
+			}
+		case strings.HasPrefix(trimmed, "Driver:"):
+			if meta.buildxDriver == "" {
+				meta.buildxDriver = parseBuildxDriver(trimmed)
 			}
 		case strings.HasPrefix(trimmed, "Platforms:"):
 			buildxLines = append(buildxLines, trimmed)
@@ -106,32 +127,32 @@ func probeRemoteDocker(ctx context.Context, c *ssh.Client, host state.Host) (Eng
 	})
 	if err != nil {
 		if ctx.Err() != nil {
-			return status, ctx.Err()
+			return status, meta, ctx.Err()
 		}
 		status.Message = "无法在远端主机执行 Docker 环境探测，请检查 SSH 连接与命令权限。"
-		return status, nil
+		return status, meta, nil
 	}
 
 	switch rdStatus {
 	case "NO_DOCKER":
 		status.Message = fmt.Sprintf("远端主机 %s 未安装 Docker，可前往「工作区」使用离线安装 Docker 26.1.4。", host.Name)
-		return status, nil
+		return status, meta, nil
 	case "NO_PERM":
 		status.Message = fmt.Sprintf("远端账号 %s 缺少访问 Docker 的权限，请将其加入 docker 组或配置无密码 sudo。", host.Username)
-		return status, nil
+		return status, meta, nil
 	case "DAEMON_DOWN":
 		status.Message = fmt.Sprintf("远端主机 %s 已安装 Docker CLI，但 Docker 服务未运行。", host.Name)
-		return status, nil
+		return status, meta, nil
 	case "OK":
 	default:
 		status.Message = "远端主机未返回有效的 Docker 探测结果。"
-		return status, nil
+		return status, meta, nil
 	}
 
 	parts := strings.Split(rdVer, "|")
 	if len(parts) < 4 {
 		status.Message = "无法解析远端 Docker 版本与架构信息。"
-		return status, nil
+		return status, meta, nil
 	}
 	status.ClientVersion = strings.TrimSpace(parts[0])
 	status.ServerVersion = strings.TrimSpace(parts[1])
@@ -148,7 +169,7 @@ func probeRemoteDocker(ctx context.Context, c *ssh.Client, host state.Host) (Eng
 
 	if status.DaemonOS != "linux" || status.DaemonArch == "" {
 		status.Message = fmt.Sprintf("远端 Docker 平台不受支持（%s/%s）。", status.DaemonOS, parts[3])
-		return status, nil
+		return status, meta, nil
 	}
 
 	status.Available = true
@@ -162,7 +183,7 @@ func probeRemoteDocker(ctx context.Context, c *ssh.Client, host state.Host) (Eng
 	}
 	status.Message = fmt.Sprintf("远端主机 %s Docker %s 就绪（linux/%s%s%s；支持平台：%s）",
 		host.Name, status.ServerVersion, status.DaemonArch, sudoHint, diskHint, strings.Join(status.SupportedPlatforms, ", "))
-	return status, nil
+	return status, meta, nil
 }
 
 func dockerCmdPrefix(canUseSudo bool) string {
@@ -172,12 +193,107 @@ func dockerCmdPrefix(canUseSudo bool) string {
 	return "docker"
 }
 
+type remoteRunProxyPlan struct {
+	EnvFileContent string   // uploaded to 0600 file in 0700 remoteDir ONLY when non-loopback + HasPassword + !CanUseSudo
+	BuildArgFlags  []string // shell-ready "--build-arg ..." fragments
+	Notes          []string
+}
+
+func planRemoteRunProxy(hostName string, proxy *runtimeProxyConfig, canUseSudo bool) remoteRunProxyPlan {
+	var plan remoteRunProxyPlan
+	if !proxy.Active() {
+		return plan
+	}
+	if proxy.IsLoopback() {
+		plan.Notes = append(plan.Notes, fmt.Sprintf("[remote:%s] 代理为工作站本机回环地址，仅用于工作站侧预拉取基础镜像；远端容器 RUN 阶段无法访问本机回环代理，已跳过注入（如需拉取依赖请配置语言镜像源或远端可达的局域网代理）", hostName))
+		return plan
+	}
+	if proxy.HasPassword() {
+		if canUseSudo {
+			plan.Notes = append(plan.Notes, fmt.Sprintf("[remote:%s] 远端主机通过 sudo -n docker 执行构建，为避免代理密码写入远端 sudo 审计日志，已跳过远端 RUN 阶段代理密码注入（代理已用于基础镜像预拉取）", hostName))
+			return plan
+		}
+		envPairs, argNames := proxy.buildArgEnvEntries("")
+		var sb strings.Builder
+		for _, pair := range envPairs {
+			if k, v, ok := strings.Cut(pair, "="); ok {
+				fmt.Fprintf(&sb, "export %s=%s\n", k, shellQuote(v))
+			}
+		}
+		plan.EnvFileContent = sb.String()
+		for _, name := range argNames {
+			plan.BuildArgFlags = append(plan.BuildArgFlags, "--build-arg "+shellQuote(name))
+		}
+		plan.Notes = append(plan.Notes, fmt.Sprintf("[remote:%s] 已通过 0600 临时环境文件与键名 --build-arg 向远端 RUN 阶段安全注入代理（%s）", hostName, proxy.RedactedSummary()))
+		return plan
+	}
+	// Non-loopback without password: safe to pass directly (works under both docker and sudo -n docker).
+	envPairs, _ := proxy.buildArgEnvEntries("")
+	for _, pair := range envPairs {
+		plan.BuildArgFlags = append(plan.BuildArgFlags, "--build-arg "+shellQuote(pair))
+	}
+	plan.Notes = append(plan.Notes, fmt.Sprintf("[remote:%s] 已向远端构建容器 RUN 阶段注入代理参数（%s）", hostName, proxy.RedactedSummary()))
+	return plan
+}
+
+func buildRemoteDockerCommand(
+	spec BuildSpec,
+	status EngineStatus,
+	crossArch bool,
+	dc, remoteWork, remoteCtxFile, dfRel, ref, targetPlatform, remoteExportTar string,
+	remoteBaseDir string,
+	pulledContexts []pulledBuildContext,
+	remoteEnvFile string,
+	runProxyPlan remoteRunProxyPlan,
+) (cmd string, useBuildxDirect bool) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "set -eu; mkdir -m 0700 -p %s && tar -xzf %s -C %s && cd %s && ",
+		shellQuote(remoteWork), shellQuote(remoteCtxFile), shellQuote(remoteWork), shellQuote(remoteWork))
+
+	if remoteEnvFile != "" && runProxyPlan.EnvFileContent != "" {
+		fmt.Fprintf(&b, ". %s && rm -f -- %s && ", shellQuote(remoteEnvFile), shellQuote(remoteEnvFile))
+	}
+
+	useBuildxDirect = status.BuildxAvailable && crossArch && !spec.KeepRemoteImage
+	if useBuildxDirect {
+		fmt.Fprintf(&b, "%s buildx build --platform %s -t %s -f %s --progress=plain",
+			dc, shellQuote(targetPlatform), shellQuote(ref), shellQuote(dfRel))
+	} else if status.BuildxAvailable {
+		fmt.Fprintf(&b, "%s buildx build --load --platform %s -t %s -f %s --progress=plain",
+			dc, shellQuote(targetPlatform), shellQuote(ref), shellQuote(dfRel))
+	} else {
+		fmt.Fprintf(&b, "%s build --platform %s -t %s -f %s",
+			dc, shellQuote(targetPlatform), shellQuote(ref), shellQuote(dfRel))
+	}
+
+	if status.BuildxAvailable && remoteBaseDir != "" {
+		for _, bc := range pulledContexts {
+			ctxArg := bc.FromRef + "=oci-layout://" + path.Join(remoteBaseDir, bc.RelDir)
+			fmt.Fprintf(&b, " --build-context %s", shellQuote(ctxArg))
+		}
+	}
+	for _, flag := range runProxyPlan.BuildArgFlags {
+		b.WriteByte(' ')
+		b.WriteString(flag)
+	}
+	if spec.ProjectKind == "custom-dockerfile" && spec.DockerfileTarget != "" {
+		fmt.Fprintf(&b, " --target %s", shellQuote(spec.DockerfileTarget))
+	}
+	if useBuildxDirect {
+		fmt.Fprintf(&b, " --output %s .", shellQuote("type=docker,dest="+remoteExportTar))
+	} else {
+		b.WriteString(" .")
+	}
+	return b.String(), useBuildxDirect
+}
+
 func (s *Service) buildRemote(
 	ctx context.Context,
 	taskID string,
 	host state.Host,
 	spec BuildSpec,
 	ctxTarGz, ctxSha256, outputPath string,
+	runtimeOpts buildRuntimeOpts,
 	logFn func(string),
 	progressFn func(stage string, pct float64, msg string),
 ) (localBuildResult, error) {
@@ -192,7 +308,7 @@ func (s *Service) buildRemote(
 	defer c.Close()
 
 	progressFn("preflight", 10, fmt.Sprintf("正在探测远端构建机 %s 的 Docker 环境", host.Name))
-	status, err := probeRemoteDocker(ctx, c, host)
+	status, remoteMeta, err := probeRemoteDockerDetail(ctx, c, host)
 	if err != nil {
 		return localBuildResult{}, err
 	}
@@ -229,11 +345,11 @@ func (s *Service) buildRemote(
 	}()
 
 	// 1. Stream context tar.gz to remote host and verify SHA-256.
-	progressFn("uploading", 18, "正在上传构建上下文到远端构建机")
+	progressFn("uploading", 14, "正在上传构建上下文到远端构建机")
 	remoteCtxFile := path.Join(remoteDir, "context.tar.gz")
 	upCtx, upCancel := context.WithTimeout(ctx, remoteTransferTimeout)
 	upBytes, upSha, err := uploadFileSFTP(upCtx, c, ctxTarGz, remoteCtxFile, func(pct float64) {
-		progressFn("uploading", 18+pct*0.14, fmt.Sprintf("正在上传构建上下文（%.0f%%）", pct))
+		progressFn("uploading", 14+pct*0.08, fmt.Sprintf("正在上传构建上下文（%.0f%%）", pct))
 	})
 	upCancel()
 	if err != nil {
@@ -247,7 +363,121 @@ func (s *Service) buildRemote(
 	}
 	logFn(fmt.Sprintf("[remote:%s] 构建上下文上传并校验通过（%d 字节）", host.Name, upBytes))
 
-	// 2. Extract context and run docker build on remote host.
+	// 1.5 Pre-pull base images on workstation (with SSH dial fallback for non-loopback LAN proxies),
+	//     upload to remoteDir via SFTP, verify remote SHA-256, and inject via --build-context or docker load.
+	var pulled prePullResult
+	var remoteBaseDir string
+	if shouldPrePull(spec, runtimeOpts.Proxy) {
+		localPullDir, mkErr := os.MkdirTemp(s.workRoot, "remote-base-*")
+		if mkErr != nil {
+			return localBuildResult{}, mkErr
+		}
+		defer os.RemoveAll(localPullDir)
+
+		preferOCILayout := status.BuildxAvailable && remoteMeta.buildxSupportsOCILayout
+		pullOpts := ociPullOptions{
+			Spec:            spec,
+			Dockerfile:      runtimeOpts.Dockerfile,
+			DaemonArch:      status.DaemonArch,
+			Proxy:           runtimeOpts.Proxy,
+			WorkDir:         filepath.Join(localPullDir, "images"),
+			PreferOCILayout: preferOCILayout,
+			TLSConfig:       runtimeOpts.TLSConfig,
+			Redact:          runtimeOpts.Redact,
+			LogFn:           logFn,
+			ProgressFn:      progressFn,
+			ProgressStart:   23,
+			ProgressEnd:     30,
+		}
+		pulled, err = prePullBaseImages(ctx, pullOpts)
+		if err != nil && errors.Is(err, errProxyDialFailed) && runtimeOpts.Proxy.Active() && !runtimeOpts.Proxy.IsLoopback() {
+			logFn(fmt.Sprintf("[remote:%s] 工作站直连代理失败，尝试经当前已验证 SSH 链路拨号代理预拉取基础镜像", host.Name))
+			_ = os.RemoveAll(pullOpts.WorkDir)
+			pullOpts.DialContext = c.DialContext
+			pulled, err = prePullBaseImages(ctx, pullOpts)
+		}
+		if err != nil {
+			return localBuildResult{}, err
+		}
+
+		if preferOCILayout && len(pulled.Contexts) > 0 {
+			localBaseTar := filepath.Join(localPullDir, "base-oci.tar")
+			_, baseSha, packErr := packOCILayoutsTar(ctx, pulled.Contexts, localBaseTar)
+			if packErr != nil {
+				return localBuildResult{}, packErr
+			}
+			remoteBaseTar := path.Join(remoteDir, "base-oci.tar")
+			progressFn("pulling", 31, "正在上传预拉取的基础镜像到远端构建机")
+			baseUpCtx, baseUpCancel := context.WithTimeout(ctx, remoteTransferTimeout)
+			baseBytes, baseUpSha, upErr := uploadFileSFTP(baseUpCtx, c, localBaseTar, remoteBaseTar, func(pct float64) {
+				progressFn("pulling", 31+pct*0.03, fmt.Sprintf("正在上传基础镜像（%.0f%%）", pct))
+			})
+			baseUpCancel()
+			if upErr != nil {
+				return localBuildResult{}, upErr
+			}
+			if baseUpSha != baseSha {
+				return localBuildResult{}, rpc.Error("IMAGE_BASE_PULL_FAILED", "上传基础镜像归档时摘要发生变化")
+			}
+			if err := verifyRemoteSHA256(ctx, c, remoteBaseTar, baseSha); err != nil {
+				return localBuildResult{}, rpc.Error("IMAGE_BASE_PULL_FAILED", "远端基础镜像归档 SHA-256 校验失败")
+			}
+			remoteBaseDir = path.Join(remoteDir, "base-oci")
+			extractCmd := fmt.Sprintf("mkdir -m 0700 -p -- %s && tar -xf %s -C %s && rm -f -- %s",
+				shellQuote(remoteBaseDir), shellQuote(remoteBaseTar), shellQuote(remoteBaseDir), shellQuote(remoteBaseTar))
+			if err := remote.Run(ctx, c, extractCmd, nil); err != nil {
+				return localBuildResult{}, rpc.Error("IMAGE_BASE_PULL_FAILED", "无法在远端主机解压预拉取的基础镜像")
+			}
+			logFn(fmt.Sprintf("[remote:%s] 基础镜像 OCI 布局上传并校验通过（%d 字节，将通过 --build-context 注入）", host.Name, baseBytes))
+		} else if pulled.LoadTarPath != "" {
+			remoteBaseTar := path.Join(remoteDir, "base-load.tar")
+			progressFn("pulling", 31, "正在上传预拉取的基础镜像到远端构建机")
+			baseUpCtx, baseUpCancel := context.WithTimeout(ctx, remoteTransferTimeout)
+			baseBytes, baseUpSha, upErr := uploadFileSFTP(baseUpCtx, c, pulled.LoadTarPath, remoteBaseTar, func(pct float64) {
+				progressFn("pulling", 31+pct*0.02, fmt.Sprintf("正在上传基础镜像（%.0f%%）", pct))
+			})
+			baseUpCancel()
+			if upErr != nil {
+				return localBuildResult{}, upErr
+			}
+			if baseUpSha != pulled.LoadTarSha256 {
+				return localBuildResult{}, rpc.Error("IMAGE_BASE_PULL_FAILED", "上传基础镜像归档时摘要发生变化")
+			}
+			if err := verifyRemoteSHA256(ctx, c, remoteBaseTar, pulled.LoadTarSha256); err != nil {
+				return localBuildResult{}, rpc.Error("IMAGE_BASE_PULL_FAILED", "远端基础镜像归档 SHA-256 校验失败")
+			}
+			progressFn("pulling", 33, "正在远端执行 docker load 注入基础镜像")
+			logFn(fmt.Sprintf("[remote:%s] 基础镜像上传并校验通过（%d 字节），正在执行 docker load 注入", host.Name, baseBytes))
+			loadCmd := fmt.Sprintf("%s load -i %s && rm -f -- %s", dc, shellQuote(remoteBaseTar), shellQuote(remoteBaseTar))
+			if err := remote.Run(ctx, c, loadCmd, func(line string) {
+				if clean := safeLineWithRedact(line, 2000, runtimeOpts.Redact); clean != "" {
+					logFn(clean)
+				}
+			}); err != nil {
+				return localBuildResult{}, rpc.Error("IMAGE_BASE_PULL_FAILED", "远端 docker load 注入预拉取基础镜像失败")
+			}
+		}
+	}
+
+	// 2. Plan remote RUN proxy injection (writing 0600 env file via SFTP when non-sudo with password).
+	runProxyPlan := planRemoteRunProxy(host.Name, runtimeOpts.Proxy, status.CanUseSudo)
+	for _, note := range runProxyPlan.Notes {
+		logFn(note)
+	}
+	remoteEnvFile := ""
+	if runProxyPlan.EnvFileContent != "" {
+		remoteEnvFile = path.Join(remoteDir, "proxy.env")
+		if err := uploadBytesSFTP(ctx, c, []byte(runProxyPlan.EnvFileContent), remoteEnvFile, 0600); err != nil {
+			return localBuildResult{}, rpc.Error("IMAGE_BUILD_FAILED", "无法向远端安全写入临时代理环境文件")
+		}
+		defer func() {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), remoteCleanupTimeout)
+			defer cancel()
+			_ = remote.Run(cleanCtx, c, "rm -f -- "+shellQuote(remoteEnvFile), nil)
+		}()
+	}
+
+	// 3. Extract context and run docker build on remote host.
 	progressFn("building", 35, fmt.Sprintf("正在远端主机构建镜像 %s（%s）", ref, targetPlatform))
 	remoteWork := path.Join(remoteDir, "ctx")
 	dfRel := "Dockerfile"
@@ -258,35 +488,14 @@ func (s *Service) buildRemote(
 	buildCtx, buildCancel := context.WithTimeout(ctx, remoteBuildTimeout)
 	defer buildCancel()
 
-	var buildCmd strings.Builder
-	fmt.Fprintf(&buildCmd, "set -eu; mkdir -m 0700 -p %s && tar -xzf %s -C %s && cd %s && ",
-		shellQuote(remoteWork), shellQuote(remoteCtxFile), shellQuote(remoteWork), shellQuote(remoteWork))
-
 	remoteExportTar := path.Join(remoteDir, "image.tar")
-	useBuildxDirect := status.BuildxAvailable && crossArch && !spec.KeepRemoteImage
-	if useBuildxDirect {
-		fmt.Fprintf(&buildCmd, "%s buildx build --platform %s -t %s -f %s --progress=plain",
-			dc, shellQuote(targetPlatform), shellQuote(ref), shellQuote(dfRel))
-		if spec.ProjectKind == "custom-dockerfile" && spec.DockerfileTarget != "" {
-			fmt.Fprintf(&buildCmd, " --target %s", shellQuote(spec.DockerfileTarget))
-		}
-		fmt.Fprintf(&buildCmd, " --output %s .", shellQuote("type=docker,dest="+remoteExportTar))
-	} else {
-		if status.BuildxAvailable {
-			fmt.Fprintf(&buildCmd, "%s buildx build --load --platform %s -t %s -f %s --progress=plain",
-				dc, shellQuote(targetPlatform), shellQuote(ref), shellQuote(dfRel))
-		} else {
-			fmt.Fprintf(&buildCmd, "%s build --platform %s -t %s -f %s",
-				dc, shellQuote(targetPlatform), shellQuote(ref), shellQuote(dfRel))
-		}
-		if spec.ProjectKind == "custom-dockerfile" && spec.DockerfileTarget != "" {
-			fmt.Fprintf(&buildCmd, " --target %s", shellQuote(spec.DockerfileTarget))
-		}
-		buildCmd.WriteString(" .")
-	}
+	buildCmd, useBuildxDirect := buildRemoteDockerCommand(
+		spec, status, crossArch, dc, remoteWork, remoteCtxFile, dfRel, ref, targetPlatform, remoteExportTar,
+		remoteBaseDir, pulled.Contexts, remoteEnvFile, runProxyPlan,
+	)
 
-	err = remote.Run(buildCtx, c, buildCmd.String(), func(line string) {
-		if clean := safeLine(line, 2000); clean != "" {
+	err = remote.Run(buildCtx, c, buildCmd, func(line string) {
+		if clean := safeLineWithRedact(line, 2000, runtimeOpts.Redact); clean != "" {
 			logFn(clean)
 		}
 	})
@@ -313,7 +522,7 @@ func (s *Service) buildRemote(
 		progressFn("exporting", 72, "正在远端执行 docker save 导出镜像包")
 		saveCmd := fmt.Sprintf("%s save -o %s -- %s", dc, shellQuote(remoteExportTar), shellQuote(ref))
 		if err := remote.Run(buildCtx, c, saveCmd, func(line string) {
-			if clean := safeLine(line, 1000); clean != "" {
+			if clean := safeLineWithRedact(line, 1000, runtimeOpts.Redact); clean != "" {
 				logFn(clean)
 			}
 		}); err != nil {
@@ -560,4 +769,34 @@ func downloadFileSFTP(ctx context.Context, c *ssh.Client, remotePath, localPath 
 		onProgress(100)
 	}
 	return got, hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func uploadBytesSFTP(ctx context.Context, c *ssh.Client, data []byte, remotePath string, perm os.FileMode) error {
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
+	client, err := sftp.NewClient(c)
+	if err != nil {
+		return rpc.Error("SFTP_UNAVAILABLE", "远端主机不支持 SFTP，无法写入临时环境文件")
+	}
+	defer client.Close()
+
+	dst, err := client.OpenFile(remotePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
+	if err != nil {
+		return err
+	}
+	if err := client.Chmod(remotePath, perm); err != nil {
+		_ = dst.Close()
+		_ = client.Remove(remotePath)
+		return err
+	}
+	if _, err := dst.Write(data); err != nil {
+		_ = dst.Close()
+		_ = client.Remove(remotePath)
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		_ = client.Remove(remotePath)
+		return err
+	}
+	return nil
 }

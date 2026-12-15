@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 type hostStore interface {
 	Host(context.Context, string) (state.Host, error)
 	Settings(context.Context) (state.Settings, error)
+	ResolveProxy(context.Context) (*url.URL, bool, error)
 }
 
 type taskListParams struct {
@@ -45,6 +47,8 @@ type job struct {
 	task         Task
 	persistPath  string
 	storeErr     bool
+	runtimeProxy *runtimeProxyConfig
+	redact       func(string) string
 }
 
 type Service struct {
@@ -56,7 +60,7 @@ type Service struct {
 	local    localEngine
 
 	// Overridable hooks for isolated tests.
-	runRemoteBuild  func(ctx context.Context, taskID string, host state.Host, spec BuildSpec, ctxTarGz, ctxSha, outputPath string, logFn func(string), progressFn func(string, float64, string)) (localBuildResult, error)
+	runRemoteBuild  func(ctx context.Context, taskID string, host state.Host, spec BuildSpec, ctxTarGz, ctxSha, outputPath string, runtimeOpts buildRuntimeOpts, logFn func(string), progressFn func(string, float64, string)) (localBuildResult, error)
 	runRemoteDeploy func(ctx context.Context, taskID string, host state.Host, archivePath, expectedSha string, logFn func(string), progressFn func(string, float64, string)) (deployResult, error)
 	probeRemote     func(ctx context.Context, host state.Host) (EngineStatus, error)
 
@@ -118,6 +122,7 @@ func (s *Service) Close() {
 	for _, j := range queued {
 		delete(s.jobs, j.id)
 		j.cancel()
+		j.runtimeProxy = nil
 		_ = s.transitionLocked(j, interrupted, interrupted, "核心已关闭，排队任务已中断", j.task.Percent)
 	}
 	for _, j := range s.jobs {
@@ -170,20 +175,21 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		if err := rpc.Decode(raw, &p); err != nil {
 			return nil, err
 		}
-		return RenderPreview(p.Spec, p.SourceToken)
+		return s.renderPreview(ctx, p.Spec, p.SourceToken)
 
 	case "image.build":
 		var p struct {
-			RequestKey  string    `json:"requestKey"`
-			Spec        BuildSpec `json:"spec"`
-			SourceToken string    `json:"sourceToken"`
-			OutputToken string    `json:"outputToken"`
-			Confirmed   bool      `json:"confirmed"`
+			RequestKey    string    `json:"requestKey"`
+			Spec          BuildSpec `json:"spec"`
+			SourceToken   string    `json:"sourceToken"`
+			OutputToken   string    `json:"outputToken"`
+			Confirmed     bool      `json:"confirmed"`
+			ProxyPassword string    `json:"proxyPassword"`
 		}
 		if err := rpc.Decode(raw, &p); err != nil {
 			return nil, err
 		}
-		id, err := s.submitBuild(ctx, p.RequestKey, p.Spec, p.SourceToken, p.OutputToken, p.Confirmed)
+		id, err := s.submitBuild(ctx, p.RequestKey, p.Spec, p.SourceToken, p.OutputToken, p.Confirmed, p.ProxyPassword)
 		if err != nil {
 			return nil, err
 		}
@@ -303,7 +309,51 @@ func (s *Service) trustedLinuxHost(ctx context.Context, hostID string) (state.Ho
 	return host, nil
 }
 
-func (s *Service) submitBuild(ctx context.Context, reqKey string, spec BuildSpec, sourcePath, outputPath string, confirmed bool) (string, error) {
+func (s *Service) renderPreview(ctx context.Context, spec BuildSpec, sourcePath string) (BuildPreview, error) {
+	preview, err := RenderPreview(spec, sourcePath)
+	if err != nil {
+		return BuildPreview{}, err
+	}
+	if spec.Proxy != nil && strings.TrimSpace(spec.Proxy.Mode) == "system" && s.hosts != nil {
+		if settings, sErr := s.hosts.Settings(ctx); sErr == nil {
+			if strings.TrimSpace(settings.ProxyURL) == "" {
+				preview.Warnings = append(preview.Warnings, "已选择复用系统设置代理，但当前尚未配置全局代理地址；执行打包前请先在「系统设置」中配置代理或切换为自定义代理。")
+			} else if u, pErr := parseProxyURL(settings.ProxyURL); pErr == nil && u != nil && spec.EngineMode == "remote" && isLoopbackHost(u.Hostname()) {
+				preview.Warnings = append(preview.Warnings, "远端 Docker 构建搭配本机回环系统代理时，基础镜像将由工作站经本机代理预拉取并上传，但远端容器 RUN 阶段无法使用本机回环代理。")
+			}
+		}
+	}
+	return preview, nil
+}
+
+func (s *Service) resolveRuntimeProxy(ctx context.Context, p *ImageBuildProxy, proxyPassword string) (*runtimeProxyConfig, error) {
+	if err := validateBuildProxyInput(p, proxyPassword); err != nil {
+		return nil, err
+	}
+	if p == nil || p.Mode == "" || p.Mode == "none" {
+		return nil, nil
+	}
+	if p.Mode == "system" {
+		sysURL, configured, err := s.hosts.ResolveProxy(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			var fault *rpc.Fault
+			if errors.As(err, &fault) {
+				return nil, err
+			}
+			return nil, rpc.Error("IMAGE_PROXY_UNAVAILABLE", "无法读取系统设置中的代理配置或凭据库不可用，请检查系统设置")
+		}
+		if !configured || sysURL == nil {
+			return nil, rpc.Error("IMAGE_PROXY_UNAVAILABLE", "系统设置中尚未配置全局代理，请先前往「系统设置」配置代理或切换为自定义代理")
+		}
+		return buildSystemRuntimeProxy(sysURL, p.NoProxy), nil
+	}
+	return buildCustomRuntimeProxy(p, proxyPassword)
+}
+
+func (s *Service) submitBuild(ctx context.Context, reqKey string, spec BuildSpec, sourcePath, outputPath string, confirmed bool, proxyPassword string) (string, error) {
 	if !confirmed {
 		return "", rpc.Error("CONFIRMATION_REQUIRED", "请先确认镜像构建配置与导出位置")
 	}
@@ -311,6 +361,9 @@ func (s *Service) submitBuild(ctx context.Context, reqKey string, spec BuildSpec
 		return "", rpc.Error("BAD_PARAMS", "请求标识无效")
 	}
 	if err := validateSpec(&spec); err != nil {
+		return "", err
+	}
+	if err := validateBuildProxyInput(spec.Proxy, proxyPassword); err != nil {
 		return "", err
 	}
 	if !validLocalPath(sourcePath) {
@@ -336,6 +389,19 @@ func (s *Service) submitBuild(ctx context.Context, reqKey string, spec BuildSpec
 		}
 		slotKey = "host:" + host.Fingerprint
 	}
+
+	runtimeProxy, err := s.resolveRuntimeProxy(ctx, spec.Proxy, proxyPassword)
+	if err != nil {
+		return "", err
+	}
+	var secrets []string
+	if runtimeProxy != nil {
+		secrets = append(secrets, runtimeProxy.Secrets...)
+	}
+	if proxyPassword != "" {
+		secrets = append(secrets, proxyPassword)
+	}
+	taskRedact := newTaskRedactor(secrets...)
 
 	settings, err := s.hosts.Settings(ctx)
 	if err != nil {
@@ -366,15 +432,17 @@ func (s *Service) submitBuild(ctx context.Context, reqKey string, spec BuildSpec
 	}
 
 	j := &job{
-		id:          id,
-		kind:        "build",
-		slotKey:     slotKey,
-		spec:        spec,
-		sourcePath:  sourcePath,
-		outputPath:  outputPath,
-		host:        host,
-		task:        task,
-		persistPath: outputPath,
+		id:           id,
+		kind:         "build",
+		slotKey:      slotKey,
+		spec:         spec,
+		sourcePath:   sourcePath,
+		outputPath:   outputPath,
+		host:         host,
+		task:         task,
+		persistPath:  outputPath,
+		runtimeProxy: runtimeProxy,
+		redact:       taskRedact,
 	}
 	return s.enqueue(ctx, reqKey, j, settings)
 }
@@ -540,6 +608,7 @@ func (s *Service) dispatchLocked() {
 
 func (s *Service) work(j *job) {
 	defer s.wg.Done()
+	defer func() { j.runtimeProxy = nil }()
 
 	var finalState, finalMsg string
 	if j.kind == "build" {
@@ -574,10 +643,16 @@ func (s *Service) runBuildJob(j *job) (string, string) {
 	}
 	preview, err := RenderPreview(j.spec, j.sourcePath)
 	if err != nil {
-		return failed, faultMessage(err, "构建配置校验失败")
+		return failed, faultMessageWithRedact(err, "构建配置校验失败", j.redact)
 	}
 	for _, w := range preview.Warnings {
 		s.log(j, "[提示] "+w)
+	}
+	if j.runtimeProxy.Active() {
+		s.log(j, fmt.Sprintf("已启用构建代理（模式：%s，%s）", j.runtimeProxy.Mode, j.runtimeProxy.RedactedSummary()))
+	}
+	if j.spec.RegistryMirror != "" {
+		s.log(j, fmt.Sprintf("已启用 Docker Hub 镜像加速前缀：%s", j.spec.RegistryMirror))
 	}
 
 	tmpDir, err := os.MkdirTemp(s.workRoot, "ctx-*")
@@ -592,7 +667,7 @@ func (s *Service) runBuildJob(j *job) (string, string) {
 		if j.ctx.Err() != nil {
 			return cancelled, "镜像构建已取消"
 		}
-		return failed, faultMessage(err, "打包本地构建上下文失败")
+		return failed, faultMessageWithRedact(err, "打包本地构建上下文失败", j.redact)
 	}
 	s.log(j, fmt.Sprintf("上下文打包完成：%d 个文件（原始 %d 字节），目标平台 linux/%s", fileCount, rawBytes, j.spec.TargetArch))
 
@@ -610,18 +685,23 @@ func (s *Service) runBuildJob(j *job) (string, string) {
 		}
 		s.phase(j, stateName, stage, pct, msg)
 	}
+	runtimeOpts := buildRuntimeOpts{
+		Proxy:      j.runtimeProxy,
+		Dockerfile: preview.Dockerfile,
+		Redact:     j.redact,
+	}
 
 	var res localBuildResult
 	if j.spec.EngineMode == "local" {
-		res, err = s.local.BuildAndExport(j.ctx, j.spec, ctxTarGz, j.outputPath, logFn, progressFn)
+		res, err = s.local.BuildAndExport(j.ctx, j.spec, ctxTarGz, j.outputPath, runtimeOpts, logFn, progressFn)
 	} else {
-		res, err = s.runRemoteBuild(j.ctx, j.id, j.host, j.spec, ctxTarGz, ctxSha, j.outputPath, logFn, progressFn)
+		res, err = s.runRemoteBuild(j.ctx, j.id, j.host, j.spec, ctxTarGz, ctxSha, j.outputPath, runtimeOpts, logFn, progressFn)
 	}
 	if err != nil {
 		if j.ctx.Err() != nil {
 			return cancelled, "镜像构建已取消"
 		}
-		return failed, faultMessage(err, "Docker 镜像构建或导出失败")
+		return failed, faultMessageWithRedact(err, "Docker 镜像构建或导出失败", j.redact)
 	}
 
 	s.mu.Lock()
@@ -652,7 +732,7 @@ func (s *Service) runDeployJob(j *job) (string, string) {
 		if j.ctx.Err() != nil {
 			return cancelled, "镜像分发已取消"
 		}
-		return failed, faultMessage(err, "远端镜像导入失败")
+		return failed, faultMessageWithRedact(err, "远端镜像导入失败", j.redact)
 	}
 
 	s.mu.Lock()
@@ -686,6 +766,7 @@ func (s *Service) cancelTask(ctx context.Context, id string) error {
 			s.queue = append(s.queue[:i], s.queue[i+1:]...)
 			delete(s.jobs, id)
 			j.cancel()
+			j.runtimeProxy = nil
 			return s.transitionLocked(j, cancelled, cancelled, "镜像任务已取消", j.task.Percent)
 		}
 	}
@@ -720,7 +801,7 @@ func (s *Service) transitionLocked(j *job, stateName, stage, msg string, pct flo
 func (s *Service) writeTransitionLocked(j *job, stateName, stage, msg string, pct float64, topic string) error {
 	j.task.State = stateName
 	j.task.Stage = stage
-	j.task.Message = safeLine(msg, 300)
+	j.task.Message = safeLineWithRedact(msg, 300, j.redact)
 	j.task.Percent = pct
 	j.task.UpdatedAt = now()
 	j.task.Seq++
@@ -732,7 +813,7 @@ func (s *Service) writeTransitionLocked(j *job, stateName, stage, msg string, pc
 }
 
 func (s *Service) log(j *job, text string) {
-	clean := safeLine(text, 2000)
+	clean := safeLineWithRedact(text, 2000, j.redact)
 	if clean == "" {
 		return
 	}
@@ -762,9 +843,13 @@ func (s *Service) emitEvent(topic string, t Task, data any) {
 }
 
 func faultMessage(err error, fallback string) string {
+	return faultMessageWithRedact(err, fallback, redactText)
+}
+
+func faultMessageWithRedact(err error, fallback string, redact func(string) string) string {
 	var fault *rpc.Fault
 	if errors.As(err, &fault) && fault.Message != "" {
-		return safeLine(fault.Message, 280)
+		return safeLineWithRedact(fault.Message, 280, redact)
 	}
 	return fallback
 }

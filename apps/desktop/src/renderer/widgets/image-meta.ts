@@ -1,4 +1,7 @@
-import type { ImageBuildSpec, ImagePortMapping, ImageProjectKind, ImageTargetArch, TaskState } from '@relaydock/protocol';
+import type {
+  ImageBuildProxy, ImageBuildSpec, ImagePortMapping, ImageProjectKind,
+  ImageProxyMode, ImageTargetArch, TaskState,
+} from '@relaydock/protocol';
 
 export const MAX_IMAGE_PORTS = 32;
 
@@ -17,6 +20,12 @@ export const projectKindLabels: Record<ImageProjectKind, string> = {
 
 export const allProjectKinds = Object.keys(projectKindLabels) as ImageProjectKind[];
 
+export const proxyModeLabels: Record<ImageProxyMode, string> = {
+  none: '不使用代理',
+  system: '复用系统设置代理',
+  custom: '自定义代理',
+};
+
 export const imageStateLabels: Record<TaskState, string> = {
   queued: '排队中',
   preflight: '预检中',
@@ -33,6 +42,7 @@ export const imageStateLabels: Record<TaskState, string> = {
 export const imageStageLabels: Record<string, string> = {
   queued: '等待队列调度',
   preflight: '预检与打包上下文',
+  pulling: '经代理拉取基础镜像',
   uploading: '正在上传到远端主机',
   building: '正在构建 Docker 镜像',
   exporting: '正在导出并压缩镜像包',
@@ -209,6 +219,8 @@ export function applyKindDefaults(current: ImageBuildSpec, nextKind: ImageProjec
     timezone: current.timezone || 'Asia/Shanghai',
     workDir: current.workDir || '/app',
     env: current.env,
+    ...(current.proxy ? { proxy: { ...current.proxy } } : {}),
+    ...(current.registryMirror !== undefined ? { registryMirror: current.registryMirror } : {}),
   };
   const portFields = makeDefaultPortFields(defaultPortForKind(nextKind));
   switch (nextKind) {
@@ -283,3 +295,378 @@ export function suggestArchiveFileName(spec: Pick<ImageBuildSpec, 'imageName' | 
   const candidate = `${safeName}-${safeTag}-${spec.targetArch}.${ext}`;
   return candidate.length <= 128 ? candidate : candidate.slice(0, 128 - ext.length - 1) + '.' + ext;
 }
+
+const IMAGE_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:']);
+const IMAGE_HOSTNAME_RE = /^(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]{0,253}[A-Za-z0-9])?)$/u;
+const IMAGE_NO_PROXY_RE = /^[A-Za-z0-9.,:/*_[\] -]*$/u;
+const IMAGE_MIRROR_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isValidHostPort(hostPort: string): boolean {
+  if (!hostPort || hostPort.endsWith(':')) return false;
+  let host: string;
+  let portText = '';
+  if (hostPort.startsWith('[')) {
+    const match = /^\[([0-9a-fA-F:.]+)\](?::([1-9][0-9]{0,4}))?$/u.exec(hostPort);
+    if (!match) return false;
+    host = `[${match[1]}]`;
+    portText = match[2] ?? '';
+  } else {
+    const colonIndex = hostPort.indexOf(':');
+    if (colonIndex >= 0) {
+      if (hostPort.indexOf(':', colonIndex + 1) >= 0) return false;
+      host = hostPort.slice(0, colonIndex);
+      portText = hostPort.slice(colonIndex + 1);
+      if (!/^[1-9][0-9]{0,4}$/u.test(portText)) return false;
+    } else {
+      host = hostPort;
+    }
+  }
+  if (!host || host.includes('..') || !IMAGE_HOSTNAME_RE.test(host)) return false;
+  if (portText !== '') {
+    const portNum = Number(portText);
+    if (!Number.isSafeInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+  }
+  try {
+    const parsed = new URL(`https://${hostPort}`);
+    return parsed.protocol === 'https:' && parsed.username === '' && parsed.password === '' &&
+      parsed.hostname !== '' && parsed.pathname === '/' && parsed.search === '' && parsed.hash === '';
+  } catch {
+    return false;
+  }
+}
+
+export function validateImageProxyUrl(raw: string): string {
+  if (hasControlChar(raw)) {
+    return '代理地址不能包含控制字符或换行符。';
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '') return '';
+  if (trimmed.length > 2048) {
+    return '代理地址长度不能超过 2048 个字符。';
+  }
+  if (/\s/u.test(trimmed)) {
+    return '代理地址不能包含空白字符。';
+  }
+  if (/[?#]/u.test(trimmed)) {
+    return '代理地址不能包含查询参数（?）或 URL 片段（#）。';
+  }
+  if (trimmed.includes('\\')) {
+    return '代理地址不能包含反斜杠。';
+  }
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//u.exec(trimmed);
+  if (!schemeMatch) {
+    return '代理地址必须包含协议前缀，仅支持 http://、https://、socks5:// 或 socks5h://。';
+  }
+  const protocol = `${schemeMatch[1].toLowerCase()}:`;
+  if (!IMAGE_PROXY_PROTOCOLS.has(protocol)) {
+    return '代理协议不受支持，仅允许 http://、https://、socks5:// 或 socks5h://。';
+  }
+  const rest = trimmed.slice(schemeMatch[0].length);
+  const slashIndex = rest.indexOf('/');
+  const authority = slashIndex >= 0 ? rest.slice(0, slashIndex) : rest;
+  const trailingPath = slashIndex >= 0 ? rest.slice(slashIndex) : '';
+  if (!authority) {
+    return '代理地址缺少主机名（示例：http://127.0.0.1:7890）。';
+  }
+  if (trailingPath !== '' && trailingPath !== '/') {
+    return '代理地址不能包含路径，请仅填写 协议://[用户名@]主机[:端口]。';
+  }
+  const atIndex = authority.indexOf('@');
+  let hostPort = authority;
+  if (atIndex >= 0) {
+    if (authority.indexOf('@', atIndex + 1) >= 0) {
+      return '代理地址格式无效，不能包含多个 @ 符号。';
+    }
+    const userinfo = authority.slice(0, atIndex);
+    if (userinfo.includes(':')) {
+      return '禁止在代理地址中直接嵌入密码；请仅保留 用户名@主机:端口，并在下方「代理密码」输入框填写一次性密码。';
+    }
+    if (!userinfo) {
+      return '代理地址的 @ 前缺少用户名，请移除 @ 或填写合法用户名。';
+    }
+    if (userinfo.length > 256) {
+      return '代理地址中的用户名长度不能超过 256 个字符。';
+    }
+    hostPort = authority.slice(atIndex + 1);
+  }
+  if (!isValidHostPort(hostPort)) {
+    return '代理地址的主机名或端口无效（端口须为 1–65535 的整数）。';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      !IMAGE_PROXY_PROTOCOLS.has(parsed.protocol) ||
+      parsed.password !== '' ||
+      (parsed.pathname !== '' && parsed.pathname !== '/') ||
+      parsed.search !== '' ||
+      parsed.hash !== ''
+    ) {
+      return '代理地址格式无效，请检查协议、主机与端口。';
+    }
+  } catch {
+    return '代理地址格式无效，请检查协议、主机与端口。';
+  }
+  return '';
+}
+
+export function proxyUrlHasUsername(raw?: string): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || validateImageProxyUrl(trimmed)) return false;
+  const schemeEnd = trimmed.indexOf('://');
+  if (schemeEnd < 0) return false;
+  const rest = trimmed.slice(schemeEnd + 3);
+  const slashIndex = rest.indexOf('/');
+  const authority = slashIndex >= 0 ? rest.slice(0, slashIndex) : rest;
+  const atIndex = authority.indexOf('@');
+  return atIndex > 0 && !authority.slice(0, atIndex).includes(':');
+}
+
+export function validateImageNoProxy(raw: string): string {
+  if (hasControlChar(raw)) {
+    return 'NO_PROXY 不能包含换行或控制字符。';
+  }
+  if (raw.length > 2048) {
+    return 'NO_PROXY 长度不能超过 2048 个字符。';
+  }
+  if (!IMAGE_NO_PROXY_RE.test(raw)) {
+    return 'NO_PROXY 包含不允许的特殊字符，请仅填写逗号分隔的主机名、域名后缀、IP 或 CIDR。';
+  }
+  return '';
+}
+
+export function validateImageRegistryMirror(raw: string): string {
+  if (hasControlChar(raw)) {
+    return '镜像加速前缀不能包含控制字符或换行符。';
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '') return '';
+  if (trimmed.length > 512) {
+    return '镜像加速前缀长度不能超过 512 个字符。';
+  }
+  if (/\s/u.test(trimmed)) {
+    return '镜像加速前缀不能包含空白字符。';
+  }
+  if (/[@\\?#]/u.test(trimmed)) {
+    return '镜像加速前缀不能包含凭据（@）、反斜杠、查询参数或 URL 片段。';
+  }
+  let rest = trimmed;
+  if (trimmed.includes('://')) {
+    if (/^http:\/\//iu.test(trimmed)) {
+      return '镜像加速前缀不支持 http://，请填写域名或 https:// 前缀（如 docker.m.daocloud.io）。';
+    }
+    if (!/^https:\/\//iu.test(trimmed)) {
+      return '镜像加速前缀仅支持域名/路径或 https:// 前缀。';
+    }
+    rest = trimmed.slice('https://'.length);
+  }
+  if (!rest || rest.startsWith('/')) {
+    return '镜像加速前缀缺少合法的主机名（示例：docker.m.daocloud.io 或 harbor.local/dockerhub）。';
+  }
+  const slashIndex = rest.indexOf('/');
+  const hostPort = slashIndex >= 0 ? rest.slice(0, slashIndex) : rest;
+  const rawPrefix = slashIndex >= 0 ? rest.slice(slashIndex + 1) : '';
+  if (!isValidHostPort(hostPort)) {
+    return '镜像加速前缀的主机名或端口无效（端口须为 1–65535 的整数）。';
+  }
+  if (rawPrefix === '') return '';
+  if (rawPrefix.startsWith('/') || rawPrefix.includes('//')) {
+    return '镜像加速前缀的路径不能包含连续斜杠。';
+  }
+  const prefix = rawPrefix.endsWith('/') ? rawPrefix.slice(0, -1) : rawPrefix;
+  if (!prefix) {
+    return '镜像加速前缀的路径格式无效。';
+  }
+  for (const segment of prefix.split('/')) {
+    if (segment.includes('..')) {
+      return '镜像加速前缀的路径不能包含 .. 片段。';
+    }
+    if (!IMAGE_MIRROR_SEGMENT_RE.test(segment)) {
+      return '镜像加速前缀的路径片段格式无效，仅允许字母、数字及 ._-。';
+    }
+  }
+  return '';
+}
+
+export interface ImageNetworkValidation {
+  httpProxyError: string;
+  httpsProxyError: string;
+  noProxyError: string;
+  proxyPasswordError: string;
+  registryMirrorError: string;
+  /** Blocking error for image.profile.save (any field violating boundary format rules). */
+  formatError: string;
+  /** Blocking error for image.build (includes required proxy URL, password/username pairing, unconfigured system proxy). */
+  buildError: string;
+}
+
+export function validateImageNetwork(
+  spec: ImageBuildSpec,
+  proxyPassword: string,
+  options: { systemProxyChecked?: boolean; systemProxyConfigured?: boolean } = {},
+): ImageNetworkValidation {
+  const mode: ImageProxyMode = spec.proxy?.mode ?? 'none';
+  const registryMirrorError = validateImageRegistryMirror(spec.registryMirror ?? '');
+
+  let httpProxyError = '';
+  let httpsProxyError = '';
+  let noProxyError = '';
+  let proxyPasswordError = '';
+  let missingCustomAddressError = '';
+  let systemProxyError = '';
+
+  if (mode === 'custom') {
+    const httpRaw = spec.proxy?.httpProxy ?? '';
+    const httpsRaw = spec.proxy?.httpsProxy ?? '';
+    const noProxyRaw = spec.proxy?.noProxy ?? '';
+    httpProxyError = validateImageProxyUrl(httpRaw);
+    httpsProxyError = validateImageProxyUrl(httpsRaw);
+    noProxyError = validateImageNoProxy(noProxyRaw);
+
+    const httpTrimmed = httpRaw.trim();
+    const httpsTrimmed = httpsRaw.trim();
+    if (!httpTrimmed && !httpsTrimmed) {
+      missingCustomAddressError = '已选择「自定义代理」，请至少填写「代理地址」或「HTTPS 代理」。';
+    }
+
+    if (proxyPassword) {
+      if (proxyPassword.length > 4096) {
+        proxyPasswordError = '代理密码长度不能超过 4096 个字符。';
+      } else if (hasControlChar(proxyPassword)) {
+        proxyPasswordError = '代理密码不能包含控制字符或换行符。';
+      } else if (!httpTrimmed && !httpsTrimmed) {
+        proxyPasswordError = '填写代理密码前，请先填写带用户名的代理地址（如 http://user@proxy:8080）。';
+      } else if (!httpProxyError && !httpsProxyError && !proxyUrlHasUsername(httpTrimmed) && !proxyUrlHasUsername(httpsTrimmed)) {
+        proxyPasswordError = '已填写代理密码，但代理地址未包含用户名（username@）；请在代理地址前加上 用户名@，或清空代理密码。';
+      }
+    }
+  } else if (mode === 'system' && options.systemProxyChecked && !options.systemProxyConfigured) {
+    systemProxyError = '当前「系统设置」中尚未配置全局代理地址，请先前往「系统设置」配置代理，或改用「自定义代理」/「不使用代理」。';
+  }
+
+  const formatError = httpProxyError || httpsProxyError || noProxyError || registryMirrorError;
+  const buildError = formatError || proxyPasswordError || missingCustomAddressError || systemProxyError;
+
+  return {
+    httpProxyError,
+    httpsProxyError,
+    noProxyError,
+    proxyPasswordError,
+    registryMirrorError,
+    formatError,
+    buildError,
+  };
+}
+
+export function sanitizeImageSpec(
+  spec: ImageBuildSpec,
+  options: { dropInvalidNetwork?: boolean } = {},
+): ImageBuildSpec {
+  const next = withSpecPorts(spec, normalizeSpecPorts(spec));
+  const dropInvalid = Boolean(options.dropInvalidNetwork);
+
+  // Defense-in-depth: never let proxyPassword enter spec, preview, or saved profiles.
+  delete (next as unknown as Record<string, unknown>).proxyPassword;
+
+  const mode: ImageProxyMode = next.proxy?.mode ?? 'none';
+  if (mode === 'none') {
+    delete next.proxy;
+  } else if (mode === 'system') {
+    next.proxy = { mode: 'system' };
+  } else {
+    const httpProxy = (next.proxy?.httpProxy ?? '').trim();
+    const httpsProxy = (next.proxy?.httpsProxy ?? '').trim();
+    const noProxy = (next.proxy?.noProxy ?? '').trim();
+    const cleanProxy: ImageBuildProxy = { mode: 'custom' };
+    if (httpProxy && (!dropInvalid || !validateImageProxyUrl(httpProxy))) {
+      cleanProxy.httpProxy = httpProxy;
+    }
+    if (httpsProxy && (!dropInvalid || !validateImageProxyUrl(httpsProxy))) {
+      cleanProxy.httpsProxy = httpsProxy;
+    }
+    if (noProxy && (!dropInvalid || !validateImageNoProxy(noProxy))) {
+      cleanProxy.noProxy = noProxy;
+    }
+    next.proxy = cleanProxy;
+  }
+
+  const mirror = (next.registryMirror ?? '').trim();
+  if (mirror && (!dropInvalid || !validateImageRegistryMirror(mirror))) {
+    next.registryMirror = mirror;
+  } else {
+    delete next.registryMirror;
+  }
+
+  return next;
+}
+
+export function redactProxyUrl(raw?: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  return trimmed.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s@:]+):[^/\s@]*@/u, '$1:[已脱敏]@');
+}
+
+export function redactSecretText(text: string, secrets: readonly (string | undefined)[]): string {
+  let safe = text;
+  for (const secret of secrets) {
+    if (!secret) continue;
+    safe = safe.split(secret).join('[已脱敏]');
+    const encoded = encodeURIComponent(secret);
+    if (encoded && encoded !== secret) {
+      safe = safe.split(encoded).join('[已脱敏]');
+    }
+  }
+  return safe.replace(/\b([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s/:@]+:)[^\s/@]+@/gu, '$1[已脱敏]@');
+}
+
+export function formatProxySummary(
+  proxy?: ImageBuildProxy,
+  options: { hasOneTimePassword?: boolean; systemProxyUrl?: string; systemProxyPasswordSet?: boolean } = {},
+): string {
+  const mode: ImageProxyMode = proxy?.mode ?? 'none';
+  if (mode === 'none') {
+    return '不使用代理（直连）';
+  }
+  if (mode === 'system') {
+    const sysUrl = redactProxyUrl(options.systemProxyUrl);
+    if (sysUrl) {
+      const pwdNote = options.systemProxyPasswordSet ? ' · 已配置系统代理密码' : '';
+      return `复用系统设置代理（${sysUrl}${pwdNote}）`;
+    }
+    return '复用系统设置代理';
+  }
+  const http = redactProxyUrl(proxy?.httpProxy);
+  const https = redactProxyUrl(proxy?.httpsProxy);
+  const noProxy = (proxy?.noProxy ?? '').trim();
+  const parts: string[] = [];
+  if (http && https && http !== https) {
+    parts.push(`HTTP: ${http}`, `HTTPS: ${https}`);
+  } else if (http) {
+    parts.push(http);
+  } else if (https) {
+    parts.push(`HTTPS: ${https}`);
+  } else {
+    parts.push('未填写代理地址');
+  }
+  if (noProxy) {
+    parts.push(`绕过: ${noProxy}`);
+  }
+  if (options.hasOneTimePassword) {
+    parts.push('已填写一次性密码');
+  }
+  return `自定义代理（${parts.join(' · ')}）`;
+}
+
+export function formatRegistryMirrorSummary(registryMirror?: string): string {
+  const trimmed = (registryMirror ?? '').trim();
+  if (!trimmed) return '未配置（默认源）';
+  return redactProxyUrl(trimmed);
+}
+

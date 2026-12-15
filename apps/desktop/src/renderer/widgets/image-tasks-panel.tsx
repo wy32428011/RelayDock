@@ -15,7 +15,10 @@ import {
   faultText, formatBytes, formatDate, remoteTarget, requireOk, useAction,
   useConfirmation, useLocalQuery,
 } from './ui';
-import { imageStateLabels, isLinuxOS, normalizeArch, stageText } from './image-meta';
+import {
+  formatProxySummary, formatRegistryMirrorSummary, imageStateLabels,
+  isLinuxOS, normalizeArch, sanitizeImageSpec, stageText,
+} from './image-meta';
 
 const PAGE = 15;
 const MAX_LOCAL_LOGS = 1000;
@@ -391,6 +394,12 @@ function ImageTaskDetail({
         ['任务 ID', <code>{task.id}</code>],
         ['镜像与架构', <><code>{task.imageRef}</code> · <code>linux/{task.targetArch}</code></>],
         ['执行节点', task.hostId ? (hostNames.get(task.hostId) ?? task.hostId) : '本机 Docker 引擎'],
+        ...(task.spec?.proxy && task.spec.proxy.mode !== 'none'
+          ? [['网络代理', formatProxySummary(task.spec.proxy)] as const]
+          : []),
+        ...(task.spec?.registryMirror?.trim()
+          ? [['镜像加速源', <code>{formatRegistryMirrorSummary(task.spec.registryMirror)}</code>] as const]
+          : []),
         ...(task.outputName ? [['镜像包文件', <><code>{task.outputName}</code>{task.outputBytes ? `（${formatBytes(task.outputBytes)}）` : ''}</>] as const] : []),
         ...(task.outputSha256 ? [['SHA-256 校验', (
           <div className="rd-w-actions">
@@ -579,7 +588,7 @@ function DeploySnippetsDialog({
   useEffect(() => {
     if (!task.spec) return;
     let live = true;
-    void api.call('image.preview', { spec: task.spec })
+    void api.call('image.preview', { spec: sanitizeImageSpec(task.spec, { dropInvalidNetwork: true }) })
       .then(res => {
         if (!live) return;
         setPreview(res);

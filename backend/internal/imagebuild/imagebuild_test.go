@@ -8,10 +8,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -343,7 +345,11 @@ func TestContextPackingAndArchiveInspection(t *testing.T) {
 }
 
 type fakeHostStore struct {
-	hosts map[string]state.Host
+	hosts    map[string]state.Host
+	settings state.Settings
+	proxyURL *url.URL
+	proxySet bool
+	proxyErr error
 }
 
 func (f *fakeHostStore) Host(_ context.Context, id string) (state.Host, error) {
@@ -354,20 +360,41 @@ func (f *fakeHostStore) Host(_ context.Context, id string) (state.Host, error) {
 	return h, nil
 }
 func (f *fakeHostStore) Settings(context.Context) (state.Settings, error) {
-	return state.Settings{MaxConcurrentHosts: 2}, nil
+	s := f.settings
+	if s.MaxConcurrentHosts == 0 {
+		s.MaxConcurrentHosts = 2
+	}
+	return s, nil
+}
+func (f *fakeHostStore) ResolveProxy(context.Context) (*url.URL, bool, error) {
+	if f.proxyErr != nil {
+		return nil, f.proxySet, f.proxyErr
+	}
+	if !f.proxySet || f.proxyURL == nil {
+		return nil, false, nil
+	}
+	return cloneURL(f.proxyURL), true, nil
 }
 
 type fakeLocalEngine struct {
-	status EngineStatus
-	block  chan struct{}
-	t      *testing.T
+	status          EngineStatus
+	block           chan struct{}
+	t               *testing.T
+	lastRuntimeOpts buildRuntimeOpts
+	onBuild         func(ctx context.Context, spec BuildSpec, runtimeOpts buildRuntimeOpts, logFn func(string), progressFn func(string, float64, string)) error
 }
 
 func (e *fakeLocalEngine) Probe(context.Context) EngineStatus { return e.status }
 
-func (e *fakeLocalEngine) BuildAndExport(ctx context.Context, spec BuildSpec, _ string, outputPath string, logFn func(string), progressFn func(string, float64, string)) (localBuildResult, error) {
+func (e *fakeLocalEngine) BuildAndExport(ctx context.Context, spec BuildSpec, _ string, outputPath string, runtimeOpts buildRuntimeOpts, logFn func(string), progressFn func(string, float64, string)) (localBuildResult, error) {
+	e.lastRuntimeOpts = runtimeOpts
 	progressFn("building", 40, "模拟构建中")
 	logFn("step 1: building " + imageRefOf(spec) + " token=mysecret123")
+	if e.onBuild != nil {
+		if err := e.onBuild(ctx, spec, runtimeOpts, logFn, progressFn); err != nil {
+			return localBuildResult{}, err
+		}
+	}
 	if e.block != nil {
 		select {
 		case <-e.block:
@@ -612,7 +639,7 @@ func TestLocalDockerScratchBuildAndLoad(t *testing.T) {
 		t.Fatalf("packBuildContext: %v", err)
 	}
 	outFile := filepath.Join(work, "scratch-bin-0.0.1.tar.gz")
-	res, err := eng.BuildAndExport(context.Background(), spec, ctxTar, outFile, func(string) {}, func(string, float64, string) {})
+	res, err := eng.BuildAndExport(context.Background(), spec, ctxTar, outFile, buildRuntimeOpts{}, func(string) {}, func(string, float64, string) {})
 	if err != nil {
 		t.Fatalf("BuildAndExport: %v", err)
 	}
@@ -644,7 +671,7 @@ func TestMultiPortMappingsAndValidation(t *testing.T) {
 	multi.Ports = []PortMapping{
 		{HostPort: 18080, ContainerPort: 8080, Protocol: "tcp"},
 		{HostPort: 28080, ContainerPort: 8080, Protocol: "TCP"}, // duplicate container port, distinct host port
-		{ContainerPort: 9090},                                   // hostPort omitted -> 9090, protocol omitted -> tcp
+		{ContainerPort: 9090}, // hostPort omitted -> 9090, protocol omitted -> tcp
 		{HostPort: 15353, ContainerPort: 5353, Protocol: "UDP"}, // normalized to udp
 		{HostPort: 15353, ContainerPort: 5353, Protocol: "tcp"}, // same hostPort as udp, distinct protocol
 	}
@@ -910,5 +937,293 @@ func TestMultiPortJSONAndProfilePersistence(t *testing.T) {
 		!strings.Contains(multiPreview.DockerRun, "-p 18080:8080 -p 19090:9090/udp") ||
 		!strings.Contains(multiPreview.DockerCompose, "\"19090:9090/udp\"") {
 		t.Fatalf("reloaded multi-port profile preview mismatch: df=%s run=%s compose=%s", multiPreview.Dockerfile, multiPreview.DockerRun, multiPreview.DockerCompose)
+	}
+}
+
+func TestProxyValidationWarningsAndSecretRedaction(t *testing.T) {
+	dir := t.TempDir()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	hosts := map[string]state.Host{
+		"h-x64": {ID: "h-x64", Name: "x64-srv", Address: "10.0.0.11", Port: 22, Username: "ops", OS: "ubuntu", OSVersion: "24.04", Arch: "amd64", Fingerprint: "SHA256:x64", CredentialReady: true},
+	}
+	fStore := &fakeHostStore{hosts: hosts}
+	fakeLocal := &fakeLocalEngine{
+		t: t,
+		status: EngineStatus{
+			Available: true, Mode: "local", DaemonOS: "linux", DaemonArch: "amd64",
+			BuildxAvailable: true, SupportedPlatforms: []string{"linux/amd64", "linux/arm64"},
+		},
+	}
+	var mu sync.Mutex
+	var events []rpc.Event
+	svc, err := newService(st.DB, fStore, func(context.Context, state.Host) (*ssh.Client, error) {
+		return nil, errors.New("unused")
+	}, dir, func(ev rpc.Event) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.local = fakeLocal
+	t.Cleanup(func() { svc.Close() })
+
+	baseSpec := BuildSpec{
+		ProjectKind:   "java-jar",
+		ImageName:     "demo/proxy-test",
+		ImageTag:      "1.0.0",
+		TargetArch:    "amd64",
+		EngineMode:    "local",
+		ArchiveFormat: "tar.gz",
+	}
+
+	// 1. image.preview warnings for incomplete edit states, custom-dockerfile mirror, and remote+loopback.
+	pSysEmpty := baseSpec
+	pSysEmpty.Proxy = &ImageBuildProxy{Mode: "system"}
+	prev := callRPC[BuildPreview](t, svc, "image.preview", map[string]any{"spec": pSysEmpty})
+	if !strings.Contains(strings.Join(prev.Warnings, "\n"), "尚未配置全局代理") {
+		t.Fatalf("expected unconfigured system proxy warning, got: %v", prev.Warnings)
+	}
+
+	pCustEmpty := baseSpec
+	pCustEmpty.Proxy = &ImageBuildProxy{Mode: "custom"}
+	prev = callRPC[BuildPreview](t, svc, "image.preview", map[string]any{"spec": pCustEmpty})
+	if !strings.Contains(strings.Join(prev.Warnings, "\n"), "尚未填写 HTTP 或 HTTPS 代理地址") {
+		t.Fatalf("expected empty custom proxy warning, got: %v", prev.Warnings)
+	}
+
+	pCustomDF := baseSpec
+	pCustomDF.ProjectKind = "custom-dockerfile"
+	pCustomDF.RegistryMirror = "docker.m.daocloud.io"
+	prev = callRPC[BuildPreview](t, svc, "image.preview", map[string]any{"spec": pCustomDF})
+	if !strings.Contains(strings.Join(prev.Warnings, "\n"), "不会改写原 Dockerfile") {
+		t.Fatalf("expected custom-dockerfile mirror warning, got: %v", prev.Warnings)
+	}
+
+	pRemoteLoop := baseSpec
+	pRemoteLoop.EngineMode = "remote"
+	pRemoteLoop.RemoteHostID = "h-x64"
+	pRemoteLoop.Proxy = &ImageBuildProxy{Mode: "custom", HTTPProxy: "http://127.0.0.1:7890"}
+	prev = callRPC[BuildPreview](t, svc, "image.preview", map[string]any{"spec": pRemoteLoop})
+	if !strings.Contains(strings.Join(prev.Warnings, "\n"), "回环代理") {
+		t.Fatalf("expected remote+loopback custom proxy warning, got: %v", prev.Warnings)
+	}
+
+	fStore.settings.ProxyURL = "http://localhost:7890"
+	pRemoteSysLoop := baseSpec
+	pRemoteSysLoop.EngineMode = "remote"
+	pRemoteSysLoop.RemoteHostID = "h-x64"
+	pRemoteSysLoop.Proxy = &ImageBuildProxy{Mode: "system"}
+	prev = callRPC[BuildPreview](t, svc, "image.preview", map[string]any{"spec": pRemoteSysLoop})
+	if !strings.Contains(strings.Join(prev.Warnings, "\n"), "回环") {
+		t.Fatalf("expected remote+loopback system proxy warning, got: %v", prev.Warnings)
+	}
+	fStore.settings.ProxyURL = ""
+
+	// 2. Unknown field rejection for proxyPassword in image.preview, image.profile.save, and spec.proxy.
+	for _, tc := range []struct {
+		method string
+		body   map[string]any
+	}{
+		{"image.preview", map[string]any{"spec": baseSpec, "proxyPassword": "nope"}},
+		{"image.profile.save", map[string]any{"name": "bad", "spec": baseSpec, "proxyPassword": "nope"}},
+		{"image.build", map[string]any{
+			"requestKey": "r-bad-nested", "sourceToken": "/tmp/a", "outputToken": "/tmp/b", "confirmed": true,
+			"spec": map[string]any{
+				"projectKind": "java-jar", "imageName": "demo/a", "imageTag": "1.0", "targetArch": "amd64",
+				"engineMode": "local", "archiveFormat": "tar.gz",
+				"proxy": map[string]any{"mode": "custom", "httpProxy": "http://u@p:8080", "proxyPassword": "nope"},
+			},
+		}},
+	} {
+		raw, _ := json.Marshal(tc.body)
+		_, err := svc.Handle(context.Background(), tc.method, raw)
+		var fault *rpc.Fault
+		if !errors.As(err, &fault) || fault.Code != "BAD_PARAMS" {
+			t.Fatalf("%s with misplaced proxyPassword: expected BAD_PARAMS, got %v", tc.method, err)
+		}
+	}
+
+	// 3. Strict image.build validation: IMAGE_PROXY_INVALID, IMAGE_PROXY_UNAVAILABLE, IMAGE_MIRROR_INVALID.
+	work := t.TempDir()
+	jar := filepath.Join(work, "demo.jar")
+	createSyntheticZip(t, jar, map[string]string{"META-INF/MANIFEST.MF": "Main-Class: Demo\n"})
+	outArchive := filepath.Join(work, "out.tar.gz")
+
+	expectBuildCode := func(reqKey string, spec BuildSpec, pw string, wantCode string) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{
+			"requestKey": reqKey, "spec": spec, "sourceToken": jar, "outputToken": outArchive, "confirmed": true, "proxyPassword": pw,
+		})
+		_, err := svc.Handle(context.Background(), "image.build", raw)
+		var fault *rpc.Fault
+		if !errors.As(err, &fault) || fault.Code != wantCode {
+			t.Fatalf("req %s: expected %s, got %v", reqKey, wantCode, err)
+		}
+	}
+
+	sCustNoURL := baseSpec
+	sCustNoURL.Proxy = &ImageBuildProxy{Mode: "custom"}
+	expectBuildCode("r-1", sCustNoURL, "", "IMAGE_PROXY_INVALID")
+
+	sEmbeddedPw := baseSpec
+	sEmbeddedPw.Proxy = &ImageBuildProxy{Mode: "custom", HTTPProxy: "http://alice:secret@proxy.local:8080"}
+	expectBuildCode("r-2", sEmbeddedPw, "", "IMAGE_PROXY_INVALID")
+
+	sPwNoUser := baseSpec
+	sPwNoUser.Proxy = &ImageBuildProxy{Mode: "custom", HTTPProxy: "http://proxy.local:8080"}
+	expectBuildCode("r-3", sPwNoUser, "one-time-pw", "IMAGE_PROXY_INVALID")
+
+	sPwOnNone := baseSpec
+	sPwOnNone.Proxy = &ImageBuildProxy{Mode: "none"}
+	expectBuildCode("r-4", sPwOnNone, "one-time-pw", "IMAGE_PROXY_INVALID")
+
+	sPwOnSystem := baseSpec
+	sPwOnSystem.Proxy = &ImageBuildProxy{Mode: "system"}
+	expectBuildCode("r-5", sPwOnSystem, "one-time-pw", "IMAGE_PROXY_INVALID")
+
+	sBadNoProxy := baseSpec
+	sBadNoProxy.Proxy = &ImageBuildProxy{Mode: "custom", HTTPProxy: "http://proxy.local:8080", NoProxy: "localhost;whoami"}
+	expectBuildCode("r-6", sBadNoProxy, "", "IMAGE_PROXY_INVALID")
+
+	sCtrlNoProxy := baseSpec
+	sCtrlNoProxy.Proxy = &ImageBuildProxy{Mode: "custom", HTTPProxy: "http://proxy.local:8080", NoProxy: "\nlocalhost\t"}
+	expectBuildCode("r-6b", sCtrlNoProxy, "", "IMAGE_PROXY_INVALID")
+
+	sBracketIPv4 := baseSpec
+	sBracketIPv4.Proxy = &ImageBuildProxy{Mode: "custom", HTTPProxy: "http://[127.0.0.1]:7890"}
+	expectBuildCode("r-6c", sBracketIPv4, "", "IMAGE_PROXY_INVALID")
+
+	sBadMirror := baseSpec
+	sBadMirror.RegistryMirror = "http://mirror.local"
+	expectBuildCode("r-7", sBadMirror, "", "IMAGE_MIRROR_INVALID")
+
+	// System proxy unconfigured -> IMAGE_PROXY_UNAVAILABLE.
+	expectBuildCode("r-8", pSysEmpty, "", "IMAGE_PROXY_UNAVAILABLE")
+
+	// System proxy vault error -> IMAGE_PROXY_UNAVAILABLE.
+	fStore.proxySet = true
+	fStore.proxyErr = rpc.Error("IMAGE_PROXY_UNAVAILABLE", "vault locked")
+	expectBuildCode("r-9", pSysEmpty, "", "IMAGE_PROXY_UNAVAILABLE")
+	fStore.proxyErr = nil
+	fStore.proxySet = false
+
+	// 4. End-to-end custom proxy with one-time password across http/https/socks5/socks5h + complete secret redaction.
+	secretPw := "My!P@ss/W0rd #2026+secret"
+	for i, scheme := range []string{"http", "https", "socks5", "socks5h"} {
+		sp := baseSpec
+		sp.Proxy = &ImageBuildProxy{
+			Mode:      "custom",
+			HTTPProxy: scheme + "://alice@proxy.example.invalid:8080",
+			NoProxy:   "localhost,.corp.local",
+		}
+		outFile := filepath.Join(work, "out-"+scheme+".tar.gz")
+		fakeLocal.onBuild = func(_ context.Context, _ BuildSpec, ro buildRuntimeOpts, logFn func(string), _ func(string, float64, string)) error {
+			if ro.Proxy == nil || !ro.Proxy.Active() || !ro.Proxy.HasPassword() {
+				return errors.New("expected active authenticated runtime proxy")
+			}
+			// Simulate noisy tool output attempting to leak every encoding of proxyPassword.
+			logFn("raw=" + secretPw)
+			logFn("query=" + url.QueryEscape(secretPw))
+			logFn("path=" + url.PathEscape(secretPw))
+			logFn("userinfo=" + userinfoEscapePassword(secretPw))
+			logFn("Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("alice:"+secretPw)))
+			logFn("url=" + ro.Proxy.HTTPProxy.String())
+			if i == 3 {
+				// Also test error message redaction on failure.
+				return rpc.Error("IMAGE_BASE_PULL_FAILED", "failed via "+ro.Proxy.HTTPProxy.String()+" pw="+secretPw+" q="+url.QueryEscape(secretPw))
+			}
+			return nil
+		}
+		res := callRPC[map[string]string](t, svc, "image.build", map[string]any{
+			"requestKey": "r-ok-" + scheme, "spec": sp, "sourceToken": jar, "outputToken": outFile, "confirmed": true, "proxyPassword": secretPw,
+		})
+		done := waitTaskDone(t, svc, res["taskId"])
+		if i < 3 && done.State != succeeded {
+			t.Fatalf("scheme %s: expected succeeded, got %+v", scheme, done)
+		}
+		if i == 3 && done.State != failed {
+			t.Fatalf("scheme %s: expected failed, got %+v", scheme, done)
+		}
+	}
+
+	// 5. System proxy with vault-backed password works in memory and never leaks.
+	sysSecret := "Vault!Sys/Secret#8899"
+	sysURL, _ := url.Parse("https://sysop@sysproxy.example.invalid:8443")
+	sysURL.User = url.UserPassword("sysop", sysSecret)
+	fStore.proxyURL = sysURL
+	fStore.proxySet = true
+	fakeLocal.onBuild = func(_ context.Context, _ BuildSpec, ro buildRuntimeOpts, logFn func(string), _ func(string, float64, string)) error {
+		if ro.Proxy == nil || ro.Proxy.Mode != "system" || !ro.Proxy.HasPassword() {
+			return errors.New("expected authenticated system runtime proxy")
+		}
+		logFn("sys leak attempt: " + sysSecret + " " + url.QueryEscape(sysSecret))
+		return nil
+	}
+	sysRes := callRPC[map[string]string](t, svc, "image.build", map[string]any{
+		"requestKey": "r-sys-ok", "spec": pSysEmpty, "sourceToken": jar, "outputToken": filepath.Join(work, "out-sys.tar.gz"), "confirmed": true,
+	})
+	if done := waitTaskDone(t, svc, sysRes["taskId"]); done.State != succeeded {
+		t.Fatalf("system proxy build failed: %+v", done)
+	}
+
+	// 6. Audit EVERY secret variant across: emitted RPC events, image.task.list/get, AND raw SQLite files!
+	needles := []string{
+		secretPw,
+		url.QueryEscape(secretPw),
+		url.PathEscape(secretPw),
+		userinfoEscapePassword(secretPw),
+		base64.StdEncoding.EncodeToString([]byte("alice:" + secretPw)),
+		sysSecret,
+		url.QueryEscape(sysSecret),
+		url.PathEscape(sysSecret),
+		userinfoEscapePassword(sysSecret),
+		base64.StdEncoding.EncodeToString([]byte("sysop:" + sysSecret)),
+	}
+
+	mu.Lock()
+	evJSON, _ := json.Marshal(events)
+	mu.Unlock()
+	for _, needle := range needles {
+		if bytes.Contains(evJSON, []byte(needle)) {
+			t.Fatalf("secret variant %q leaked into emitted RPC events", needle)
+		}
+	}
+
+	tasks := callRPC[[]Task](t, svc, "image.task.list", map[string]any{"limit": 20})
+	for _, tk := range tasks {
+		detail := callRPC[taskDetail](t, svc, "image.task.get", map[string]any{"taskId": tk.ID})
+		detailJSON, _ := json.Marshal(detail)
+		for _, needle := range needles {
+			if bytes.Contains(detailJSON, []byte(needle)) {
+				t.Fatalf("secret variant %q leaked into task detail %s", needle, tk.ID)
+			}
+		}
+	}
+
+	// Scan raw SQLite DB, WAL, and SHM files directly on disk.
+	dbEntries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range dbEntries {
+		if ent.IsDir() || !strings.Contains(ent.Name(), ".db") {
+			continue
+		}
+		rawBytes, readErr := os.ReadFile(filepath.Join(dir, ent.Name()))
+		if readErr != nil {
+			continue
+		}
+		for _, needle := range needles {
+			if bytes.Contains(rawBytes, []byte(needle)) {
+				t.Fatalf("secret variant %q leaked into SQLite file %s", needle, ent.Name())
+			}
+		}
 	}
 }

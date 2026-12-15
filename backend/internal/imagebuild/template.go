@@ -145,6 +145,50 @@ func writeEnvAndLabels(b *strings.Builder, spec BuildSpec) {
 	}
 }
 
+// applyRegistryMirror rewrites Docker Hub image references to use the
+// normalized registry mirror prefix while leaving scratch, multi-stage
+// aliases, and non-Docker Hub private registries untouched.
+func applyRegistryMirror(ref, mirror string) string {
+	ref = strings.TrimSpace(ref)
+	mirror = strings.TrimSpace(mirror)
+	if ref == "" || mirror == "" || strings.EqualFold(ref, "scratch") {
+		return ref
+	}
+	first, rest, hasSlash := strings.Cut(ref, "/")
+	if !hasSlash {
+		return mirror + "/library/" + ref
+	}
+	if !strings.ContainsAny(first, ".:") && !strings.EqualFold(first, "localhost") {
+		return mirror + "/" + ref
+	}
+	host := strings.ToLower(first)
+	if host == "docker.io" || host == "index.docker.io" || host == "registry-1.docker.io" {
+		if !strings.Contains(rest, "/") {
+			return mirror + "/library/" + rest
+		}
+		return mirror + "/" + rest
+	}
+	return ref
+}
+
+func appendSpecProxyWarnings(warnings []string, spec BuildSpec) []string {
+	if spec.ProjectKind == "custom-dockerfile" && spec.RegistryMirror != "" {
+		warnings = append(warnings, "自定义 Dockerfile 模式不会改写原 Dockerfile 内容，已配置的镜像加速前缀仅在基础镜像预拉取阶段对 Docker Hub 镜像生效。")
+	}
+	if spec.Proxy != nil && spec.Proxy.Mode == "custom" {
+		if spec.Proxy.HTTPProxy == "" && spec.Proxy.HTTPSProxy == "" {
+			warnings = append(warnings, "已选择自定义代理，但尚未填写 HTTP 或 HTTPS 代理地址；执行打包前请至少填写一项。")
+		} else if spec.EngineMode == "remote" {
+			httpU, _ := parseProxyURL(spec.Proxy.HTTPProxy)
+			httpsU, _ := parseProxyURL(spec.Proxy.HTTPSProxy)
+			if (httpU != nil && isLoopbackHost(httpU.Hostname())) || (httpsU != nil && isLoopbackHost(httpsU.Hostname())) {
+				warnings = append(warnings, "远端 Docker 构建搭配本机回环代理时，基础镜像将由工作站经本机代理预拉取并上传，但远端容器 RUN 阶段无法使用本机回环代理。")
+			}
+		}
+	}
+	return warnings
+}
+
 func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool) (dockerfile, nginxConf string, warnings []string, err error) {
 	warnings = []string{}
 	for _, entry := range spec.Env {
@@ -152,6 +196,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 			warnings = append(warnings, fmt.Sprintf("环境变量 %s 属于敏感凭据，不会固化进镜像层，请在容器启动时通过 -e 或 Compose 注入。", entry.Key))
 		}
 	}
+	warnings = appendSpecProxyWarnings(warnings, spec)
 
 	ports := resolvePortMappings(spec)
 	workDir := defaultWorkDir(spec)
@@ -184,6 +229,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if base == "" {
 			base = "eclipse-temurin:17-jre"
 		}
+		base = applyRegistryMirror(base, spec.RegistryMirror)
 		jarFile := "app.jar"
 		if sourceName != "" && strings.HasSuffix(strings.ToLower(sourceName), ".jar") {
 			jarFile = sourceName
@@ -207,6 +253,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if base == "" {
 			base = "tomcat:9-jre17-temurin"
 		}
+		base = applyRegistryMirror(base, spec.RegistryMirror)
 		ctxName := spec.WarContextPath
 		if ctxName == "" {
 			ctxName = "ROOT"
@@ -242,6 +289,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 				builder = "maven:3.9-eclipse-temurin-17"
 			}
 		}
+		builder = applyRegistryMirror(builder, spec.RegistryMirror)
 		buildCmd := spec.BuildCommand
 		if buildCmd == "" {
 			if tool == "gradle" {
@@ -273,6 +321,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 			if base == "" {
 				base = "tomcat:9-jre17-temurin"
 			}
+			base = applyRegistryMirror(base, spec.RegistryMirror)
 			ctxName := spec.WarContextPath
 			if ctxName == "" {
 				ctxName = "ROOT"
@@ -291,6 +340,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 			if base == "" {
 				base = "eclipse-temurin:17-jre"
 			}
+			base = applyRegistryMirror(base, spec.RegistryMirror)
 			fmt.Fprintf(&b, "FROM %s\n", base)
 			fmt.Fprintf(&b, "WORKDIR %s\n", workDir)
 			writeEnvAndLabels(&b, spec)
@@ -311,10 +361,12 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if builder == "" {
 			builder = "golang:1.24-alpine"
 		}
+		builder = applyRegistryMirror(builder, spec.RegistryMirror)
 		base := spec.BaseImage
 		if base == "" {
 			base = "alpine:3.20"
 		}
+		base = applyRegistryMirror(base, spec.RegistryMirror)
 		mainPath := spec.GoMainPath
 		if mainPath == "" {
 			mainPath = "."
@@ -368,6 +420,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if base == "" {
 			base = "alpine:3.20"
 		}
+		base = applyRegistryMirror(base, spec.RegistryMirror)
 		binName := "app"
 		if sourceName != "" {
 			binName = sourceName
@@ -397,6 +450,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if base == "" {
 			base = "node:20-alpine"
 		}
+		base = applyRegistryMirror(base, spec.RegistryMirror)
 		pm := spec.PackageManager
 		if pm == "" {
 			pm = "npm"
@@ -443,6 +497,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if base == "" {
 			base = "python:3.12-slim"
 		}
+		base = applyRegistryMirror(base, spec.RegistryMirror)
 		deps := spec.PythonDepsFile
 		startCmd := spec.StartCommand
 		if startCmd == "" {
@@ -486,6 +541,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if base == "" {
 			base = "nginx:1.25-alpine"
 		}
+		base = applyRegistryMirror(base, spec.RegistryMirror)
 		nginxConf = renderNginxConf(ports, boolVal(spec.SpaFallback, true), boolVal(spec.EnableGzip, true))
 		fmt.Fprintf(&b, "FROM %s\n", base)
 		writeEnvAndLabels(&b, spec)
@@ -500,10 +556,12 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if builder == "" {
 			builder = "node:20-alpine"
 		}
+		builder = applyRegistryMirror(builder, spec.RegistryMirror)
 		base := spec.BaseImage
 		if base == "" {
 			base = "nginx:1.25-alpine"
 		}
+		base = applyRegistryMirror(base, spec.RegistryMirror)
 		pm := spec.PackageManager
 		if pm == "" {
 			pm = "npm"

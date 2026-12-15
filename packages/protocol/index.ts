@@ -142,6 +142,13 @@ export interface ImagePortMapping {
   containerPort: number;
   protocol?: 'tcp' | 'udp';
 }
+export type ImageProxyMode = 'none' | 'system' | 'custom';
+export interface ImageBuildProxy {
+  mode: ImageProxyMode;
+  httpProxy?: string;
+  httpsProxy?: string;
+  noProxy?: string;
+}
 export interface ImageBuildSpec {
   projectKind: ImageProjectKind;
   imageName: string;
@@ -179,6 +186,8 @@ export interface ImageBuildSpec {
   dockerfilePath?: string;
   dockerfileTarget?: string;
   env?: ImageEnvEntry[];
+  proxy?: ImageBuildProxy;
+  registryMirror?: string;
 }
 export interface ImageSourceInspection {
   sourceName: string;
@@ -303,7 +312,7 @@ export interface CoreMethods {
   'image.engine.probe': [{mode: ImageEngineMode; hostId?: string}, ImageEngineStatus];
   'image.inspect': [{sourceToken: string}, ImageSourceInspection];
   'image.preview': [{spec: ImageBuildSpec; sourceToken?: string}, ImageBuildPreview];
-  'image.build': [{requestKey: string; spec: ImageBuildSpec; sourceToken: string; outputToken: string; confirmed: boolean}, {taskId: string}];
+  'image.build': [{requestKey: string; spec: ImageBuildSpec; sourceToken: string; outputToken: string; confirmed: boolean; proxyPassword?: string}, {taskId: string}];
   'image.deploy': [{requestKey: string; hostId: string; taskId?: string; archiveToken?: string; confirmed: boolean}, {taskId: string}];
   'image.task.list': [{limit?: number; offset?: number; kind?: ImageTaskKind; state?: TaskState}, ImageTask[]];
   'image.task.get': [{taskId: string; afterSeq?: number}, {task: ImageTask; logs: TaskLog[]; truncated?: boolean}];

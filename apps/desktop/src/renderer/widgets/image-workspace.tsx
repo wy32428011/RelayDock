@@ -34,6 +34,7 @@ export function ImageWorkspace({
 }) {
   const [tab, setTab] = useState<ImageTab>('build');
   const [spec, setSpec] = useState<ImageBuildSpec>(() => defaultSpec());
+  const [specResetKey, setSpecResetKey] = useState(0);
   const [source, setSource] = useState<SourceGrant>();
   const [inspection, setInspection] = useState<ImageSourceInspection>();
   const [focusedTaskId, setFocusedTaskId] = useState<string>();
@@ -78,8 +79,10 @@ export function ImageWorkspace({
 
   function applyReusableSpec(nextSpec: ImageBuildSpec, label: string) {
     setSpec(normalizeImageSpec(nextSpec));
+    setSpecResetKey(n => n + 1);
     setTab('build');
-    setFeedback(`已载入「${label}」的构建参数；请重新选择本机应用文件或项目目录后打包。`);
+    const proxyHint = nextSpec.proxy?.mode === 'custom' ? '（自定义代理密码需按需重新填写）' : '';
+    setFeedback(`已载入「${label}」的构建参数${proxyHint}；请重新选择本机应用文件或项目目录后打包。`);
   }
 
   function removeProfile(profile: ImageBuildProfile) {
@@ -132,6 +135,7 @@ export function ImageWorkspace({
         api={api}
         hosts={hosts}
         spec={spec}
+        specResetKey={specResetKey}
         onChangeSpec={next => { setSpec(next); setFeedback(''); }}
         source={source}
         inspection={inspection}
@@ -191,6 +195,13 @@ export function ImageWorkspace({
                     <th scope="row">
                       <div>{profile.name}</div>
                       {profile.description && <small className="rd-w-subtle">{profile.description}</small>}
+                      {(profile.spec.proxy && profile.spec.proxy.mode !== 'none' || profile.spec.registryMirror?.trim()) && (
+                        <div className="rd-w-actions">
+                          {profile.spec.proxy?.mode === 'system' && <span className="rd-w-chip">系统代理</span>}
+                          {profile.spec.proxy?.mode === 'custom' && <span className="rd-w-chip">自定义代理</span>}
+                          {profile.spec.registryMirror?.trim() && <span className="rd-w-chip">镜像加速</span>}
+                        </div>
+                      )}
                     </th>
                     <td>{projectKindLabels[profile.spec.projectKind]}</td>
                     <td><code>{profile.spec.imageName}:{profile.spec.imageTag}</code> · <code>linux/{profile.spec.targetArch}</code></td>

@@ -498,3 +498,64 @@ func TestResourceIndexURLAndNetworkConfig(t *testing.T) {
 	assertFault(t, err, "BAD_PARAMS")
 	assertNoSecrets(t, s, token)
 }
+
+func TestResolveProxy(t *testing.T) {
+	s, vault := testStore(t)
+	ctx := t.Context()
+
+	// 1. Unconfigured proxy returns (nil, false, nil).
+	u, configured, err := s.ResolveProxy(ctx)
+	if err != nil || configured || u != nil {
+		t.Fatalf("expected unconfigured proxy, got u=%v configured=%v err=%v", u, configured, err)
+	}
+
+	// 2. HTTP / SOCKS5 proxy without password.
+	cfg := defaultSettings()
+	cfg.ProxyURL = "http://127.0.0.1:7890"
+	call[Settings](t, s, "settings.save", settingsInput{Settings: cfg})
+	u, configured, err = s.ResolveProxy(ctx)
+	if err != nil || !configured || u == nil || u.String() != "http://127.0.0.1:7890" {
+		t.Fatalf("unexpected http proxy: u=%v configured=%v err=%v", u, configured, err)
+	}
+
+	cfg.ProxyURL = "socks5h://127.0.0.1:1080"
+	call[Settings](t, s, "settings.save", settingsInput{Settings: cfg})
+	u, configured, err = s.ResolveProxy(ctx)
+	if err != nil || !configured || u == nil || u.String() != "socks5h://127.0.0.1:1080" {
+		t.Fatalf("unexpected socks5h proxy: u=%v configured=%v err=%v", u, configured, err)
+	}
+
+	// 3. HTTPS proxy with username and vault-stored password.
+	cfg.ProxyURL = "https://operator@proxy.example.invalid:8443"
+	pw := "SYNTHETIC-PROXY-PASS-9f41!@#"
+	call[Settings](t, s, "settings.save", settingsInput{Settings: cfg, ProxyPassword: &pw})
+	assertNoSecrets(t, s, pw)
+
+	u, configured, err = s.ResolveProxy(ctx)
+	if err != nil || !configured || u == nil || u.User == nil {
+		t.Fatalf("unexpected authenticated proxy: u=%v configured=%v err=%v", u, configured, err)
+	}
+	gotPw, ok := u.User.Password()
+	if !ok || u.User.Username() != "operator" || gotPw != pw {
+		t.Fatalf("expected operator + vault password, got user=%q hasPw=%v", u.User.Username(), ok)
+	}
+
+	// 4. Vault blocked -> returns IMAGE_PROXY_UNAVAILABLE without leaking password.
+	vault.blocked = true
+	u, configured, err = s.ResolveProxy(ctx)
+	if u != nil || !configured {
+		t.Fatalf("expected nil URL with configured=true on vault failure, got u=%v configured=%v", u, configured)
+	}
+	assertFault(t, err, "IMAGE_PROXY_UNAVAILABLE")
+	if strings.Contains(err.Error(), pw) {
+		t.Fatal("password leaked in ResolveProxy error")
+	}
+	vault.blocked = false
+
+	// 5. Corrupt proxyUrl stored directly in DB -> IMAGE_PROXY_UNAVAILABLE.
+	if _, err := s.DB.ExecContext(ctx, `UPDATE preferences SET value = ? WHERE key = 'proxyUrl'`, "ftp://bad-proxy:21"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = s.ResolveProxy(ctx)
+	assertFault(t, err, "IMAGE_PROXY_UNAVAILABLE")
+}

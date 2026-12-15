@@ -385,3 +385,40 @@ func (s *Store) ResourceNetworkConfig(ctx context.Context) (ResourceNetworkConfi
 	}
 	return out, nil
 }
+
+// ResolveProxy loads the saved global proxy URL and, when a proxy password is
+// stored in the OS credential vault, attaches it to an in-memory *url.URL.
+// Callers must never log, persist, or emit the returned URL with credentials.
+// When no global proxy is configured, configured is false and err is nil.
+func (s *Store) ResolveProxy(ctx context.Context) (*url.URL, bool, error) {
+	if err := acquire(ctx, s.secretGate); err != nil {
+		return nil, false, err
+	}
+	defer func() { <-s.secretGate }()
+	cfg, err := s.Settings(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if strings.TrimSpace(cfg.ProxyURL) == "" {
+		return nil, false, nil
+	}
+	proxy, err := normalizeURL(cfg.ProxyURL, true)
+	if err != nil || proxy == nil {
+		return nil, true, rpc.Error("IMAGE_PROXY_UNAVAILABLE", "系统设置中的代理地址无效，请检查系统设置")
+	}
+	refs, err := loadKV(ctx, s.DB, `SELECT key,ref FROM preference_credentials`)
+	if err != nil {
+		return nil, true, err
+	}
+	if refs[proxySecret] != "" {
+		if proxy.Scheme != "https" || proxy.User == nil {
+			return nil, true, rpc.Error("IMAGE_PROXY_UNAVAILABLE", "已保存的系统代理密码与当前代理不匹配，请在系统设置中重新录入")
+		}
+		password, err := s.readSecret(refs[proxySecret])
+		if err != nil || password == "" {
+			return nil, true, rpc.Error("IMAGE_PROXY_UNAVAILABLE", "系统代理密码不可用，请解锁系统凭据库或在系统设置中重新录入")
+		}
+		proxy.User = url.UserPassword(proxy.User.Username(), password)
+	}
+	return proxy, true, nil
+}

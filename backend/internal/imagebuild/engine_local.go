@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,9 +32,22 @@ type localBuildResult struct {
 	ImageID      string
 }
 
+type buildRuntimeOpts struct {
+	Proxy      *runtimeProxyConfig
+	Dockerfile string
+	Redact     func(string) string
+	TLSConfig  *tls.Config
+}
+
+type localProbeMeta struct {
+	buildxVersion           string
+	buildxSupportsOCILayout bool
+	buildxDriver            string
+}
+
 type localEngine interface {
 	Probe(ctx context.Context) EngineStatus
-	BuildAndExport(ctx context.Context, spec BuildSpec, ctxTarGz, outputPath string, logFn func(string), progressFn func(stage string, pct float64, msg string)) (localBuildResult, error)
+	BuildAndExport(ctx context.Context, spec BuildSpec, ctxTarGz, outputPath string, runtimeOpts buildRuntimeOpts, logFn func(string), progressFn func(stage string, pct float64, msg string)) (localBuildResult, error)
 }
 
 type cliLocalEngine struct {
@@ -58,14 +72,20 @@ func findLocalDocker() (string, error) {
 }
 
 func (e *cliLocalEngine) Probe(ctx context.Context) EngineStatus {
+	status, _ := e.probeLocalDetail(ctx)
+	return status
+}
+
+func (e *cliLocalEngine) probeLocalDetail(ctx context.Context) (EngineStatus, localProbeMeta) {
 	status := EngineStatus{
 		Mode:               "local",
 		SupportedPlatforms: []string{},
 	}
+	var meta localProbeMeta
 	bin, err := findLocalDocker()
 	if err != nil {
 		status.Message = "未检测到工作站本机 Docker CLI，请安装并启动 Docker Desktop，或切换为「远端 SSH Docker 主机」构建。"
-		return status
+		return status, meta
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, localProbeTimeout)
@@ -79,7 +99,7 @@ func (e *cliLocalEngine) Probe(ctx context.Context) EngineStatus {
 		} else {
 			status.Message = "已找到 Docker CLI，但本机 Docker 守护进程未启动或不可连接，请先启动 Docker Desktop / dockerd，或改用远端构建机。"
 		}
-		return status
+		return status, meta
 	}
 
 	var parsed struct {
@@ -94,7 +114,7 @@ func (e *cliLocalEngine) Probe(ctx context.Context) EngineStatus {
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(out), &parsed); err != nil || parsed.Server.Version == "" {
 		status.Message = "无法解析本机 Docker 服务状态，请检查 Docker 守护进程是否正常运行。"
-		return status
+		return status, meta
 	}
 
 	status.ClientVersion = parsed.Client.Version
@@ -105,11 +125,15 @@ func (e *cliLocalEngine) Probe(ctx context.Context) EngineStatus {
 		status.SupportedPlatforms = append(status.SupportedPlatforms, "linux/"+status.DaemonArch)
 	}
 
-	// Probe buildx and multi-platform capabilities.
-	if bxErr := exec.CommandContext(probeCtx, bin, "buildx", "version").Run(); bxErr == nil {
+	// Probe buildx version, driver, and multi-platform capabilities.
+	if bxOut, bxErr := exec.CommandContext(probeCtx, bin, "buildx", "version").Output(); bxErr == nil {
 		status.BuildxAvailable = true
+		meta.buildxVersion = strings.TrimSpace(string(bxOut))
+		meta.buildxSupportsOCILayout = buildxSupportsOCILayout(meta.buildxVersion)
 		if inspectOut, inspErr := exec.CommandContext(probeCtx, bin, "buildx", "inspect").Output(); inspErr == nil {
-			for _, p := range parseBuildxPlatforms(string(inspectOut)) {
+			inspectStr := string(inspectOut)
+			meta.buildxDriver = parseBuildxDriver(inspectStr)
+			for _, p := range parseBuildxPlatforms(inspectStr) {
 				if !slices.Contains(status.SupportedPlatforms, p) {
 					status.SupportedPlatforms = append(status.SupportedPlatforms, p)
 				}
@@ -120,13 +144,13 @@ func (e *cliLocalEngine) Probe(ctx context.Context) EngineStatus {
 	if status.DaemonOS != "linux" {
 		status.Available = false
 		status.Message = fmt.Sprintf("检测到本机 Docker %s 当前处于 %s 容器模式，请切换为 Linux 容器模式或使用远端 Linux Docker 主机。", status.ServerVersion, status.DaemonOS)
-		return status
+		return status, meta
 	}
 
 	status.Available = true
 	status.Message = fmt.Sprintf("本机 Docker %s 就绪（Daemon linux/%s；支持平台：%s）",
 		status.ServerVersion, status.DaemonArch, strings.Join(status.SupportedPlatforms, ", "))
-	return status
+	return status, meta
 }
 
 func parseBuildxPlatforms(text string) []string {
@@ -155,14 +179,95 @@ func parseBuildxPlatforms(text string) []string {
 	return out
 }
 
+func buildLocalDockerArgsAndEnv(
+	spec BuildSpec,
+	targetPlatform, ref, dfAbs, ctxDir, rawTar string,
+	status EngineStatus,
+	meta localProbeMeta,
+	pulled prePullResult,
+	proxy *runtimeProxyConfig,
+	hostOS string,
+) (args []string, extraEnv []string, notes []string) {
+	if status.BuildxAvailable {
+		args = []string{
+			"buildx", "build",
+			"--platform", targetPlatform,
+			"-t", ref,
+			"-f", dfAbs,
+			"--progress=plain",
+			"--output", "type=docker,dest=" + rawTar,
+		}
+		for _, bc := range pulled.Contexts {
+			args = append(args, "--build-context", bc.FromRef+"=oci-layout://"+bc.OCILayoutDir)
+		}
+	} else {
+		args = []string{"build", "--platform", targetPlatform, "-t", ref, "-f", dfAbs}
+	}
+	if spec.ProjectKind == "custom-dockerfile" && spec.DockerfileTarget != "" {
+		args = append(args, "--target", spec.DockerfileTarget)
+	}
+
+	if proxy.Active() {
+		rewriteHost := ""
+		if proxy.IsLoopback() {
+			if hostOS == "windows" || hostOS == "darwin" {
+				rewriteHost = "host.docker.internal"
+				notes = append(notes, "[local] 检测到本机回环代理，构建容器 RUN 阶段将自动映射为 host.docker.internal")
+			} else {
+				// Linux: use --network=host when classic docker build or buildx docker driver;
+				// avoid --network=host on docker-container / remote drivers where it is disallowed by default.
+				if !status.BuildxAvailable || meta.buildxDriver == "" || meta.buildxDriver == "docker" {
+					args = append(args, "--network=host")
+					notes = append(notes, "[local] 检测到本机回环代理，构建容器 RUN 阶段将启用 --network=host 访问本机代理")
+				} else {
+					rewriteHost = "host.docker.internal"
+					args = append(args, "--add-host=host.docker.internal:host-gateway")
+					notes = append(notes, fmt.Sprintf("[local] 检测到本机回环代理与 %s Buildx 驱动，已跳过 --network=host 并改用 host.docker.internal 映射（若代理仅监听 127.0.0.1，请允许局域网访问或改用 docker 驱动）", meta.buildxDriver))
+				}
+			}
+		}
+		envPairs, argNames := proxy.buildArgEnvEntries(rewriteHost)
+		extraEnv = envPairs
+		// Pass key-only --build-arg KEY so proxy URLs and passwords never appear in process argv.
+		for _, name := range argNames {
+			args = append(args, "--build-arg", name)
+		}
+	}
+
+	args = append(args, ctxDir)
+	return args, extraEnv, notes
+}
+
+func mergeProcessEnv(base, overrides []string) []string {
+	if len(overrides) == 0 {
+		return nil
+	}
+	overrideKeys := make(map[string]bool, len(overrides))
+	for _, entry := range overrides {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			overrideKeys[strings.ToUpper(k)] = true
+		}
+	}
+	merged := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		if k, _, ok := strings.Cut(entry, "="); ok && overrideKeys[strings.ToUpper(k)] {
+			continue
+		}
+		merged = append(merged, entry)
+	}
+	merged = append(merged, overrides...)
+	return merged
+}
+
 func (e *cliLocalEngine) BuildAndExport(
 	ctx context.Context,
 	spec BuildSpec,
 	ctxTarGz, outputPath string,
+	runtimeOpts buildRuntimeOpts,
 	logFn func(string),
 	progressFn func(stage string, pct float64, msg string),
 ) (localBuildResult, error) {
-	status := e.Probe(ctx)
+	status, meta := e.probeLocalDetail(ctx)
 	if !status.Available {
 		return localBuildResult{}, rpc.Error("DOCKER_UNAVAILABLE", status.Message)
 	}
@@ -200,23 +305,53 @@ func (e *cliLocalEngine) BuildAndExport(
 	ref := imageRefOf(spec)
 	rawTar := filepath.Join(tmpDir, "image.tar")
 
+	// Pre-pull base images via Go OCI v2 client when proxy or custom-dockerfile mirror is active.
+	var pulled prePullResult
+	if shouldPrePull(spec, runtimeOpts.Proxy) {
+		dfContent := runtimeOpts.Dockerfile
+		if diskBytes, readErr := os.ReadFile(dfAbs); readErr == nil && len(diskBytes) > 0 {
+			dfContent = string(diskBytes)
+		}
+		preferOCILayout := status.BuildxAvailable && meta.buildxSupportsOCILayout
+		pulled, err = prePullBaseImages(buildCtx, ociPullOptions{
+			Spec:            spec,
+			Dockerfile:      dfContent,
+			DaemonArch:      status.DaemonArch,
+			Proxy:           runtimeOpts.Proxy,
+			WorkDir:         filepath.Join(tmpDir, "base-images"),
+			PreferOCILayout: preferOCILayout,
+			TLSConfig:       runtimeOpts.TLSConfig,
+			Redact:          runtimeOpts.Redact,
+			LogFn:           logFn,
+			ProgressFn:      progressFn,
+			ProgressStart:   14,
+			ProgressEnd:     23,
+		})
+		if err != nil {
+			return localBuildResult{}, err
+		}
+		if !preferOCILayout && pulled.LoadTarPath != "" {
+			progressFn("pulling", 24, "正在向本机 Docker 注入预拉取的基础镜像")
+			logFn("[local] 当前本机环境未启用 Buildx >= 0.10，将通过 docker load 注入预拉取的基础镜像")
+			if loadErr := runLocalCommandStream(buildCtx, bin, []string{"load", "-i", pulled.LoadTarPath}, nil, runtimeOpts.Redact, logFn); loadErr != nil {
+				if ctx.Err() != nil {
+					return localBuildResult{}, ctx.Err()
+				}
+				return localBuildResult{}, rpc.Error("IMAGE_BASE_PULL_FAILED", "本机 docker load 导入预拉取基础镜像失败，请查看构建日志")
+			}
+		}
+	}
+
 	progressFn("building", 25, fmt.Sprintf("正在通过本机 Docker 构建 %s（%s）", ref, targetPlatform))
 	logFn(fmt.Sprintf("[local] 开始构建镜像 %s，目标平台 %s", ref, targetPlatform))
 
+	args, extraEnv, notes := buildLocalDockerArgsAndEnv(spec, targetPlatform, ref, dfAbs, ctxDir, rawTar, status, meta, pulled, runtimeOpts.Proxy, runtime.GOOS)
+	for _, note := range notes {
+		logFn(note)
+	}
+
 	if status.BuildxAvailable {
-		args := []string{
-			"buildx", "build",
-			"--platform", targetPlatform,
-			"-t", ref,
-			"-f", dfAbs,
-			"--progress=plain",
-			"--output", "type=docker,dest=" + rawTar,
-		}
-		if spec.ProjectKind == "custom-dockerfile" && spec.DockerfileTarget != "" {
-			args = append(args, "--target", spec.DockerfileTarget)
-		}
-		args = append(args, ctxDir)
-		if err := runLocalCommandStream(buildCtx, bin, args, logFn); err != nil {
+		if err := runLocalCommandStream(buildCtx, bin, args, extraEnv, runtimeOpts.Redact, logFn); err != nil {
 			if ctx.Err() != nil {
 				return localBuildResult{}, ctx.Err()
 			}
@@ -224,12 +359,7 @@ func (e *cliLocalEngine) BuildAndExport(
 		}
 	} else {
 		// Classic same-arch fallback when buildx plugin is absent.
-		args := []string{"build", "--platform", targetPlatform, "-t", ref, "-f", dfAbs}
-		if spec.ProjectKind == "custom-dockerfile" && spec.DockerfileTarget != "" {
-			args = append(args, "--target", spec.DockerfileTarget)
-		}
-		args = append(args, ctxDir)
-		if err := runLocalCommandStream(buildCtx, bin, args, logFn); err != nil {
+		if err := runLocalCommandStream(buildCtx, bin, args, extraEnv, runtimeOpts.Redact, logFn); err != nil {
 			if ctx.Err() != nil {
 				return localBuildResult{}, ctx.Err()
 			}
@@ -237,21 +367,21 @@ func (e *cliLocalEngine) BuildAndExport(
 		}
 		progressFn("exporting", 70, "正在执行 docker save 导出镜像包")
 		logFn("[local] 正在导出镜像归档...")
-		if err := runLocalCommandStream(buildCtx, bin, []string{"save", "-o", rawTar, ref}, logFn); err != nil {
+		if err := runLocalCommandStream(buildCtx, bin, []string{"save", "-o", rawTar, ref}, nil, runtimeOpts.Redact, logFn); err != nil {
 			return localBuildResult{}, rpc.Error("IMAGE_BUILD_FAILED", "本机 docker save 导出失败")
 		}
 	}
 
 	progressFn("verifying", 82, "正在核验镜像归档架构与清单")
-	meta, err := inspectDockerArchive(rawTar)
+	metaArch, err := inspectDockerArchive(rawTar)
 	if err != nil {
 		return localBuildResult{}, err
 	}
-	if meta.OS != "linux" || meta.Architecture != spec.TargetArch {
+	if metaArch.OS != "linux" || metaArch.Architecture != spec.TargetArch {
 		return localBuildResult{}, rpc.Error("ARCH_MISMATCH",
-			fmt.Sprintf("构建产物实际架构为 %s/%s，与目标 linux/%s 不符，已中止导出", meta.OS, meta.Architecture, spec.TargetArch))
+			fmt.Sprintf("构建产物实际架构为 %s/%s，与目标 linux/%s 不符，已中止导出", metaArch.OS, metaArch.Architecture, spec.TargetArch))
 	}
-	logFn(fmt.Sprintf("[local] 架构校验通过：%s/%s，Image ID: %s", meta.OS, meta.Architecture, meta.ImageID))
+	logFn(fmt.Sprintf("[local] 架构校验通过：%s/%s，Image ID: %s", metaArch.OS, metaArch.Architecture, metaArch.ImageID))
 
 	progressFn("exporting", 90, fmt.Sprintf("正在封装 %s 并计算 SHA-256", spec.ArchiveFormat))
 	written, digest, err := finalizeExportArchive(buildCtx, rawTar, outputPath, spec.ArchiveFormat)
@@ -262,12 +392,15 @@ func (e *cliLocalEngine) BuildAndExport(
 	return localBuildResult{
 		OutputBytes:  written,
 		OutputSha256: digest,
-		ImageID:      meta.ImageID,
+		ImageID:      metaArch.ImageID,
 	}, nil
 }
 
-func runLocalCommandStream(ctx context.Context, bin string, args []string, logFn func(string)) error {
+func runLocalCommandStream(ctx context.Context, bin string, args []string, extraEnv []string, redact func(string) string, logFn func(string)) error {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if len(extraEnv) > 0 {
+		cmd.Env = mergeProcessEnv(os.Environ(), extraEnv)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -286,7 +419,7 @@ func runLocalCommandStream(ctx context.Context, bin string, args []string, logFn
 		scanner := bufio.NewScanner(r)
 		scanner.Buffer(make([]byte, 8192), 256*1024)
 		for scanner.Scan() {
-			line := safeLine(scanner.Text(), 2000)
+			line := safeLineWithRedact(scanner.Text(), 2000, redact)
 			if line != "" && logFn != nil {
 				mu.Lock()
 				logFn(line)
