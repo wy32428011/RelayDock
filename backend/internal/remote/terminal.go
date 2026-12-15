@@ -1,11 +1,13 @@
 package remote
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,17 +17,32 @@ import (
 	"remoteinstaller.local/core/internal/rpc"
 )
 
-const terminalChunk = 16 * 1024
+const (
+	terminalChunk        = 16 * 1024
+	terminalCloseTimeout = 2 * time.Second
+)
 
 type terminal struct {
-	id      string
-	client  *ssh.Client
-	session *ssh.Session
-	input   io.Writer
-	closing atomic.Bool
-	done    chan struct{}
-	actions chan struct{}
-	output  *terminalOutput
+	id        string
+	hostID    string
+	createdAt string
+	rows      int
+	cols      int
+	client    *ssh.Client
+	session   *ssh.Session
+	input     io.Writer
+	closing   atomic.Bool
+	done      chan struct{}
+	actions   chan struct{}
+	output    *terminalOutput
+}
+
+type terminalSession struct {
+	SessionID string `json:"sessionId"`
+	HostID    string `json:"hostId"`
+	Rows      int    `json:"rows"`
+	Cols      int    `json:"cols"`
+	CreatedAt string `json:"createdAt"`
 }
 
 type terminalOutput struct {
@@ -49,11 +66,16 @@ func (o *terminalOutput) Write(b []byte) (int, error) {
 	return size, nil
 }
 
-func (o *terminalOutput) closed(reason string) {
+func (o *terminalOutput) closed(reason, cause string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.seq++
-	o.emit(rpc.Event{Topic: "terminal.closed", SessionID: o.id, Seq: o.seq, Data: map[string]string{"reason": reason}})
+	o.emit(rpc.Event{
+		Topic:     "terminal.closed",
+		SessionID: o.id,
+		Seq:       o.seq,
+		Data:      map[string]string{"reason": reason, "cause": cause},
+	})
 }
 
 func validDimensions(rows, cols int) bool {
@@ -96,7 +118,15 @@ func (s *Service) openTerminal(ctx context.Context, raw json.RawMessage) (any, e
 	defer cancel()
 	stop := context.AfterFunc(setup, closeTransport(client))
 	defer stop()
-	t := &terminal{id: rpc.ID(), client: client, done: make(chan struct{}), actions: make(chan struct{}, 1)}
+	t := &terminal{
+		id:      rpc.ID(),
+		hostID:  p.HostID,
+		rows:    p.Rows,
+		cols:    p.Cols,
+		client:  client,
+		done:    make(chan struct{}),
+		actions: make(chan struct{}, 1),
+	}
 	t.output = &terminalOutput{id: t.id, emit: s.emit}
 	t.session, err = client.NewSession()
 	if err == nil {
@@ -115,34 +145,63 @@ func (s *Service) openTerminal(ctx context.Context, raw json.RawMessage) (any, e
 	if err != nil {
 		return nil, rpc.Error("TERMINAL_UNAVAILABLE", "远程 SSH 服务未开启 PTY 或无法启动登录 Shell")
 	}
+	t.createdAt = time.Now().UTC().Format(time.RFC3339)
 	s.mu.Lock()
 	if s.life.Err() != nil {
 		s.mu.Unlock()
 		return nil, context.Canceled
 	}
 	s.terminals[t.id] = t
+	s.wg.Add(1)
 	s.mu.Unlock()
 	transferred = true
 	go s.waitTerminal(t)
 	return map[string]string{"sessionId": t.id}, nil
 }
 
+func (s *Service) listTerminals(raw json.RawMessage) (any, error) {
+	if err := rpc.Decode(raw, &struct{}{}); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	sessions := make([]terminalSession, 0, len(s.terminals))
+	for _, t := range s.terminals {
+		sessions = append(sessions, terminalSession{
+			SessionID: t.id,
+			HostID:    t.hostID,
+			Rows:      t.rows,
+			Cols:      t.cols,
+			CreatedAt: t.createdAt,
+		})
+	}
+	s.mu.Unlock()
+	slices.SortFunc(sessions, func(a, b terminalSession) int {
+		if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.SessionID, b.SessionID)
+	})
+	return sessions, nil
+}
+
 func (s *Service) waitTerminal(t *terminal) {
+	defer s.wg.Done()
 	err := t.session.Wait()
+	closing := t.closing.Load() || s.life.Err() != nil
 	_ = t.client.Close()
-	close(t.done)
 	s.mu.Lock()
 	delete(s.terminals, t.id)
-	s.mu.Unlock()
 	<-s.slots
-	reason := "远程终端连接已中断。"
+	s.mu.Unlock()
+	close(t.done)
+	reason, cause := "远程终端连接已中断。", "disconnected"
 	var exit *ssh.ExitError
-	if t.closing.Load() || s.life.Err() != nil {
-		reason = "终端已关闭。"
+	if closing {
+		reason, cause = "终端已关闭。", "closed"
 	} else if err == nil || errors.As(err, &exit) {
-		reason = "远程 Shell 已退出。"
+		reason, cause = "远程 Shell 已退出。", "exited"
 	}
-	t.output.closed(reason)
+	t.output.closed(reason, cause)
 }
 
 func (s *Service) terminalAction(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -185,7 +244,15 @@ func (s *Service) terminalAction(ctx context.Context, method string, raw json.Ra
 			return nil, rpc.Error("BAD_PARAMS", "终端行列数须为 1–1000")
 		}
 		id = p.SessionID
-		apply = func(t *terminal) error { return t.session.WindowChange(p.Rows, p.Cols) }
+		apply = func(t *terminal) error {
+			if err := t.session.WindowChange(p.Rows, p.Cols); err != nil {
+				return err
+			}
+			s.mu.Lock()
+			t.rows, t.cols = p.Rows, p.Cols
+			s.mu.Unlock()
+			return nil
+		}
 	case "terminal.close":
 		var p struct {
 			SessionID string `json:"sessionId"`
@@ -205,6 +272,13 @@ func (s *Service) terminalAction(ctx context.Context, method string, raw json.Ra
 		if t != nil {
 			t.closing.Store(true)
 			_ = t.client.Close()
+			timer := time.NewTimer(terminalCloseTimeout)
+			defer timer.Stop()
+			select {
+			case <-t.done:
+			case <-ctx.Done():
+			case <-timer.C:
+			}
 		}
 		return okResult{OK: true}, nil
 	}

@@ -132,11 +132,17 @@ try {
     );
   }
 
+  const workNav = window.getByRole('navigation', { name: '主机工作区功能' });
+  await expect(workNav.getByRole('button', { name: '工作区', exact: true })).toBeVisible();
+  await expect(workNav.getByRole('button', { name: '终端', exact: true })).toHaveCount(0);
+
   const panes = [
-    ['主机工作区功能', '终端', '远程终端'],
     ['主机工作区功能', '远端文件', '远程文件'],
     ['主机工作区功能', '脚本库', '脚本与配置'],
     ['主机工作区功能', '自定义部署', '自定义部署'],
+    ['主机工作区功能', '工作区', '主机路由单'],
+    ['功能模式', '终端', '远程终端'],
+    ['功能模式', '主机工作台', '主机路由单'],
     ['全局工具', '镜像打包', '镜像打包'],
     ['全局工具', '离线资源', '离线资源库'],
     ['全局工具', '任务历史', '任务历史'],
@@ -144,7 +150,12 @@ try {
   ];
   for (const [navigation, button, heading] of panes) {
     await window.getByRole('navigation', { name: navigation }).getByRole('button', { name: button, exact: true }).click();
-    await expect(window.getByRole('heading', { level: 2, name: heading, exact: true })).toBeVisible();
+    if (button === '终端') {
+      await expect(window.getByRole('heading', { level: 2, name: /远程终端/ })).toBeVisible();
+      await expect(workNav).toHaveCount(0);
+    } else {
+      await expect(window.getByRole('heading', { level: 2, name: heading, exact: true })).toBeVisible();
+    }
     if (button === '自定义部署') {
       await window.getByRole('button', { name: '新建', exact: true }).click();
       const kind = window.getByRole('combobox', { name: '类型', exact: true });

@@ -66,6 +66,12 @@ export interface ResourceDownloadTask {
   replaceOld: boolean; replacedDigests?: string[]; errorCode?: string;
   createdAt: string; updatedAt: string; seq: number;
 }
+export interface TerminalSession {
+  sessionId: string; hostId: string; rows: number; cols: number; createdAt: string;
+}
+export type TerminalClosedCause = 'closed' | 'exited' | 'disconnected';
+export type TerminalOutputEventData = { bytesB64: string };
+export type TerminalClosedEventData = { reason: string; cause?: TerminalClosedCause };
 export interface FileEntry { name: string; path: string; size: number; directory: boolean; modifiedAt?: string; link?: boolean; mode?: number }
 export interface CustomApp {
   id: string; name: string; kind: 'SUPPORT' | 'GENERIC' | 'CUSTOM'; description: string; directory: string;
@@ -274,6 +280,7 @@ export interface CoreMethods {
   'resource.download.cancel': [{taskId: string}, {ok: boolean}];
   'resource.download.clear': [Empty, {ok: boolean}];
   'terminal.open': [{hostId: string; rows: number; cols: number}, {sessionId: string}];
+  'terminal.list': [Empty, TerminalSession[]];
   'terminal.input': [{sessionId: string; bytesB64: string}, {ok: boolean}];
   'terminal.resize': [{sessionId: string; rows: number; cols: number}, {ok: boolean}];
   'terminal.close': [{sessionId: string}, {ok: boolean}];
@@ -317,7 +324,7 @@ export const coreMethods = [
   'operation.validate','operation.start','operation.batch','operation.list','operation.get','operation.cancel','operation.clearLogs',
   'resource.list','resource.inspect','resource.import','resource.delete',
   'resource.remote.list','resource.download.start','resource.download.list','resource.download.cancel','resource.download.clear',
-  'terminal.open','terminal.input','terminal.resize','terminal.close',
+  'terminal.open','terminal.list','terminal.input','terminal.resize','terminal.close',
   'files.list','files.read','files.write','files.mkdir','files.rename','files.delete','files.upload','files.download','files.transfer','files.archive','files.extract','files.chmod',
   'custom.list','custom.save','custom.delete','custom.run',
   'image.engine.probe','image.inspect','image.preview','image.build','image.deploy',

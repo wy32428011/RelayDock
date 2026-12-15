@@ -4,6 +4,26 @@
 
 ---
 
+## v0.1.15（2026-12-15）
+
+### 变更内容：将终端升级为独立功能，支持同时打开多台服务器终端与分屏协作
+
+1. **扩展跨进程终端协议契约与共享测试夹具**
+   - 在 `packages/protocol/index.ts` 新增 `terminal.list` 受控核心方法，以及 `TerminalSession`、`TerminalClosedCause`（`'closed' | 'exited' | 'disconnected'`）、`TerminalOutputEventData` 与 `TerminalClosedEventData` 类型定义，并同步补齐 `testdata/protocol.jsonl` 正反例夹具与 `tests/protocol.test.mjs`、`backend/internal/rpc/rpc_test.go`、`tests/core-stdio.test.mjs` 契约和 stdio 测试。
+2. **增强 Go 核心并发终端管理、元信息查询与优雅回收**
+   - 在 `backend/internal/remote/service.go` 与 `terminal.go` 将并发终端会话上限从 12 提升至 24（`maxTerminals = 24`），记录会话元信息（`sessionId`、`hostId`、`rows`、`cols`、`createdAt`）并实现 `terminal.list` 查询。
+   - 修复 `terminal.close` 与后台回收之间的槽位释放竞态，完善 `Service.Close()` 退出时对所有活跃终端与协程的优雅排空，在 `terminal.closed` 事件中补充结构化 `cause` 字段，并新增 `backend/internal/remote/terminal_test.go` 多机并发与并发关闭回归单测。
+3. **补齐 Electron 主进程终端生命周期治理与错误码中文化**
+   - 在 `apps/desktop/src/main/validation.ts`、`faults.ts` 与 `desktop.ts` 补齐 `terminal.list` 参数校验，完善 `TERMINAL_CLOSED`、`TERMINAL_LIMIT`、`TERMINAL_UNAVAILABLE`、`TRUST_REQUIRED`、`HOST_CONFLICT` 及 `TERMINAL_*` 兜底简体中文错误文案映射。
+   - 新增应用退出前活跃终端会话二次确认提醒，以及渲染进程重载或崩溃时自动清理后端孤儿终端会话的守护机制，并在 `apps/desktop/src/main/boundary.test.ts` 补充对应边界测试。
+4. **将「终端」升格为顶栏独立多服务器工作区并支持分屏协作**
+   - 在 `apps/desktop/src/renderer/App.tsx`、`hosts.tsx`、`overview.tsx`、`base.css`、`widgets/index.tsx`、`widgets/terminal.tsx`、`widgets/terminal-layout.ts` 与 `widgets/widgets.css` 将「终端」升级为顶栏独立顶层功能页并实现全页常驻保活（切换其他功能页或编辑主机配置均不断开已建立的终端会话），在主机列表与概览页保留直达「打开终端」快捷入口。
+   - 内置多服务器启动器（支持多选主机一键并发打开多台终端）与视口自适配服务器选择器，支持单屏、左右分屏、上下分屏、四分屏零卸载同屏交互及右侧 SFTP 文件抽屉随当前焦点窗格联动；修复并发 `opening` 阶段输出缓冲防污染问题与亮色主题终端标签/按钮对比度，并补齐 `apps/desktop/src/renderer/widgets/widgets.test.tsx`、`tests/workbench.test.tsx` 与 `tests/desktop-smoke.mjs` 单测和桌面冒烟验证。
+5. **同步升级版本号至 `0.1.15`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 版本号为 `0.1.15`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.14（2026-12-14）
 
 ### 变更内容：修复远程终端复制粘贴失效问题并完善跨平台快捷键与右键菜单

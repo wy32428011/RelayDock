@@ -334,3 +334,38 @@ test('session permission policy permits clipboard only for the trusted main rend
   }
 }));
 
+test('terminal.list validation accepts only empty objects and rejects unexpected or non-object params', () => {
+  assert.equal(isMethod('terminal.list'), true);
+  assert.doesNotThrow(() => validate('terminal.list', {}));
+  assert.throws(() => validate('terminal.list', { hostId: 'host-1' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('terminal.list', { extra: undefined }), code('BAD_PARAMS'));
+  assert.throws(() => validate('terminal.list', null), code('BAD_PARAMS'));
+  assert.throws(() => validate('terminal.list', []), code('BAD_PARAMS'));
+  assert.throws(() => validate('terminal.list', 'host-1'), code('BAD_PARAMS'));
+  assert.throws(() => validate('terminal.list', 123), code('BAD_PARAMS'));
+  assert.throws(() => validate('terminal.list', undefined), code('BAD_PARAMS'));
+});
+
+test('fault mappings provide clear Simplified Chinese messages for terminal and host error codes', () => {
+  const cases: readonly [string, string, boolean][] = [
+    ['TERMINAL_LIMIT', '已达到同时打开的终端数量上限，请关闭部分终端后再试。', true],
+    ['TERMINAL_UNAVAILABLE', '无法启动远端终端会话，请检查主机的 SSH 与 Shell 配置。', false],
+    ['TERMINAL_CLOSED', '该终端会话已关闭，请重新连接。', false],
+    ['TRUST_REQUIRED', '该主机尚未完成指纹核对，请先核对主机指纹后再连接。', false],
+    ['HOST_CONFLICT', '主机配置已被其他操作更新，请刷新后重试。', false],
+  ];
+  for (const [faultCode, expectedMessage, retryable] of cases) {
+    assert.deepEqual(coreFault({ code: faultCode, message: 'raw core text /secret/path', retryable }).fault, {
+      code: faultCode,
+      message: expectedMessage,
+      retryable,
+    });
+  }
+
+  const unknownTerminal = coreFault({ code: 'TERMINAL_UNKNOWN_STATE', message: 'raw upstream stderr', retryable: true }).fault;
+  assert.equal(unknownTerminal.code, 'TERMINAL_UNKNOWN_STATE');
+  assert.equal(unknownTerminal.retryable, true);
+  assert.equal(unknownTerminal.message, '终端操作未完成，请检查连接状态或重新打开终端。');
+  assert.ok(!unknownTerminal.message.includes('raw upstream stderr'));
+  assert.notEqual(unknownTerminal.message, '操作未完成，请检查输入、连接和访问权限。');
+});

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import {
   Archive, CircleAlert, CircleCheck, Clock3, CodeXml, Download, Files, LayoutPanelTop, ListTodo, MoonStar,
   Package, RefreshCw, Server, Settings2, Sun, Terminal, Workflow,
@@ -14,10 +14,12 @@ import type { OperationSelection } from './overview';
 import { mergeTasks, TaskDialog, TaskRail, useTaskFeed } from './tasks';
 import { EmptyState, Modal, Notice, Spinner } from './ui';
 import { WorkspacePane } from './widgets';
+import type { TerminalOpenRequest, TerminalWorkspaceSummary } from './widgets/terminal';
+
+const TerminalPane = lazy(() => import('./widgets/terminal').then((module) => ({ default: module.TerminalPane })));
 
 const workPages = [
   { id: 'overview', label: '工作区', icon: LayoutPanelTop },
-  { id: 'terminal', label: '终端', icon: Terminal },
   { id: 'files', label: '远端文件', icon: Files },
   { id: 'scripts', label: '脚本库', icon: CodeXml },
   { id: 'deploy', label: '自定义部署', icon: Workflow },
@@ -28,7 +30,8 @@ const toolPages = [
   { id: 'history', label: '任务历史', icon: Clock3 },
   { id: 'settings', label: '设置', icon: Settings2 },
 ] as const;
-type Page = (typeof workPages | typeof toolPages)[number]['id'];
+type NonTerminalPage = (typeof workPages | typeof toolPages)[number]['id'];
+type Page = NonTerminalPage | 'terminal';
 type HostAction = { kind: 'add' } | { kind: 'edit' | 'remove'; host: Host };
 type Health = { phase: 'preview' | 'checking' | 'ready' | 'offline'; status?: CoreStatus; detail?: string };
 
@@ -98,6 +101,7 @@ function Brand() {
 
 export function App({ api = readBridge() }: { api?: Bridge }) {
   const [page, setPage] = useState<Page>('overview');
+  const [lastWorkPage, setLastWorkPage] = useState<NonTerminalPage>('overview');
   const [theme, setTheme] = useState<Theme>('dark');
   const [revision, setRevision] = useState(0);
   const [dataRevision, setDataRevision] = useState(0);
@@ -114,7 +118,9 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
   const [drawer, setDrawer] = useState<'hosts' | 'tasks'>();
   const [feedback, setFeedback] = useState('');
   const [updateState, setUpdateState] = useState<UpdateState>();
-  const [terminalRequest, setTerminalRequest] = useState<{ hostId: string; nonce: number; forceNew?: boolean }>();
+  const [terminalMounted, setTerminalMounted] = useState(false);
+  const [terminalSummary, setTerminalSummary] = useState<TerminalWorkspaceSummary>({ total: 0, connected: 0, connecting: 0 });
+  const [terminalRequest, setTerminalRequest] = useState<TerminalOpenRequest>();
   const small = useMedia('(max-width: 760px)');
   const tasksInDrawer = useMedia('(max-width: 1120px)');
   const terminalMode = page === 'terminal';
@@ -132,6 +138,10 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
   useEffect(() => {
     document.documentElement.dataset.theme = lightTheme ? 'light' : 'dark';
   }, [lightTheme]);
+
+  useEffect(() => {
+    if (terminalMode && ready && api) setTerminalMounted(true);
+  }, [api, ready, terminalMode]);
 
   useEffect(() => {
     if (!api || !ready) return;
@@ -185,36 +195,60 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
   }
 
   function navigate(next: Page) {
+    if (next === 'terminal') {
+      if (ready && api) setTerminalMounted(true);
+    } else {
+      setLastWorkPage(next);
+    }
     setPage(next);
     setDrawer(undefined);
   }
 
+  function openTerminalForHost(id: string, forceNew = true) {
+    setSelectedId(id);
+    setDrawer(undefined);
+    if (ready && api) setTerminalMounted(true);
+    setPage('terminal');
+    setTerminalRequest((prev) => ({ hostId: id, nonce: (prev?.nonce ?? 0) + 1, forceNew, autoConnect: true }));
+  }
+
   function selectHost(id: string) {
-    setSelectedId(id);
-    setDrawer(undefined);
     if (page === 'terminal') {
-      setTerminalRequest((prev) => ({ hostId: id, nonce: (prev?.nonce ?? 0) + 1, forceNew: false }));
+      openTerminalForHost(id, false);
+      return;
     }
-    if (toolPages.some((item) => item.id === page)) setPage('overview');
-  }
-
-  function openNewTerminal(id: string) {
     setSelectedId(id);
     setDrawer(undefined);
-    setTerminalRequest((prev) => ({ hostId: id, nonce: (prev?.nonce ?? 0) + 1, forceNew: true }));
+    if (toolPages.some((item) => item.id === page)) {
+      setLastWorkPage('overview');
+      setPage('overview');
+    }
   }
 
-  function startAdd() {
+  const startAdd = useCallback(() => {
     if (!ready) return;
     setDrawer(undefined);
     setHostAction({ kind: 'add' });
-  }
+  }, [ready]);
+
+  const openEditHost = useCallback((target: Host) => {
+    setHostAction({ kind: 'edit', host: target });
+  }, []);
+
+  const handleTerminalSummary = useCallback((next: TerminalWorkspaceSummary) => {
+    setTerminalSummary((prev) => (
+      prev.total === next.total && prev.connected === next.connected && prev.connecting === next.connecting ? prev : next
+    ));
+  }, []);
 
   function hostSaved(saved: Host) {
     setHosts((current) => current.some((item) => item.id === saved.id) ? current.map((item) => item.id === saved.id ? saved : item) : [...current, saved]);
     setHostAction(undefined);
     setSelectedId(saved.id);
-    setPage('overview');
+    if (page !== 'terminal') {
+      setLastWorkPage('overview');
+      setPage('overview');
+    }
     setFeedback(`已保存主机 ${saved.name}。`);
     setDataRevision((value) => value + 1);
   }
@@ -241,18 +275,21 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
   }
 
   const hostRail = <HostRail hosts={hosts} selectedId={host?.id} ready={ready} loading={ready && loading}
-    error={hostError} onAdd={startAdd} onSelect={selectHost} onOpenTerminal={terminalMode ? openNewTerminal : undefined} tools={
+    error={hostError} onAdd={startAdd} onSelect={selectHost} onOpenTerminal={(id) => openTerminalForHost(id, true)} tools={
       <nav className="tool-nav" aria-label="全局工具">{toolPages.map(({ id, label, icon: Icon }) =>
         <button key={id} aria-current={page === id ? 'page' : undefined} onClick={() => navigate(id)}><Icon size={17} aria-hidden="true" />{label}</button>)}</nav>
     } />;
   const taskRail = <TaskRail tasks={feed.tasks} hosts={hosts} catalog={catalog} ready={ready} loading={feed.loading}
     error={feed.error} onTask={showTask} onHistory={() => navigate('history')} />;
   const targetRestriction = host ? hostEligibility(host) : undefined;
-  const remotePane = page === 'terminal' || page === 'files' || page === 'scripts' || page === 'deploy';
-  const pageLabel = [...workPages, ...toolPages].find((entry) => entry.id === page)?.label ?? '工作区';
+  const remotePane = page === 'files' || page === 'scripts' || page === 'deploy';
+  const pageLabel = page === 'terminal' ? '远程终端' : ([...workPages, ...toolPages].find((entry) => entry.id === page)?.label ?? '工作区');
   const statusLabel = { checking: '正在启动本地核心', preview: '浏览器预览 · 未连接桌面', ready: '本地核心就绪', offline: '本地核心不可用' }[health.phase];
   const offlineText = health.phase === 'preview' ? '通过 RelayDock 桌面客户端打开后，才能访问本地数据或连接远端主机。'
     : health.phase === 'checking' ? '等待桌面核心握手完成。' : health.detail || '请刷新工作台；仍未就绪时重新打开客户端。';
+  const terminalStatusTitle = terminalSummary.total > 0
+    ? `独立终端：${terminalSummary.connected}/${terminalSummary.total} 已连接${terminalSummary.connecting > 0 ? `，${terminalSummary.connecting} 连接中` : ''}`
+    : '独立终端：同时打开多台服务器终端';
 
   return <div className="rd-shell">
     <a className="skip-link" href="#workspace-main">跳到工作区</a>
@@ -261,6 +298,20 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
         {small && <button className="rd-icon topbar-mobile" aria-label="打开主机库" aria-haspopup="dialog" title="打开主机库" onClick={() => setDrawer('hosts')}><Server size={18} aria-hidden="true" /></button>}
         <Brand />
       </div>
+      <nav className="topbar-mode" aria-label="功能模式">
+        <button type="button" aria-current={!terminalMode ? 'page' : undefined} onClick={() => navigate(lastWorkPage)}>
+          <LayoutPanelTop size={16} aria-hidden="true" /><span>主机工作台</span>
+        </button>
+        <button type="button" aria-current={terminalMode ? 'page' : undefined} title={terminalStatusTitle} onClick={() => navigate('terminal')}>
+          <Terminal size={16} aria-hidden="true" /><span>终端</span>
+          {terminalSummary.total > 0 && (
+            <span className={`rail-count topbar-terminal-count${terminalSummary.connected > 0 ? ' is-connected' : terminalSummary.connecting > 0 ? ' is-connecting' : ''}`}>
+              {(terminalSummary.connected > 0 || terminalSummary.connecting > 0) && <span className="topbar-terminal-dot" aria-hidden="true" />}
+              {terminalSummary.total}
+            </span>
+          )}
+        </button>
+      </nav>
       <div className="rd-topbar-end">
         {(updateState?.status === 'available' || updateState?.status === 'downloaded') && updateState.latestVersion && (
           <button className="rd-button primary" onClick={() => navigate('settings')} title={updateState.message}>
@@ -280,27 +331,50 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
 
     <div className="rd-frame" data-host-drawer={small} data-task-drawer={hideTaskRail}>
       {!small && hostRail}
-      <div className="workspace-frame">
-        <nav className="work-nav" aria-label="主机工作区功能">{workPages.map(({ id, label, icon: Icon }) =>
-          <button key={id} aria-current={page === id ? 'page' : undefined} onClick={() => navigate(id)}><Icon size={17} aria-hidden="true" /><span>{label}</span></button>)}</nav>
+      <div className="workspace-frame" data-terminal={terminalMode}>
+        {!terminalMode && <nav className="work-nav" aria-label="主机工作区功能">{workPages.map(({ id, label, icon: Icon }) =>
+          <button key={id} aria-current={page === id ? 'page' : undefined} onClick={() => navigate(id)}><Icon size={17} aria-hidden="true" /><span>{label}</span></button>)}</nav>}
         <main id="workspace-main" className="workspace-main" data-terminal={terminalMode} tabIndex={-1}>
           {feedback && <div className="feedback-strip"><div role="status"><CircleCheck size={17} aria-hidden="true" />{feedback}</div><button className="rd-button text-button" onClick={() => setFeedback('')}>关闭提示</button></div>}
-          {page === 'overview' ? <>
+          {terminalMode && <h1 className="sr-only">{pageLabel}</h1>}
+          {terminalMounted && api && (
+            <div className="terminal-keepalive" hidden={!terminalMode}>
+              <Suspense fallback={<section className="pane-unavailable"><h2>远程终端</h2><p className="rd-loading" role="status"><Spinner />正在加载终端组件…</p></section>}>
+                <TerminalPane
+                  api={api}
+                  host={host}
+                  hosts={hosts}
+                  visible={terminalMode}
+                  openRequest={terminalRequest}
+                  onSelectHost={setSelectedId}
+                  onEditHost={openEditHost}
+                  onAddHost={startAdd}
+                  onSummaryChange={handleTerminalSummary}
+                />
+              </Suspense>
+            </div>
+          )}
+          {terminalMode ? (
+            !terminalMounted && <section className="pane-unavailable"><h2>{pageLabel}</h2><EmptyState icon={<CircleAlert size={22} />} title={statusLabel}>{offlineText}</EmptyState></section>
+          ) : page === 'overview' ? <>
             <header className="workspace-heading"><div><h1>主机工作区</h1><p>检测、安装和卸载选定主机上的组件。</p></div>
               {host && <span className="workspace-scope"><Server size={15} aria-hidden="true" />{host.group || '未分组'}</span>}
             </header>
             {health.phase === 'offline' && <Notice tone="warn">{offlineText}</Notice>}
             <HostRoute host={host} status={health.status} ready={ready} loading={ready && loading} preview={health.phase === 'preview'}
-              onAdd={startAdd} onEdit={() => { if (host) setHostAction({ kind: 'edit', host }); }} onRemove={() => { if (host) setHostAction({ kind: 'remove', host }); }} />
+              onAdd={startAdd}
+              onOpenTerminal={host ? () => openTerminalForHost(host.id, false) : undefined}
+              onEdit={() => { if (host) setHostAction({ kind: 'edit', host }); }}
+              onRemove={() => { if (host) setHostAction({ kind: 'remove', host }); }} />
             {scopedHistory?.error && <Notice tone="warn">未能读取当前主机的历史状态：{scopedHistory.error}</Notice>}
             <Catalog key={host?.id ?? 'no-host'} catalog={catalog} host={host} tasks={observations} ready={ready} loading={ready && loading}
               error={catalogError} onOperate={setOperation} onResources={() => navigate('resources')} />
           </> : <>
             <h1 className="sr-only">{pageLabel}</h1>
             {ready && api ? <>
-              {remotePane && !terminalMode && targetRestriction && <Notice tone="warn">{targetRestriction}。<button className="rd-button text-button" onClick={() => { if (host) setHostAction({ kind: 'edit', host }); }}>编辑 / 测试主机</button></Notice>}
-              <WorkspacePane pane={page} api={api} host={remotePane && !terminalMode && targetRestriction ? undefined : host}
-                hosts={hosts} terminalOpenRequest={terminalRequest} onSelectHost={setSelectedId}
+              {remotePane && targetRestriction && <Notice tone="warn">{targetRestriction}。<button className="rd-button text-button" onClick={() => { if (host) setHostAction({ kind: 'edit', host }); }}>编辑 / 测试主机</button></Notice>}
+              <WorkspacePane pane={page} api={api} host={remotePane && targetRestriction ? undefined : host}
+                hosts={hosts}
                 onOpenDeploy={() => navigate('deploy')}
                 tasks={feed.tasks} catalog={catalog} onTheme={setTheme}
                 onImport={() => setDataRevision((value) => value + 1)} />
@@ -317,6 +391,17 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
         {statusLabel}
       </div>
       {host && <div className="status-target" title={`${host.name} ${endpoint(host)}`}><Server size={14} aria-hidden="true" />{host.name}<code>{endpoint(host)}</code></div>}
+      {terminalSummary.total > 0 && (
+        <button
+          type="button"
+          className={`status-terminal${terminalSummary.connected > 0 ? ' is-connected' : terminalSummary.connecting > 0 ? ' is-connecting' : ''}`}
+          title={terminalStatusTitle}
+          onClick={() => navigate('terminal')}
+        >
+          <Terminal size={13} aria-hidden="true" />
+          <span>终端 {terminalSummary.connected}/{terminalSummary.total} 已连接</span>
+        </button>
+      )}
       <div className="status-meta">
         {health.status?.platform && <span>{osLabel(health.status.platform)} <code>{health.status.arch}</code></span>}
         {health.status?.version && <code>核心版本 {health.status.version}</code>}

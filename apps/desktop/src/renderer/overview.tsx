@@ -1,16 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownToLine, Box, ChevronDown, ChevronRight, Container, Fingerprint, LaptopMinimal, LockKeyhole,
-  Network, PackageSearch, Pencil, Plus, Radio, Search, Server, Trash2,
+  Network, PackageSearch, Pencil, Plus, Radio, Search, Server, Terminal, Trash2,
 } from 'lucide-react';
 import type { AppEntry, Host, Kind, Task } from '@relaydock/protocol';
 import type { CoreStatus } from './core';
 import { endpoint, hostEligibility, isActive, kindLabel, osLabel, statusLabel, taskLabels, timeLabel } from './core';
 import { Badge, EmptyState, Notice, Spinner } from './ui';
 
-export function HostRoute({ host, status, ready, loading, preview, onAdd, onEdit, onRemove }: {
+export function HostRoute({ host, status, ready, loading, preview, onAdd, onEdit, onRemove, onOpenTerminal }: {
   host?: Host; status?: CoreStatus; ready: boolean; loading: boolean; preview: boolean;
-  onAdd: () => void; onEdit: () => void; onRemove: () => void;
+  onAdd: () => void; onEdit: () => void; onRemove: () => void; onOpenTerminal?: () => void;
 }) {
   const local = status?.platform ? osLabel(status.platform) : '本地电脑';
   const trust = host?.fingerprint ? '指纹已保存' : host ? '需核对指纹' : '未指定目标';
@@ -39,6 +39,7 @@ export function HostRoute({ host, status, ready, loading, preview, onAdd, onEdit
       <div className="route-actions">
         <span>{hostEligibility(host) || (host.lastSeen ? `最近测试 ${timeLabel(host.lastSeen, 'date')}` : '指纹与凭据已记录，未实时检测连接')}</span>
         <div className="rd-actions">
+          {onOpenTerminal && <button type="button" className="rd-button subtle-accent" disabled={!ready} onClick={onOpenTerminal}><Terminal size={15} aria-hidden="true" />打开终端</button>}
           <button className="rd-button" disabled={!ready} onClick={onEdit}><Pencil size={15} aria-hidden="true" />编辑 / 测试</button>
           <button className="rd-icon" aria-label="移除此主机" title="移除此主机" disabled={!ready} onClick={onRemove}><Trash2 size={16} aria-hidden="true" /></button>
         </div>

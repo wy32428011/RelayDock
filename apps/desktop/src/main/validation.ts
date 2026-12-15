@@ -209,6 +209,7 @@ const schemas = {
   'resource.download.cancel': shape(taskId),
   'resource.download.clear': empty,
   'terminal.open': shape({ hostId: id, ...dimensions }),
+  'terminal.list': empty,
   'terminal.input': shape({ sessionId: id, bytesB64: terminalBytes }),
   'terminal.resize': shape({ sessionId: id, ...dimensions }),
   'terminal.close': shape({ sessionId: id }),

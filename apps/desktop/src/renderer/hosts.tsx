@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { ArrowLeft, ChevronDown, ChevronRight, FileKey, Fingerprint, Folder, Plus, Search, Server, ShieldCheck, Trash2 } from 'lucide-react';
+import { ArrowLeft, ChevronDown, ChevronRight, FileKey, Fingerprint, Folder, Plus, Search, Server, ShieldCheck, Terminal, Trash2 } from 'lucide-react';
 import type { Bridge, Host, HostDraft, Probe } from '@relaydock/protocol';
 import { endpoint, faultText, hostEligibility, osLabel } from './core';
 import { Badge, EmptyState, Modal, Notice, Spinner } from './ui';
@@ -59,8 +59,10 @@ export function HostRail({ hosts, selectedId, ready, loading, error, onAdd, onSe
                 <Server size={16} aria-hidden="true" /><span className="host-row-label"><strong>{host.name}</strong><small>{endpoint(host)}</small></span>
                 {restriction && <span className="host-attention" title={restriction}><span className="sr-only">{restriction}</span></span>}
               </button>
-              {onOpenTerminal && !restriction && <button type="button" className="host-row-open" aria-label={`为 ${host.name} 新开终端`} title={`为 ${host.name} 新开终端标签`}
-                onClick={() => onOpenTerminal(host.id)}><Plus size={14} aria-hidden="true" /></button>}
+              {onOpenTerminal && <button type="button" className="host-row-open" disabled={!ready}
+                aria-label={`打开 ${host.name} 终端`}
+                title={ready ? (restriction ? `打开 ${host.name} 终端（${restriction}）` : `打开 ${host.name} 终端`) : '桌面核心未就绪'}
+                onClick={() => onOpenTerminal(host.id)}><Terminal size={14} aria-hidden="true" /></button>}
             </li>;
           })}</ul>}
         </section>;

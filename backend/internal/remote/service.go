@@ -15,6 +15,7 @@ import (
 const (
 	probeLifetime      = 3 * time.Minute
 	interactiveTimeout = 110 * time.Second // less than the desktop bridge's 120s response deadline
+	maxTerminals       = 24
 )
 
 type hostStore interface {
@@ -33,6 +34,7 @@ type Service struct {
 	stop  context.CancelFunc
 
 	mu         sync.Mutex
+	wg         sync.WaitGroup
 	conns      map[*trackedConn]struct{}
 	challenges map[probeKey]challenge
 	probes     map[string]testedHost
@@ -44,6 +46,13 @@ type Service struct {
 func New(store *state.Store, emit rpc.Emit) *Service { return newService(store, emit) }
 
 func newService(store hostStore, emit rpc.Emit) *Service {
+	return newServiceWithTerminalLimit(store, emit, maxTerminals)
+}
+
+func newServiceWithTerminalLimit(store hostStore, emit rpc.Emit, terminalLimit int) *Service {
+	if terminalLimit <= 0 {
+		terminalLimit = maxTerminals
+	}
 	life, stop := context.WithCancel(context.Background())
 	if emit == nil {
 		emit = func(rpc.Event) {}
@@ -52,8 +61,9 @@ func newService(store hostStore, emit rpc.Emit) *Service {
 		store: store, emit: emit, life: life, stop: stop,
 		conns: make(map[*trackedConn]struct{}), challenges: make(map[probeKey]challenge),
 		probes: make(map[string]testedHost), terminals: make(map[string]*terminal),
-		slots: make(chan struct{}, 12), mutations: make(map[string]*mutationGate),
+		slots: make(chan struct{}, terminalLimit), mutations: make(map[string]*mutationGate),
 	}
+	s.wg.Add(1)
 	go s.expireProbes()
 	return s
 }
@@ -67,10 +77,21 @@ func (s *Service) Close() {
 	for c := range s.conns {
 		clients = append(clients, c)
 	}
+	terminals := make([]*terminal, 0, len(s.terminals))
+	for _, t := range s.terminals {
+		terminals = append(terminals, t)
+	}
 	s.mu.Unlock()
+	for _, t := range terminals {
+		t.closing.Store(true)
+	}
 	for _, c := range clients {
 		_ = c.Close()
 	}
+	for _, t := range terminals {
+		_ = t.client.Close()
+	}
+	s.wg.Wait()
 }
 
 func (s *Service) requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -100,6 +121,8 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		return s.save(ctx, raw)
 	case "terminal.open":
 		return s.openTerminal(ctx, raw)
+	case "terminal.list":
+		return s.listTerminals(raw)
 	case "terminal.input", "terminal.resize", "terminal.close":
 		return s.terminalAction(ctx, method, raw)
 	case "files.list", "files.read", "files.write", "files.mkdir", "files.rename", "files.delete", "files.upload", "files.download", "files.archive", "files.extract":
@@ -170,6 +193,7 @@ func (s *Service) lockMutations(ctx context.Context, identity string) (func(), e
 }
 
 func (s *Service) expireProbes() {
+	defer s.wg.Done()
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {

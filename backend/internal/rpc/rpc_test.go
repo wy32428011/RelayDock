@@ -35,8 +35,27 @@ func TestSharedProtocolFixture(t *testing.T) {
 			}
 		case "response":
 			var r response
-			if err := json.Unmarshal(scanner.Bytes(), &r); err != nil || r.OK || r.Error.Code != "BAD_PARAMS" {
+			if err := json.Unmarshal(scanner.Bytes(), &r); err != nil || r.ID == "" {
 				t.Fatal(r, err)
+			}
+			if r.OK {
+				if r.Error != nil || r.Result == nil {
+					t.Fatalf("invalid ok response %+v", r)
+				}
+				switch r.ID {
+				case "term-open-1", "term-list-1":
+				default:
+					t.Fatalf("unexpected ok response id %q", r.ID)
+				}
+			} else {
+				if r.Result != nil || r.Error == nil {
+					t.Fatalf("invalid error response %+v", r)
+				}
+				switch r.Error.Code {
+				case "BAD_PARAMS", "TERMINAL_LIMIT":
+				default:
+					t.Fatalf("unexpected error response code %q", r.Error.Code)
+				}
 			}
 		case "event":
 			if envelope.Topic == "" {
@@ -47,7 +66,7 @@ func TestSharedProtocolFixture(t *testing.T) {
 		}
 		count++
 	}
-	if scanner.Err() != nil || count != 13 {
+	if scanner.Err() != nil || count != 23 {
 		t.Fatal(count, scanner.Err())
 	}
 }

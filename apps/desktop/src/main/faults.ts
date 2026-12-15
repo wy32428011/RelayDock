@@ -28,6 +28,7 @@ const messages: Readonly<Record<string, string>> = {
   FRAME_LIMIT: '结果过大，请缩小查询范围。',
   HOST_KEY_CHANGED: '主机指纹已变化，请先核对服务器身份。',
   HOST_CHANGED: '主机连接信息已变更，请核对目标并重新提交。',
+  HOST_CONFLICT: '主机配置已被其他操作更新，请刷新后重试。',
   HOST_KEY_REQUIRED: '请重新测试连接并核对主机指纹。',
   HOST_NOT_FOUND: '找不到该主机，请刷新主机列表。',
   HOST_UNTRUSTED: '请先测试连接并核对主机指纹。',
@@ -52,7 +53,11 @@ const messages: Readonly<Record<string, string>> = {
   RESOURCE_UNTRUSTED: '主包或依赖的摘要不在已核对清单内，请选用匹配的离线资源。',
   SCRIPT_UNAVAILABLE: '未找到适用于选定系统与操作的内置脚本。',
   SFTP_UNAVAILABLE: '主机不支持 SFTP，仍可使用已授权的 SSH 功能。',
+  TERMINAL_CLOSED: '该终端会话已关闭，请重新连接。',
+  TERMINAL_LIMIT: '已达到同时打开的终端数量上限，请关闭部分终端后再试。',
+  TERMINAL_UNAVAILABLE: '无法启动远端终端会话，请检查主机的 SSH 与 Shell 配置。',
   TIMEOUT: '操作超时，请检查连接或确认任务状态后再继续。',
+  TRUST_REQUIRED: '该主机尚未完成指纹核对，请先核对主机指纹后再连接。',
   UNKNOWN_METHOD: '当前版本不支持此操作。',
   UNINSTALL_UNSUPPORTED: '当前提供本版安装的 Ubuntu 24.04 Mosquitto 2.1.2 及 Ubuntu 22.04/24.04、CentOS 7 Docker 的保留数据卸载。',
   UNSUPPORTED_PLATFORM: '尚不支持选定的远端系统或架构。',
@@ -80,6 +85,7 @@ function safeMessage(code: string): string {
   if (code.startsWith('RESOURCE_')) return '无法使用选定的离线资源，请检查格式、完整性和适用平台。';
   if (code.startsWith('MIGRATION_')) return '无法完成迁移，请检查快照一致性、访问权限和预览结果。';
   if (code.startsWith('SSH_')) return 'SSH 操作未完成，请检查地址、凭据和连接状态。';
+  if (code.startsWith('TERMINAL_')) return '终端操作未完成，请检查连接状态或重新打开终端。';
   if (code.startsWith('FILE_')) return '文件操作未完成，请检查所选文件、目标路径和权限。';
   return '操作未完成，请检查输入、连接和访问权限。';
 }

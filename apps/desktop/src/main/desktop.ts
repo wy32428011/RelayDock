@@ -4,7 +4,7 @@ import { lstatSync, mkdirSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { activeDownloadStates, activeStates, MAX_FRAME } from '@relaydock/protocol';
-import type { CoreEvent, CoreMethods, Result } from '@relaydock/protocol';
+import type { CoreEvent, CoreMethods, Result, TerminalSession } from '@relaydock/protocol';
 import { CALL_CHANNEL, EVENT_CHANNEL } from '../preload/channels';
 import { readClipboardFilePaths } from './clipboard-files';
 import { CoreProcess } from './core';
@@ -26,6 +26,7 @@ interface WindowContext {
   window: BrowserWindow;
   scope: GrantScope;
   picking: boolean;
+  loaded: boolean;
 }
 let workspace: WindowContext | undefined;
 let updater: AppUpdater | undefined;
@@ -109,7 +110,7 @@ function createWindow(ui: Session): void {
       allowRunningInsecureContent: false, devTools: !app.isPackaged,
     },
   });
-  const context: WindowContext = { window, scope: {}, picking: false };
+  const context: WindowContext = { window, scope: {}, picking: false, loaded: false };
   workspace = context;
   const contents = window.webContents;
   contents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -117,10 +118,22 @@ function createWindow(ui: Session): void {
   contents.on('will-frame-navigate', event => event.preventDefault());
   contents.on('will-redirect', event => event.preventDefault());
   contents.on('will-attach-webview', event => event.preventDefault());
-  contents.on('did-start-navigation', details => {
-    if (details.isMainFrame && !details.isSameDocument) resetGrants(context);
+  contents.on('did-navigate', (_event, url) => {
+    if (rendererPath(url) === rendererEntry) context.loaded = true;
   });
-  contents.on('render-process-gone', () => resetGrants(context));
+  contents.on('did-start-navigation', details => {
+    if (!details.isMainFrame || details.isSameDocument) return;
+    resetGrants(context);
+    if (context.loaded) {
+      context.loaded = false;
+      void closeOrphanTerminals();
+    }
+  });
+  contents.on('render-process-gone', () => {
+    context.loaded = false;
+    resetGrants(context);
+    void closeOrphanTerminals();
+  });
   window.once('ready-to-show', () => {
     if (!window.isDestroyed() && !allowQuit) window.show();
   });
@@ -320,29 +333,88 @@ function registerCalls(): void {
   });
 }
 
+async function listActiveTerminals(timeout = 1500): Promise<TerminalSession[]> {
+  if (!core.status.ready) return [];
+  try {
+    const sessions = await core.call('terminal.list', {}, timeout);
+    return Array.isArray(sessions) ? sessions : [];
+  } catch {
+    return [];
+  }
+}
+
+async function closeOrphanTerminals(): Promise<void> {
+  if (quitting || !core.status.ready) return;
+  try {
+    const sessions = await listActiveTerminals(2000);
+    const sessionIds = sessions
+      .map(session => session?.sessionId)
+      .filter((sessionId): sessionId is string => typeof sessionId === 'string' && sessionId.length > 0);
+    if (sessionIds.length === 0) return;
+    const concurrency = 4;
+    for (let i = 0; i < sessionIds.length; i += concurrency) {
+      if (quitting || !core.status.ready) return;
+      const batch = sessionIds.slice(i, i + concurrency);
+      await Promise.allSettled(
+        batch.map(sessionId => core.call('terminal.close', { sessionId }, 2000).catch(() => undefined)),
+      );
+    }
+  } catch {
+    // Best-effort orphan terminal cleanup must never block navigation or shutdown.
+  }
+}
+
+function countUniqueTasks<T extends { id: string }>(lists: T[][]): number {
+  const ids = new Set<string>();
+  let anonymous = 0;
+  for (const list of lists) {
+    for (const item of list) {
+      if (typeof item?.id === 'string' && item.id) ids.add(item.id);
+      else anonymous += 1;
+    }
+  }
+  return ids.size + anonymous;
+}
+
 async function quitWarning(): Promise<string | undefined> {
   if (!core.status.ready) return coreWasReady ? '无法确认是否仍有任务。' : undefined;
   if (core.hasPendingRequests) return '本地核心仍在处理请求。';
+  const terminalsPromise = listActiveTerminals(1500);
   try {
-    const [opLists, imgLists, dlList] = await Promise.all([
-      Promise.all(activeStates.map(state => core.call('operation.list', { state, limit: 1 }, 1500))),
-      Promise.all(activeStates.map(state => core.call('image.task.list', { state, limit: 1 }, 1500))),
+    const [opLists, imgLists, dlList, terminals] = await Promise.all([
+      Promise.all(activeStates.map(state => core.call('operation.list', { state, limit: 200 }, 1500))),
+      Promise.all(activeStates.map(state => core.call('image.task.list', { state, limit: 200 }, 1500))),
       core.call('resource.download.list', {}, 1500),
+      terminalsPromise,
     ]);
+    const terminalCount = terminals.length;
     if (opLists.some(list => !Array.isArray(list)) || imgLists.some(list => !Array.isArray(list)) || !Array.isArray(dlList)) {
-      return '无法确认是否仍有任务。';
+      return terminalCount > 0
+        ? `当前有 ${terminalCount} 个已连接的终端会话，且无法确认是否仍有活动任务。`
+        : '无法确认是否仍有任务。';
     }
-    const hasOps = opLists.some(list => list.length > 0);
-    const hasImgs = imgLists.some(list => list.length > 0);
-    const hasDls = dlList.some(item => activeDownloadStates.includes(item.state));
+    const opCount = countUniqueTasks(opLists);
+    const imgCount = countUniqueTasks(imgLists);
+    const dlCount = dlList.filter(item => activeDownloadStates.includes(item.state)).length;
+    const activeTaskCount = opCount + imgCount + dlCount;
     const activeLabels = [
-      ...(hasOps ? ['部署'] : []),
-      ...(hasImgs ? ['镜像打包/分发'] : []),
-      ...(hasDls ? ['离线资源下载/校验'] : []),
+      ...(opCount > 0 ? ['部署'] : []),
+      ...(imgCount > 0 ? ['镜像打包/分发'] : []),
+      ...(dlCount > 0 ? ['离线资源下载/校验'] : []),
     ];
+    if (activeTaskCount > 0 && terminalCount > 0) {
+      return `当前有 ${activeTaskCount} 项活动任务和 ${terminalCount} 个已连接的终端会话，现在退出将中断终端连接并取消尚未完成的本地任务。`;
+    }
+    if (terminalCount > 0) {
+      return `当前有 ${terminalCount} 个已连接的终端会话，现在退出将断开所有远端终端连接。`;
+    }
     if (activeLabels.length > 0) return `仍有${activeLabels.join('与')}任务在等待或运行。`;
     return undefined;
   } catch {
+    const terminals = await terminalsPromise;
+    if (terminals.length > 0) {
+      return `当前有 ${terminals.length} 个已连接的终端会话，且无法确认是否仍有活动任务。`;
+    }
     return '无法确认是否仍有任务。';
   }
 }

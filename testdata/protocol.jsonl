@@ -11,3 +11,13 @@
 {"v":1,"type":"request","id":"res-del-1","method":"resource.delete","params":{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","confirmed":true}}
 {"v":1,"type":"event","topic":"resource.download.progress","taskId":"dl-task-1","seq":1,"data":{"id":"dl-task-1","key":"docker-26.1.4-ubuntu24.04-arm64","state":"downloading","stage":"downloading","downloadedBytes":1024,"totalBytes":2048,"percent":50}}
 {"v":1,"type":"event","topic":"resource.download.state","taskId":"dl-task-1","seq":2,"data":{"id":"dl-task-1","key":"docker-26.1.4-ubuntu24.04-arm64","state":"succeeded","stage":"succeeded","downloadedBytes":2048,"totalBytes":2048,"percent":100}}
+{"v":1,"type":"request","id":"term-open-1","method":"terminal.open","params":{"hostId":"host-alpha","rows":30,"cols":120}}
+{"v":1,"type":"response","id":"term-open-1","ok":true,"result":{"sessionId":"term-sess-1"}}
+{"v":1,"type":"response","id":"term-open-limit","ok":false,"error":{"code":"TERMINAL_LIMIT","message":"终端会话已达上限，请先关闭不使用的终端","retryable":true}}
+{"v":1,"type":"request","id":"term-list-1","method":"terminal.list","params":{}}
+{"v":1,"type":"response","id":"term-list-1","ok":true,"result":[{"sessionId":"term-sess-1","hostId":"host-alpha","rows":30,"cols":120,"createdAt":"2026-12-14T09:00:00Z"},{"sessionId":"term-sess-2","hostId":"host-beta","rows":40,"cols":140,"createdAt":"2026-12-14T09:01:00Z"}]}
+{"v":1,"type":"request","id":"term-input-1","method":"terminal.input","params":{"sessionId":"term-sess-1","bytesB64":"bHMgLWxhCg=="}}
+{"v":1,"type":"request","id":"term-resize-1","method":"terminal.resize","params":{"sessionId":"term-sess-1","rows":42,"cols":132}}
+{"v":1,"type":"request","id":"term-close-1","method":"terminal.close","params":{"sessionId":"term-sess-1"}}
+{"v":1,"type":"event","topic":"terminal.output","sessionId":"term-sess-1","seq":1,"data":{"bytesB64":"5rWL6K+VCg=="}}
+{"v":1,"type":"event","topic":"terminal.closed","sessionId":"term-sess-1","seq":2,"data":{"reason":"远程 Shell 已退出。","cause":"exited"}}

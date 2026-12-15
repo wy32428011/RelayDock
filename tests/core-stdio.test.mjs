@@ -42,6 +42,8 @@ test('真实 Go 进程通过标准流处理握手、目录、设置与本机样�
     assert.deepEqual(await call('resource.download.list'),[]);
     assert.equal((await frame('resource.delete',{id:'a'.repeat(64),confirmed:true})).error.code,'RESOURCE_NOT_FOUND');
     assert.deepEqual(await call('operation.list',{limit:4}),[]);
+    assert.deepEqual(await call('terminal.list'),[]);
+    assert.equal((await frame('terminal.list',{unexpected:true})).error.code,'BAD_PARAMS');
     assert.deepEqual(await call('image.task.list',{limit:4}),[]);
     const imgProfile=await call('image.profile.save',{id:'',name:'合成镜像方案',description:'stdio 冒烟测试',lastSourceName:'demo.jar',spec:{projectKind:'java-jar',imageName:'demo/smoke',imageTag:'1.0.0',targetArch:'arm64',engineMode:'local',archiveFormat:'tar.gz',port:8080}});
     assert.ok(imgProfile.id); assert.equal(imgProfile.spec.ports,undefined);

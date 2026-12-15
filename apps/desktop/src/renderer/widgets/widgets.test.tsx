@@ -4,8 +4,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Bridge, CoreEvent, CustomApp, Host, Methods, MigrationPreview, OfflineResource, Settings, Task } from '@relaydock/protocol';
 import { WorkspacePane } from './index';
 import type { WorkspacePaneProps } from './index';
-import { classifyTerminalShortcut } from './terminal';
+import { TerminalPane, classifyTerminalShortcut, computePickerPosition } from './terminal';
+import type { TerminalPaneProps, TerminalWorkspaceSummary } from './terminal';
+import {
+  assignTabToSlot,
+  createLayoutState,
+  focusSlot,
+  getFocusedTabId,
+  maximizeSlot,
+  openBatchTabsInLayout,
+  placeTabInLayout,
+  removeTabsFromLayout,
+  setLayoutMode,
+} from './terminal-layout';
 import { parentRemotePath, redactExport, restoreNewlines } from './text';
+
+interface MockTerminalInstance {
+  writes: unknown[][];
+  typed?: (value: string) => void;
+  disposed: boolean;
+  element?: HTMLElement;
+}
 
 const termMock = vi.hoisted(() => ({
   write: vi.fn(),
@@ -14,6 +33,9 @@ const termMock = vi.hoisted(() => ({
   clear: vi.fn(),
   clearSelection: vi.fn(),
   selectAll: vi.fn(),
+  dispose: vi.fn(),
+  fit: vi.fn(),
+  instances: [] as MockTerminalInstance[],
   typed: undefined as ((value: string) => void) | undefined,
   keyHandler: undefined as ((event: KeyboardEvent) => boolean) | undefined,
   selectionText: '',
@@ -30,11 +52,22 @@ vi.mock('@xterm/xterm', () => ({
     rows = 24;
     cols = 80;
     options = { disableStdin: true };
+    private record: MockTerminalInstance;
+    constructor() {
+      this.record = { writes: [], disposed: false };
+      termMock.instances.push(this.record);
+    }
     loadAddon() { /* No browser canvas in these bridge tests. */ }
-    open() { /* No browser canvas in these bridge tests. */ }
+    open(el?: HTMLElement) { this.record.element = el; }
     onData(listener: (value: string) => void) {
+      this.record.typed = listener;
       termMock.typed = listener;
-      return { dispose() { if (termMock.typed === listener) termMock.typed = undefined; } };
+      return {
+        dispose: () => {
+          if (this.record.typed === listener) this.record.typed = undefined;
+          if (termMock.typed === listener) termMock.typed = undefined;
+        },
+      };
     }
     onBinary() { return { dispose() { /* Not exercised here. */ } }; }
     onSelectionChange(listener: () => void) {
@@ -57,15 +90,21 @@ vi.mock('@xterm/xterm', () => ({
     clear() { termMock.clear(); }
     paste(text: string) {
       termMock.paste(text);
-      if (!this.options.disableStdin) termMock.typed?.(text.replace(/\r?\n/g, '\r'));
+      if (!this.options.disableStdin) this.record.typed?.(text.replace(/\r?\n/g, '\r'));
     }
-    write(...args: unknown[]) { termMock.write(...args); }
+    write(...args: unknown[]) {
+      this.record.writes.push(args);
+      termMock.write(...args);
+    }
     focus() { termMock.focus(); }
     reset() { termMock.selectionText = ''; }
-    dispose() { /* No browser canvas in these bridge tests. */ }
+    dispose() {
+      this.record.disposed = true;
+      termMock.dispose();
+    }
   },
 }));
-vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() { /* Dimensions fixed for these bridge tests. */ } } }));
+vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() { termMock.fit(); } } }));
 
 const host: Host = { id: 'host-test', name: '合成主机', address: 'fixture.invalid', port: 22, username: 'operator', group: '', auth: 'password', os: 'ubuntu', osVersion: '24.04', arch: 'arm64', fingerprint: 'SHA256:synthetic', credentialReady: true };
 const oldDigest = 'a'.repeat(64);
@@ -92,6 +131,14 @@ function fixture(handlers: Partial<Record<keyof Methods, (params: unknown) => un
 function pane(api: Bridge, current: WorkspacePaneProps['pane'], props: Partial<WorkspacePaneProps> = {}) {
   return <WorkspacePane api={api} pane={current} host={host} catalog={[]} tasks={[]} onTheme={() => undefined} {...props} />;
 }
+function terminalPane(api: Bridge, props: Partial<TerminalPaneProps> = {}) {
+  const targetHost = 'host' in props ? props.host : host;
+  const hostList = props.hosts ?? (targetHost ? [targetHost] : []);
+  const openRequest = 'openRequest' in props
+    ? props.openRequest
+    : (targetHost ? { hostId: targetHost.id, nonce: 1, forceNew: false, autoConnect: false } : undefined);
+  return <TerminalPane api={api} {...props} host={targetHost} hosts={hostList} openRequest={openRequest} />;
+}
 function button(name: string) { return screen.getByRole('button', { name }); }
 function modal() { return screen.getByRole('dialog'); }
 function accept(label: string) { fireEvent.click(within(modal()).getByRole('button', { name: label })); }
@@ -103,6 +150,9 @@ beforeEach(() => {
   termMock.clear.mockClear();
   termMock.clearSelection.mockClear();
   termMock.selectAll.mockClear();
+  termMock.dispose.mockClear();
+  termMock.fit.mockClear();
+  termMock.instances = [];
   termMock.typed = undefined;
   termMock.keyHandler = undefined;
   termMock.selectionText = '';
@@ -130,7 +180,7 @@ describe('RelayDock 工作区 · 合成桥接', () => {
       'terminal.input': () => ({ ok: true }),
       'files.list': () => ({ path: '/root', entries: [] }),
     });
-    const view = render(<StrictMode>{pane(api, 'terminal')}</StrictMode>);
+    const view = render(<StrictMode>{terminalPane(api)}</StrictMode>);
     expect(call.mock.calls.some(([method]) => method === 'terminal.open')).toBe(false);
     fireEvent.click(await screen.findByRole('button', { name: '建立会话' }));
     expect(call).toHaveBeenCalledWith('terminal.open', { hostId: host.id, rows: 24, cols: 80 });
@@ -143,7 +193,8 @@ describe('RelayDock 工作区 · 合成桥接', () => {
     act(() => { output('other', 2, 'never'); output('pty-1', 1, 'duplicate'); termMock.typed?.('中'); termMock.typed?.('\u0003'); });
     await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.input', { sessionId: 'pty-1', bytesB64: bytes64('中\u0003') }));
     expect(termMock.write).toHaveBeenCalledTimes(1);
-    view.rerender(<StrictMode>{pane(api, 'terminal', { host: { ...host, id: 'host-other', address: 'second.invalid' } })}</StrictMode>);
+    const otherHost: Host = { ...host, id: 'host-other', address: 'second.invalid' };
+    view.rerender(<StrictMode>{terminalPane(api, { host: otherHost, hosts: [otherHost], openRequest: { hostId: otherHost.id, nonce: 2, autoConnect: false } })}</StrictMode>);
     await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.close', { sessionId: 'pty-1' }));
     act(() => output('pty-1', 3, 'old session'));
     expect(termMock.write).toHaveBeenCalledTimes(1);
@@ -156,9 +207,10 @@ describe('RelayDock 工作区 · 合成桥接', () => {
       'terminal.close': () => ({ ok: true }),
       'files.list': () => ({ path: '/root', entries: [] }),
     });
-    const view = render(pane(api, 'terminal'));
+    const view = render(terminalPane(api));
     fireEvent.click(await screen.findByRole('button', { name: '建立会话' }));
-    view.rerender(pane(api, 'terminal', { host: { ...host, id: 'new' } }));
+    const nextHost: Host = { ...host, id: 'new' };
+    view.rerender(terminalPane(api, { host: nextHost, hosts: [nextHost], openRequest: { hostId: nextHost.id, nonce: 2, autoConnect: false } }));
     await act(async () => resolve({ sessionId: 'late' }));
     expect(call).toHaveBeenCalledWith('terminal.close', { sessionId: 'late' });
     expect(screen.getByText('未连接')).toBeTruthy();
@@ -177,14 +229,14 @@ describe('RelayDock 工作区 · 合成桥接', () => {
           : { path: '/opt', entries: [{ name: 'app.jar', path: '/opt/app.jar', size: 1024, directory: false }] };
       },
     });
-    const view = render(pane(api, 'terminal', { host, hosts: [host, hostB] }));
+    const view = render(terminalPane(api, { host, hosts: [host, hostB] }));
     expect(await screen.findByText('app.jar')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: '新建终端标签' }));
     await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.open', { hostId: host.id, rows: 24, cols: 80 }));
     expect(screen.getAllByRole('tab')).toHaveLength(2);
 
-    view.rerender(pane(api, 'terminal', { host: hostB, hosts: [host, hostB], terminalOpenRequest: { hostId: hostB.id, nonce: 1, forceNew: false } }));
+    view.rerender(terminalPane(api, { host: hostB, hosts: [host, hostB], openRequest: { hostId: hostB.id, nonce: 2, forceNew: false } }));
     await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.open', { hostId: hostB.id, rows: 24, cols: 80 }));
     expect(await screen.findByText('jdk-25')).toBeTruthy();
     expect(screen.getAllByRole('tab')).toHaveLength(3);
@@ -210,7 +262,7 @@ describe('RelayDock 工作区 · 合成桥接', () => {
       'files.transfer': () => ({ ok: true, files: 3, dirs: 1, bytes: 2048 }),
       'files.archive': () => ({ ok: true, path: '/opt/app-dir.tar.gz', files: 3, bytes: 1024 }),
     });
-    const view = render(pane(api, 'terminal', { host, hosts: [host, hostB] }));
+    const view = render(terminalPane(api, { host, hosts: [host, hostB] }));
     const folderCell = await screen.findByText('app-dir');
 
     // Right-click folder on host A and copy it.
@@ -222,7 +274,7 @@ describe('RelayDock 工作区 · 合成桥接', () => {
     fireEvent.click(within(menu).getByRole('button', { name: '复制' }));
 
     // Switch to host B, right-click, and paste across servers.
-    view.rerender(pane(api, 'terminal', { host: hostB, hosts: [host, hostB], terminalOpenRequest: { hostId: hostB.id, nonce: 2, forceNew: false } }));
+    view.rerender(terminalPane(api, { host: hostB, hosts: [host, hostB], openRequest: { hostId: hostB.id, nonce: 2, forceNew: false } }));
     const targetCell = await screen.findByText('jdk-25');
     fireEvent.contextMenu(targetCell);
     const menuB = screen.getByRole('menu', { name: '文件操作菜单' });
@@ -263,7 +315,7 @@ describe('RelayDock 工作区 · 合成桥接', () => {
       }),
       'files.chmod': () => ({ ok: true, updated: 1 }),
     });
-    render(pane(api, 'terminal', { host, hosts: [host] }));
+    render(terminalPane(api, { host, hosts: [host] }));
     const folderCell = await screen.findByText('app-dir');
 
     fireEvent.contextMenu(folderCell);
@@ -304,7 +356,7 @@ describe('RelayDock 工作区 · 合成桥接', () => {
         entries: [{ name: 'start.sh', path: '/mnt/disk02/my app/start.sh', size: 128, directory: false }],
       }),
     });
-    render(pane(api, 'terminal', { host, hosts: [host] }));
+    render(terminalPane(api, { host, hosts: [host] }));
     const fileCell = await screen.findByText('start.sh');
 
     // Before connecting terminal, clicking "终端切到当前目录" prompts user to connect first.
@@ -349,7 +401,7 @@ describe('RelayDock 工作区 · 合成桥接', () => {
         { token: 'clip-dir-token', name: 'static', directory: true },
       ]),
     });
-    render(pane(api, 'terminal', { host, hosts: [host] }));
+    render(terminalPane(api, { host, hosts: [host] }));
     const panel = screen.getByLabelText('服务器文件列表');
     const fileCell = await screen.findByText('a.js');
 
@@ -388,7 +440,7 @@ describe('RelayDock 工作区 · 合成桥接', () => {
       'files.list': () => ({ path: '/opt', entries: [] }),
       'clipboard.writeText': () => ({ ok: true }),
     });
-    render(pane(api, 'terminal', { host, hosts: [host] }));
+    render(terminalPane(api, { host, hosts: [host] }));
     fireEvent.click(await screen.findByRole('button', { name: '建立会话' }));
     await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.open', expect.objectContaining({ hostId: host.id })));
 
@@ -461,7 +513,7 @@ describe('RelayDock 工作区 · 合成桥接', () => {
       'files.list': () => ({ path: '/opt', entries: [] }),
       'clipboard.readText': () => ({ text: clipboardValue }),
     });
-    const { container } = render(pane(api, 'terminal', { host, hosts: [host] }));
+    const { container } = render(terminalPane(api, { host, hosts: [host] }));
     fireEvent.click(await screen.findByRole('button', { name: '建立会话' }));
     await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.open', expect.objectContaining({ hostId: host.id })));
 
@@ -513,7 +565,7 @@ describe('RelayDock 工作区 · 合成桥接', () => {
       'clipboard.writeText': () => ({ ok: true }),
       'clipboard.readText': () => ({ text: 'pwd\n' }),
     });
-    const { container } = render(pane(api, 'terminal', { host, hosts: [host] }));
+    const { container } = render(terminalPane(api, { host, hosts: [host] }));
     const fileCell = await screen.findByText('nginx.conf');
 
     const copyBtn = screen.getByRole<HTMLButtonElement>('button', { name: '复制选区' });
@@ -610,7 +662,7 @@ describe('RelayDock 工作区 · 合成桥接', () => {
       'clipboard.writeText': () => { throw new Error('denied'); },
       'clipboard.readText': () => { throw new Error('denied'); },
     });
-    render(pane(api, 'terminal', { host, hosts: [host] }));
+    render(terminalPane(api, { host, hosts: [host] }));
     fireEvent.click(await screen.findByRole('button', { name: '建立会话' }));
     await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.open', expect.objectContaining({ hostId: host.id })));
 
@@ -650,7 +702,7 @@ describe('RelayDock 工作区 · 合成桥接', () => {
       'files.list': () => ({ path: '/opt', entries: [] }),
       'clipboard.writeText': () => ({ ok: true }),
     });
-    render(pane(api, 'terminal', { host, hosts: [host] }));
+    render(terminalPane(api, { host, hosts: [host] }));
     fireEvent.click(await screen.findByRole('button', { name: '建立会话' }));
     await waitFor(() => expect(call).toHaveBeenCalledWith('terminal.open', expect.objectContaining({ hostId: host.id })));
 
@@ -982,3 +1034,446 @@ describe('RelayDock 工作区 · 合成桥接', () => {
     expect(redactExport('Authorization: Bearer sample\n"proxyPassword": "placeholder two"')).toBe('Authorization: Bearer [已脱敏]\n"proxyPassword": [已脱敏]');
   });
 });
+
+describe('终端分屏与多机槽位纯逻辑 (terminal-layout)', () => {
+  const tabs = [
+    { id: 't1', hostId: 'host-a' },
+    { id: 't2', hostId: 'host-a' },
+    { id: 't3', hostId: 'host-b' },
+    { id: 't4', hostId: 'host-c' },
+  ];
+
+  it('单屏/左右/上下/四分屏切换保留焦点，并优先以不同服务器自动填槽且无重复 tabId', () => {
+    const single = createLayoutState('t1', 'single');
+    expect(single).toEqual({ layout: 'single', slots: ['t1'], focusedSlot: 0 });
+
+    // Switching single -> split-h keeps t1 (host-a) and prioritizes t3 (host-b) over t2 (same host-a).
+    const splitH = setLayoutMode(single, 'split-h', tabs);
+    expect(splitH).toEqual({ layout: 'split-h', slots: ['t1', 't3'], focusedSlot: 0 });
+
+    // Switching split-h -> grid keeps t1/t3 and prioritizes t4 (host-c) before same-host t2.
+    const grid = setLayoutMode(splitH, 'grid', tabs);
+    expect(grid).toEqual({ layout: 'grid', slots: ['t1', 't3', 't4', 't2'], focusedSlot: 0 });
+    expect(new Set(grid.slots).size).toBe(4);
+
+    // Focusing slot 2 (t4) then shrinking grid -> split-v preserves focused t4 without duplicates.
+    const gridFocused = focusSlot(grid, 2);
+    const splitV = setLayoutMode(gridFocused, 'split-v', tabs);
+    expect(splitV.layout).toBe('split-v');
+    expect(splitV.slots).toHaveLength(2);
+    expect(getFocusedTabId(splitV)).toBe('t4');
+    expect(new Set(splitV.slots).size).toBe(2);
+
+    // Maximize slot 0 returns to single pane focusing that slot's tab.
+    const maxed = maximizeSlot(splitV, 0);
+    expect(maxed).toEqual({ layout: 'single', slots: [splitV.slots[0]], focusedSlot: 0 });
+  });
+
+  it('分屏模式下新机自动填入首个空闲槽位，跨窗格切换已有标签平滑交换', () => {
+    const split = setLayoutMode(createLayoutState('t1', 'single'), 'split-h', [{ id: 't1', hostId: 'host-a' }]);
+    expect(split).toEqual({ layout: 'split-h', slots: ['t1', null], focusedSlot: 0 });
+
+    // Opening a new server tab fills empty slot 1 and focuses it so both servers are visible side-by-side.
+    const placed = placeTabInLayout(split, 't3', { preferEmptySlot: true });
+    expect(placed).toEqual({ layout: 'split-h', slots: ['t1', 't3'], focusedSlot: 1 });
+
+    // Assigning t1 (currently in slot 0) into slot 1 smoothly swaps slots 0 and 1.
+    const swapped = assignTabToSlot(placed, 1, 't1');
+    expect(swapped).toEqual({ layout: 'split-h', slots: ['t3', 't1'], focusedSlot: 1 });
+
+    // Selecting an already-visible tab in tabbar only focuses its existing slot without duplicating.
+    const refocused = placeTabInLayout(swapped, 't3', { preferEmptySlot: false });
+    expect(refocused).toEqual({ layout: 'split-h', slots: ['t3', 't1'], focusedSlot: 0 });
+  });
+
+  it('批量打开自动切入左右分屏/四分屏，关闭标签自动补位或清空并维护合法焦点', () => {
+    const batch2 = openBatchTabsInLayout(createLayoutState(), ['t1', 't3'], [tabs[0]!, tabs[2]!]);
+    expect(batch2).toEqual({ layout: 'split-h', slots: ['t1', 't3'], focusedSlot: 0 });
+
+    const batch3 = openBatchTabsInLayout(createLayoutState(), ['t1', 't3', 't4'], [tabs[0]!, tabs[2]!, tabs[3]!]);
+    expect(batch3).toEqual({ layout: 'grid', slots: ['t1', 't3', 't4', null], focusedSlot: 0 });
+
+    // Closing t3 while hidden tab t4 exists backfills slot 1 with t4.
+    const withHidden = { layout: 'split-h' as const, slots: ['t1', 't3'], focusedSlot: 1 };
+    const backfilled = removeTabsFromLayout(withHidden, ['t3'], [tabs[0]!, tabs[3]!]);
+    expect(backfilled).toEqual({ layout: 'split-h', slots: ['t1', 't4'], focusedSlot: 1 });
+
+    // Closing t4 with no remaining hidden tabs clears slot 1 and moves focusedSlot to valid slot 0.
+    const emptied = removeTabsFromLayout(backfilled, ['t4'], [tabs[0]!]);
+    expect(emptied).toEqual({ layout: 'split-h', slots: ['t1', null], focusedSlot: 0 });
+
+    // Closing the last tab resets to clean single empty layout.
+    const cleared = removeTabsFromLayout(emptied, ['t1'], []);
+    expect(cleared).toEqual({ layout: 'single', slots: [null], focusedSlot: 0 });
+  });
+});
+
+describe('独立多服务器终端工作台 · 启动器/分屏/并发/保活', () => {
+  const hostA: Host = {
+    ...host, id: 'host-a', name: '前端网关 A', address: 'web-a.invalid', group: '华东集群',
+  };
+  const hostB: Host = {
+    ...host, id: 'host-b', name: '订单节点 B', address: 'order-b.invalid', group: '华北集群',
+  };
+  const hostC: Host = {
+    ...host, id: 'host-c', name: '缓存节点 C', address: 'cache-c.invalid', group: '华东集群',
+  };
+
+  it('空态启动器支持多选不同服务器一键同时打开并自动左右分屏，双机收发互不串扰', async () => {
+    const decoder = new TextDecoder();
+    const { api, call, emit } = fixture({
+      'terminal.open': params => {
+        const { hostId } = params as { hostId: string };
+        return { sessionId: hostId === hostA.id ? 'pty-a' : 'pty-b' };
+      },
+      'terminal.input': () => ({ ok: true }),
+      'terminal.close': () => ({ ok: true }),
+      'files.list': () => ({ path: '/opt', entries: [] }),
+    });
+
+    const { container } = render(<TerminalPane api={api} hosts={[hostA, hostB, hostC]} />);
+
+    // Accessible heading is always visible.
+    expect(screen.getByRole('heading', { level: 2, name: '远程终端' })).toBeTruthy();
+    expect(screen.getByText('独立多服务器终端启动器')).toBeTruthy();
+
+    // Multi-select hostA and hostB, then batch-open into split-h.
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择服务器 前端网关 A' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择服务器 订单节点 B' }));
+    fireEvent.click(screen.getByRole('button', { name: /同时打开所选终端（2 台 · 左右分屏）/ }));
+
+    await waitFor(() => {
+      expect(call).toHaveBeenCalledWith('terminal.open', { hostId: hostA.id, rows: 24, cols: 80 });
+      expect(call).toHaveBeenCalledWith('terminal.open', { hostId: hostB.id, rows: 24, cols: 80 });
+    });
+
+    const stage = container.querySelector('.rd-tw-stage')!;
+    expect(stage.getAttribute('data-layout')).toBe('split-h');
+
+    const paneA = screen.getByRole('region', { name: 'SSH 远程终端 · 前端网关 A' });
+    const paneB = screen.getByRole('region', { name: 'SSH 远程终端 · 订单节点 B' });
+    expect(paneA.hidden).toBe(false);
+    expect(paneB.hidden).toBe(false);
+    expect(paneA.style.gridArea).toBe('pane-0');
+    expect(paneB.style.gridArea).toBe('pane-1');
+
+    // Emit separate outputs and send separate inputs to verify zero cross-talk.
+    act(() => {
+      emit({ v: 1, type: 'event', topic: 'terminal.output', sessionId: 'pty-a', seq: 1, data: { bytesB64: bytes64('from-A') } });
+      emit({ v: 1, type: 'event', topic: 'terminal.output', sessionId: 'pty-b', seq: 1, data: { bytesB64: bytes64('from-B') } });
+    });
+
+    expect(termMock.instances).toHaveLength(2);
+    expect(termMock.instances[0]!.writes).toHaveLength(1);
+    expect(decoder.decode(termMock.instances[0]!.writes[0]![0] as Uint8Array)).toBe('from-A');
+    expect(termMock.instances[1]!.writes).toHaveLength(1);
+    expect(decoder.decode(termMock.instances[1]!.writes[0]![0] as Uint8Array)).toBe('from-B');
+
+    act(() => {
+      termMock.instances[0]!.typed?.('cmdA\r');
+      termMock.instances[1]!.typed?.('cmdB\r');
+    });
+    await waitFor(() => {
+      expect(call).toHaveBeenCalledWith('terminal.input', { sessionId: 'pty-a', bytesB64: bytes64('cmdA\r') });
+      expect(call).toHaveBeenCalledWith('terminal.input', { sessionId: 'pty-b', bytesB64: bytes64('cmdB\r') });
+    });
+  });
+
+  it('内置「+ 连接服务器」选择器支持不同服务器与同机多开，点击分屏窗格切换焦点并同步右侧 SFTP 文件列表', async () => {
+    let seq = 0;
+    const onSelectHost = vi.fn();
+    const { api, call } = fixture({
+      'terminal.open': () => ({ sessionId: `pty-multi-${++seq}` }),
+      'terminal.close': () => ({ ok: true }),
+      'files.list': params => {
+        const { hostId } = params as { hostId: string };
+        return hostId === hostB.id
+          ? { path: '/srv/order', entries: [{ name: 'order.yml', path: '/srv/order/order.yml', size: 64, directory: false }] }
+          : { path: '/srv/web', entries: [{ name: 'gateway.conf', path: '/srv/web/gateway.conf', size: 128, directory: false }] };
+      },
+    });
+
+    render(<TerminalPane api={api} hosts={[hostA, hostB]} onSelectHost={onSelectHost} />);
+
+    // Open popover and verify Escape closes it.
+    fireEvent.click(screen.getByRole('button', { name: '连接服务器' }));
+    expect(screen.getByRole('dialog', { name: '选择要连接的服务器' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: '选择要连接的服务器' })).toBeNull();
+
+    // Open hostA via built-in server picker.
+    fireEvent.click(screen.getByRole('button', { name: '连接服务器' }));
+    const picker1 = screen.getByRole('dialog', { name: '选择要连接的服务器' });
+    fireEvent.click(within(picker1).getByRole('button', { name: /前端网关 A/ }));
+    expect(await screen.findByText('gateway.conf')).toBeTruthy();
+
+    // Switch to split-h, then open hostB from picker -> fills empty pane-1 automatically!
+    fireEvent.click(screen.getByRole('button', { name: '左右分屏' }));
+    fireEvent.click(screen.getByRole('button', { name: '连接服务器' }));
+    const picker2 = screen.getByRole('dialog', { name: '选择要连接的服务器' });
+    expect(within(picker2).getByText('已开 1')).toBeTruthy();
+    fireEvent.click(within(picker2).getByRole('button', { name: /订单节点 B/ }));
+    expect(await screen.findByText('order.yml')).toBeTruthy();
+
+    const paneA = screen.getByRole('region', { name: 'SSH 远程终端 · 前端网关 A' });
+    const paneB = screen.getByRole('region', { name: 'SSH 远程终端 · 订单节点 B' });
+    expect(paneA.style.gridArea).toBe('pane-0');
+    expect(paneB.style.gridArea).toBe('pane-1');
+    expect(paneB.getAttribute('data-focused')).toBe('true');
+
+    // Click paneA -> focus switches to paneA and right SFTP list syncs back to hostA.
+    fireEvent.mouseDown(paneA);
+    expect(paneA.getAttribute('data-focused')).toBe('true');
+    expect(await screen.findByText('gateway.conf')).toBeTruthy();
+    expect(onSelectHost).toHaveBeenCalledWith(hostA.id);
+
+    // Click paneB -> right SFTP list syncs to hostB.
+    fireEvent.mouseDown(paneB);
+    expect(paneB.getAttribute('data-focused')).toBe('true');
+    expect(await screen.findByText('order.yml')).toBeTruthy();
+    expect(onSelectHost).toHaveBeenCalledWith(hostB.id);
+
+    // Open a second same-host session on hostA via picker (同机多开) and verify 3 tabs total.
+    fireEvent.click(screen.getByRole('button', { name: '连接服务器' }));
+    const picker3 = screen.getByRole('dialog', { name: '选择要连接的服务器' });
+    fireEvent.change(within(picker3).getByLabelText('筛选服务器'), { target: { value: '华东' } });
+    fireEvent.click(within(picker3).getByRole('button', { name: /前端网关 A/ }));
+    expect(screen.getAllByRole('tab')).toHaveLength(3);
+    expect(screen.getByRole('tab', { name: /前端网关 A #2/ })).toBeTruthy();
+
+    // One-click close all terminals cleans up all sessions and returns to launcher.
+    fireEvent.click(screen.getByRole('button', { name: '关闭所有终端' }));
+    await waitFor(() => expect(call.mock.calls.filter(([m]) => m === 'terminal.close')).toHaveLength(3));
+    expect(screen.getByText('独立多服务器终端启动器')).toBeTruthy();
+  });
+
+  it('并发 opening 时，已连接高吞吐服务器 A 的刷屏输出不会污染新开服务器 B 的 early 缓冲', async () => {
+    const decoder = new TextDecoder();
+    let resolveB!: (value: Methods['terminal.open'][1]) => void;
+    const { api, emit } = fixture({
+      'terminal.open': params => {
+        const { hostId } = params as { hostId: string };
+        if (hostId === hostA.id) return { sessionId: 'pty-flood-a' };
+        return new Promise<Methods['terminal.open'][1]>(done => { resolveB = done; });
+      },
+      'terminal.close': () => ({ ok: true }),
+      'files.list': () => ({ path: '/opt', entries: [] }),
+    });
+
+    render(<TerminalPane api={api} hosts={[hostA, hostB]} />);
+
+    // Connect Server A first and wait until it is open.
+    fireEvent.click(screen.getByRole('button', { name: '连接 前端网关 A 终端' }));
+    await waitFor(() => expect(screen.getByText('已连接')).toBeTruthy());
+
+    // Start opening Server B (terminal.open stays pending).
+    fireEvent.click(screen.getByRole('button', { name: '连接服务器' }));
+    fireEvent.click(within(screen.getByRole('dialog', { name: '选择要连接的服务器' })).getByRole('button', { name: /订单节点 B/ }));
+    expect(await screen.findByText('正在连接')).toBeTruthy();
+
+    // Flood 250 large chunks (2 KiB each = 500 KiB > 256 KiB cap and 250 > 192 items) on Server A while Server B is still opening!
+    const floodChunkB64 = bytes64('A'.repeat(2048));
+    act(() => {
+      for (let i = 1; i <= 250; i++) {
+        emit({ v: 1, type: 'event', topic: 'terminal.output', sessionId: 'pty-flood-a', seq: i, data: { bytesB64: floodChunkB64 } });
+      }
+      // Server B emits its real early prompt before terminal.open resolves.
+      emit({ v: 1, type: 'event', topic: 'terminal.output', sessionId: 'pty-clean-b', seq: 1, data: { bytesB64: bytes64('B-PROMPT$ ') } });
+    });
+
+    // Resolve Server B's terminal.open.
+    await act(async () => resolveB({ sessionId: 'pty-clean-b' }));
+
+    // Server B must receive its full early prompt with ZERO false truncation notice.
+    expect(screen.queryByText(/连接时终端输出过快，起始输出可能不完整/)).toBeNull();
+    expect(termMock.instances).toHaveLength(2);
+    expect(termMock.instances[0]!.writes).toHaveLength(250);
+    expect(termMock.instances[1]!.writes).toHaveLength(1);
+    expect(decoder.decode(termMock.instances[1]!.writes[0]![0] as Uint8Array)).toBe('B-PROMPT$ ');
+  });
+
+  it('切换分屏布局与切换 visible 跨页保活均不卸载任何终端实例、不触发 terminal.close', async () => {
+    let seq = 0;
+    const { api, call } = fixture({
+      'terminal.open': () => ({ sessionId: `pty-keep-${++seq}` }),
+      'terminal.close': () => ({ ok: true }),
+      'files.list': () => ({ path: '/opt', entries: [] }),
+    });
+
+    const view = render(<TerminalPane api={api} hosts={[hostA, hostB]} visible={true} />);
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择服务器 前端网关 A' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择服务器 订单节点 B' }));
+    fireEvent.click(screen.getByRole('button', { name: /同时打开所选终端（2 台 · 左右分屏）/ }));
+    await waitFor(() => expect(call.mock.calls.filter(([m]) => m === 'terminal.open')).toHaveLength(2));
+
+    expect(termMock.instances).toHaveLength(2);
+    expect(termMock.dispose).not.toHaveBeenCalled();
+
+    // Stub non-zero dimensions on xterm containers so fit() runs on layout/visibility transitions.
+    for (const inst of termMock.instances) {
+      if (inst.element) {
+        Object.defineProperty(inst.element, 'clientWidth', { configurable: true, value: 640 });
+        Object.defineProperty(inst.element, 'clientHeight', { configurable: true, value: 360 });
+      }
+    }
+
+    // Cycle layouts: split-h -> single -> split-v -> grid -> split-h.
+    fireEvent.click(screen.getByRole('button', { name: '单屏布局' }));
+    fireEvent.click(screen.getByRole('button', { name: '上下分屏' }));
+    fireEvent.click(screen.getByRole('button', { name: '四分屏' }));
+    fireEvent.click(screen.getByRole('button', { name: '左右分屏' }));
+
+    // Hide and restore visible (simulating switching to another top-level page and back).
+    termMock.fit.mockClear();
+    view.rerender(<TerminalPane api={api} hosts={[hostA, hostB]} visible={false} />);
+    view.rerender(<TerminalPane api={api} hosts={[hostA, hostB]} visible={true} />);
+
+    await waitFor(() => expect(termMock.fit).toHaveBeenCalled());
+    expect(termMock.instances).toHaveLength(2);
+    expect(termMock.dispose).not.toHaveBeenCalled();
+    expect(call.mock.calls.some(([m]) => m === 'terminal.close')).toBe(false);
+  });
+
+  it('不可连主机与指纹变更报错支持「核对指纹 / 编辑主机」回调，并实时通过 onSummaryChange 回报会话数与 closed cause', async () => {
+    const unverifiedHost: Host = {
+      ...hostC, id: 'host-unverified', name: '未核对节点', fingerprint: '', credentialReady: true,
+    };
+    const summaries: TerminalWorkspaceSummary[] = [];
+    const onEditHost = vi.fn();
+    let failFirstOpen = true;
+    const { api, call, emit } = fixture({
+      'terminal.open': () => {
+        if (failFirstOpen) {
+          failFirstOpen = false;
+          throw { code: 'HOST_KEY_CHANGED', message: '远端主机指纹与本地记录不一致' };
+        }
+        return { sessionId: 'pty-recovered' };
+      },
+      'terminal.close': () => ({ ok: true }),
+      'files.list': () => ({ path: '/opt', entries: [] }),
+    });
+
+    const view = render(
+      <TerminalPane
+        api={api}
+        hosts={[hostA, unverifiedHost]}
+        onEditHost={onEditHost}
+        onSummaryChange={summary => summaries.push(summary)}
+      />,
+    );
+
+    await waitFor(() => expect(summaries.at(-1)).toEqual({ total: 0, connected: 0, connecting: 0 }));
+
+    // Unverified host checkbox is disabled in launcher and offers direct edit/verify action.
+    expect((screen.getByRole('checkbox', { name: '选择服务器 未核对节点' }) as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: '核对指纹 / 编辑主机 未核对节点' }));
+    expect(onEditHost).toHaveBeenCalledWith(unverifiedHost);
+
+    // Connecting hostA triggers HOST_KEY_CHANGED -> shows inline "核对指纹 / 编辑主机" button.
+    fireEvent.click(screen.getByRole('button', { name: '连接 前端网关 A 终端' }));
+    expect(await screen.findByText(/远端主机指纹与本地记录不一致/)).toBeTruthy();
+    await waitFor(() => expect(summaries.at(-1)).toEqual({ total: 1, connected: 0, connecting: 0 }));
+
+    fireEvent.click(screen.getByRole('button', { name: '核对指纹 / 编辑主机' }));
+    expect(onEditHost).toHaveBeenLastCalledWith(hostA);
+
+    // Simulate user saving new fingerprint in HostDialog: host stays in terminal ready to reconnect.
+    const updatedHostA: Host = { ...hostA, fingerprint: 'SHA256:updated-key' };
+    view.rerender(
+      <TerminalPane
+        api={api}
+        hosts={[updatedHostA, unverifiedHost]}
+        onEditHost={onEditHost}
+        onSummaryChange={summary => summaries.push(summary)}
+      />,
+    );
+    expect(await screen.findByText(/主机配置已更新/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '重新连接' }));
+    await waitFor(() => expect(call.mock.calls.filter(([m]) => m === 'terminal.open')).toHaveLength(2));
+    await waitFor(() => expect(summaries.at(-1)).toEqual({ total: 1, connected: 1, connecting: 0 }));
+
+    // Remote unexpected disconnect with cause='disconnected' presents Chinese recovery guidance & updates summary.
+    act(() => {
+      emit({
+        v: 1, type: 'event', topic: 'terminal.closed', sessionId: 'pty-recovered', seq: 2,
+        data: { reason: '远端连接异常断开。', cause: 'disconnected' },
+      });
+    });
+    expect(await screen.findByText(/远端连接异常断开。.*请检查网络或远端 SSH 服务后点击「重新连接」/)).toBeTruthy();
+    await waitFor(() => expect(summaries.at(-1)).toEqual({ total: 1, connected: 0, connecting: 0 }));
+  });
+
+  it('内置服务器选择器脱离 .rd-tw-center 裁切并在 1120×800 / 1040×760 / 900×620 视口内自适应定位与防溢出', async () => {
+    // 1. Pure viewport clamping assertions across real desktop breakpoints and edge anchors.
+    const pos1120 = computePickerPosition({ left: 465, right: 565, top: 64, bottom: 92 }, { width: 1120, height: 800 });
+    expect(pos1120.left).toBe(215);
+    expect(pos1120.left + pos1120.width).toBeLessThanOrEqual(1120 - 8);
+    expect(pos1120.top).toBe(98);
+    expect(pos1120.maxHeight).toBe(420);
+
+    const pos1040 = computePickerPosition({ left: 385, right: 485, top: 64, bottom: 92 }, { width: 1040, height: 760 });
+    expect(pos1040.left).toBe(135);
+    expect(pos1040.left).toBeGreaterThanOrEqual(8);
+    expect(pos1040.top! + pos1040.maxHeight).toBeLessThanOrEqual(760 - 8);
+
+    const pos900 = computePickerPosition({ left: 525, right: 625, top: 64, bottom: 92 }, { width: 900, height: 620 });
+    expect(pos900.left).toBeGreaterThanOrEqual(8);
+    expect(pos900.left + pos900.width).toBeLessThanOrEqual(900 - 8);
+    expect(pos900.top! + pos900.maxHeight).toBeLessThanOrEqual(620 - 8);
+    expect(pos900.maxHeight).toBe(420);
+
+    // Near left edge: never goes negative (clamped to 8px margin).
+    const posLeftEdge = computePickerPosition({ left: 10, right: 105, top: 64, bottom: 92 }, { width: 900, height: 620 });
+    expect(posLeftEdge.left).toBe(8);
+
+    // Near bottom edge: flips upward so footer stays inside viewport.
+    const posBottom = computePickerPosition({ left: 500, right: 600, top: 560, bottom: 588 }, { width: 900, height: 620 });
+    expect(posBottom.top).toBeUndefined();
+    expect(posBottom.bottom).toBe(66);
+    expect(posBottom.maxHeight).toBe(420);
+
+    // 2. Rendered picker is mounted outside .rd-tw-center (never clipped by overflow: hidden) and updates on resize.
+    const onAddHost = vi.fn();
+    const { api } = fixture({ 'files.list': () => ({ path: '/opt', entries: [] }) });
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1040 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 760 });
+    try {
+      const { container } = render(<TerminalPane api={api} hosts={[hostA, hostB, hostC]} onAddHost={onAddHost} />);
+      const trigger = screen.getByRole('button', { name: '连接服务器' });
+      vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+        left: 385, right: 485, top: 64, bottom: 92, width: 100, height: 28, x: 385, y: 64, toJSON: () => ({}),
+      });
+
+      fireEvent.click(trigger);
+      const picker = screen.getByRole('dialog', { name: '选择要连接的服务器' });
+      const center = container.querySelector('.rd-tw-center')!;
+      expect(center.contains(picker)).toBe(false);
+      expect(picker.style.left).toBe('135px');
+      expect(picker.style.top).toBe('98px');
+      expect(picker.style.width).toBe('350px');
+      expect(picker.style.maxHeight).toBe('420px');
+      expect(within(picker).getByRole('button', { name: '添加主机' })).toBeTruthy();
+
+      // Resizing down to 900×620 recomputes viewport-safe bounds.
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 900 });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 620 });
+      vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+        left: 12, right: 112, top: 64, bottom: 92, width: 100, height: 28, x: 12, y: 64, toJSON: () => ({}),
+      });
+      fireEvent(window, new Event('resize'));
+      expect(picker.style.left).toBe('8px');
+      expect(picker.style.maxHeight).toBe('420px');
+
+      // Outside click still closes detached picker.
+      fireEvent.mouseDown(document.body);
+      expect(screen.queryByRole('dialog', { name: '选择要连接的服务器' })).toBeNull();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origW });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origH });
+    }
+  });
+});
+
+
