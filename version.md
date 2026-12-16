@@ -4,6 +4,29 @@
 
 ---
 
+## v0.1.21（2026-12-16）
+
+### 变更内容：修复数据库工作台打开表报错 `DB_QUERY_FAILED`（并发连接冲突、多库会话错配、跨引擎内省与分页加固及脱敏诊断透出）
+
+1. **修复打开表时的单连接并发碰撞与未关闭游标冲突**
+   - 在 `backend/internal/dbms/session/manager.go` 为 `PinnedSession` 增加支持上下文取消的 `LockOp` / `UnlockOp` 串行操作锁与 `IsBusy` 忙态检查，并在 `service.go`、`handlers.go`、`console.go`、`routine.go`、`query_exec.go` 统一保护独占连接调用；执行 `db.data.*` 操作前主动清理同一会话上的残留查询游标。
+   - 在 `backend/internal/dbms/handlers.go`（`resolveMetaTargetWithContext`）将 `db.meta.*` 元数据请求路由至并发 `MetaPool`，避免与 `db.data.browse` 争抢同一 `PinnedConn`；同时在 `backend/internal/dbms/driver/data_sql.go`（`BrowseTable` / `LookupFK`）中改为读完主结果集后立即显式关闭流，再执行 `SELECT COUNT(*)`。
+   - 在前端 `apps/desktop/src/renderer/widgets/database/`（`index.tsx`、`data-grid.tsx`、`info-inspector.tsx`、`modals.tsx`、`explorer.tsx`）移除元数据查询对 `sessionId` 的强绑定，并屏蔽双击表格时的重复元数据内省请求。
+2. **修复多数据库切换时的连接池与会话错配**
+   - 将后端 `PoolManager` 缓存键升级为 `(connectionID, database)`（单连接最多缓存 8 个库并按 LRU 回收，`Evict` 统一回收该连接全部库池），并修复 `connections.go` 部分保存时保留未传入的 HTTP 隧道配置项。
+   - 在 `BrowseTable` / `LookupFK` 针对 PostgreSQL / Kingbase / openGauss / MSSQL / ClickHouse 增加跨库自动 `UseDatabase` 切换；前端 `ensureSession` 与 `openTableTab` 改为按 `(connectionId, database)` 精准复用或开启对应库会话，避免打开非默认库表时落到默认库导致对象不存在。
+3. **加固多引擎元数据内省、分页 SQL 与受限权限降级**
+   - 修复 PostgreSQL `InspectObject` 中 `array_position(ix.indkey, a.attnum)` 的 `int2vector` 兼容问题，改为 `JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY`；并将 `pg_relation_size` / `pg_indexes_size` 拆分出主查询仅对常规表/物化视图/TOAST 表尽力读取。
+   - 加固 MySQL / MariaDB / TiDB / OceanBase（空值 `COALESCE`、空默认库 `DATABASE()` 兜底）、MSSQL（跨库 `[db].sys.*` 前缀限定）、Oracle 与 SQLite 的元数据结果集关闭与空值处理。
+   - 将非 MSSQL/Oracle 分页改为安全整型字面量 `LIMIT %d OFFSET %d` 以规避代理/旧版 MySQL 预处理协议兼容问题，补充 Oracle 11g `ORA-00933` 自动降级 `ROWNUM` 分页及元数据目录受限时的只读 `SELECT *` 降级浏览。
+4. **Electron 主进程透出脱敏后的真实数据库诊断原因并补齐回归测试**
+   - 在 `apps/desktop/src/main/faults.ts` 新增严格白名单校验的 `safeDbDiagnosticMessage`，对 `DB_QUERY_FAILED` / `DB_NOT_FOUND` 在剥离凭据、本地路径并拦截 Go 堆栈后向界面展示具体数据库错误信息，并补齐各驱动兜底错误前缀。
+   - 新增并发单飞压测、多库连接池隔离、跨引擎分页/内省及主进程脱敏边界回归测试（`table_open_concurrency_test.go`、`table_open_fix_test.go`、`pool_lock_test.go`、`boundary.test.ts`、`database-r1-grid.test.tsx`、`database-r1-shell.test.tsx`）。
+5. **同步升级版本号至 `0.1.21`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 版本号为 `0.1.21`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.20（2026-12-16）
 
 ### 变更内容：完整复刻 Navicat Premium 17 全功能（Wave R1–R4：底座与经典工作台、对象全生命周期与画布查询、高速导入导出与双向行级同步、ER/BI/监控/安全锁屏与多窗口）

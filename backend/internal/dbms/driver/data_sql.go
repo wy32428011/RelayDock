@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -14,6 +15,21 @@ import (
 )
 
 const maxBlobUploadBytes = 64 * 1024 * 1024 // 64 MiB per cell upload
+
+func autoSwitchBrowseDatabase(ctx context.Context, conn PinnedConn, dbName, schemaName string) error {
+	if dbName == "" || strings.EqualFold(dbName, conn.DatabaseName()) || conn.InTransaction() {
+		return nil
+	}
+	switch BaseSQLFamily(conn.Dialect().Engine()) {
+	case "postgresql", "mssql", "clickhouse":
+		return conn.UseDatabase(ctx, dbName, schemaName)
+	case "mysql":
+		if conn.DatabaseName() == "" {
+			_ = conn.UseDatabase(ctx, dbName, "")
+		}
+	}
+	return nil
+}
 
 // BrowseTable executes a parameterized paginated table browse with filters, sorting, and optional COUNT(*).
 func BrowseTable(ctx context.Context, conn PinnedConn, spec DataBrowseSpec, reg CellRegistrar) (DataBrowseResult, error) {
@@ -30,6 +46,13 @@ func BrowseTable(ctx context.Context, conn PinnedConn, spec DataBrowseSpec, reg 
 	if schemaName == "" {
 		schemaName = conn.SchemaName()
 	}
+	if err := autoSwitchBrowseDatabase(ctx, conn, dbName, schemaName); err != nil {
+		return DataBrowseResult{}, err
+	}
+	if schemaName == "" {
+		schemaName = conn.SchemaName()
+	}
+
 	limit := spec.Limit
 	if limit <= 0 {
 		limit = 200
@@ -44,11 +67,34 @@ func BrowseTable(ctx context.Context, conn PinnedConn, spec DataBrowseSpec, reg 
 
 	inspect, err := conn.Introspector().InspectObject(ctx, dbName, schemaName, "table", spec.Table)
 	if err != nil {
-		// Fall back to inspecting as view if not a table
+		// Fall back to inspecting as view or materialized_view if not a table
 		if vInspect, vErr := conn.Introspector().InspectObject(ctx, dbName, schemaName, "view", spec.Table); vErr == nil {
 			inspect = vInspect
-		} else {
+			err = nil
+		} else if mvInspect, mvErr := conn.Introspector().InspectObject(ctx, dbName, schemaName, "materialized_view", spec.Table); mvErr == nil {
+			inspect = mvInspect
+			err = nil
+		}
+	}
+	if err != nil {
+		var fault *rpc.Fault
+		isNotFoundOrCancelled := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+			(errors.As(err, &fault) && (fault.Code == "DB_NOT_FOUND" || fault.Code == "DB_QUERY_CANCELLED"))
+		canFallback := !isNotFoundOrCancelled &&
+			len(spec.Columns) == 0 &&
+			len(spec.Filters) == 0 &&
+			spec.FilterGroup == nil &&
+			strings.TrimSpace(spec.WhereSQL) == "" &&
+			len(spec.Sorts) == 0
+		if !canFallback {
 			return DataBrowseResult{}, err
+		}
+		// Restricted metadata privilege fallback: browse read-only via SELECT * and surface any real SELECT error.
+		inspect = TableInspect{
+			Database: dbName,
+			Schema:   schemaName,
+			Name:     spec.Table,
+			Kind:     "view",
 		}
 	}
 
@@ -107,13 +153,38 @@ func BrowseTable(ctx context.Context, conn PinnedConn, spec DataBrowseSpec, reg 
 	}
 	querySQL, queryArgs := BuildPaginatedSelectSQL(d, quotedSelect, target, whereClause, orderClause, fallbackOrder, args, limit+1, offset)
 
+	usedOracleRownum := false
 	stream, err := conn.Query(ctx, querySQL, queryArgs...)
+	if err != nil && BaseSQLFamily(d.Engine()) == "oracle" && strings.Contains(strings.ToUpper(err.Error()), "ORA-00933") {
+		innerSQL := fmt.Sprintf("SELECT %s FROM %s%s%s", quotedSelect, target, whereClause, orderClause)
+		rownumSQL, rownumArgs := BuildOracleRownumSQL(d, innerSQL, args, limit+1, offset)
+		if rStream, rErr := conn.Query(ctx, rownumSQL, rownumArgs...); rErr == nil {
+			stream = rStream
+			querySQL = rownumSQL
+			usedOracleRownum = true
+			err = nil
+		} else {
+			err = rErr
+		}
+	}
 	if err != nil {
 		return DataBrowseResult{}, err
 	}
-	defer stream.Close()
+	streamClosed := false
+	closeStream := func() {
+		if !streamClosed {
+			streamClosed = true
+			_ = stream.Close()
+		}
+	}
+	defer closeStream()
 
 	cols := stream.Columns()
+	dropRownumCol := false
+	if usedOracleRownum && len(cols) > 0 && strings.EqualFold(cols[len(cols)-1].Name, "rd_rn") {
+		dropRownumCol = true
+		cols = cols[:len(cols)-1]
+	}
 	pkSet := make(map[string]bool, len(inspect.PrimaryKey))
 	for _, pk := range inspect.PrimaryKey {
 		pkSet[pk] = true
@@ -147,18 +218,22 @@ func BrowseTable(ctx context.Context, conn PinnedConn, spec DataBrowseSpec, reg 
 		if err != nil {
 			return DataBrowseResult{}, err
 		}
+		if dropRownumCol && len(row) > len(cols) {
+			row = row[:len(cols)]
+		}
 		rows = append(rows, row)
 	}
 	if err := stream.Err(); err != nil {
 		return DataBrowseResult{}, err
 	}
+	// Explicitly close the primary row stream BEFORE issuing COUNT(*) on the same PinnedConn.
+	closeStream()
 
 	var totalRows *int64
 	if spec.CountTotal {
 		countSQL := fmt.Sprintf("SELECT COUNT(*) FROM %s%s", target, whereClause)
 		cStream, cErr := conn.Query(ctx, countSQL, args...)
 		if cErr == nil {
-			defer cStream.Close()
 			if cStream.Next() {
 				if r, sErr := cStream.ScanRow(nil); sErr == nil && len(r) == 1 {
 					if n, ok := toInt64(r[0]); ok {
@@ -166,6 +241,7 @@ func BrowseTable(ctx context.Context, conn PinnedConn, spec DataBrowseSpec, reg 
 					}
 				}
 			}
+			_ = cStream.Close()
 		}
 	}
 
@@ -203,6 +279,12 @@ func LookupFK(ctx context.Context, conn PinnedConn, spec LookupFKSpec, reg CellR
 		dbName = conn.DatabaseName()
 	}
 	schemaName := spec.Schema
+	if schemaName == "" {
+		schemaName = conn.SchemaName()
+	}
+	if err := autoSwitchBrowseDatabase(ctx, conn, dbName, schemaName); err != nil {
+		return LookupFKResult{}, err
+	}
 	if schemaName == "" {
 		schemaName = conn.SchemaName()
 	}
@@ -273,8 +355,16 @@ func LookupFK(ctx context.Context, conn PinnedConn, spec LookupFKSpec, reg CellR
 	if err != nil {
 		return LookupFKResult{}, err
 	}
-	defer stream.Close()
+	streamClosed := false
+	closeStream := func() {
+		if !streamClosed {
+			streamClosed = true
+			_ = stream.Close()
+		}
+	}
+	defer closeStream()
 
+	resCols := stream.Columns()
 	rows := make([][]any, 0, min(limit, 64))
 	hasMore := false
 	for stream.Next() {
@@ -291,8 +381,9 @@ func LookupFK(ctx context.Context, conn PinnedConn, spec LookupFKSpec, reg CellR
 	if err := stream.Err(); err != nil {
 		return LookupFKResult{}, err
 	}
+	closeStream()
 	return LookupFKResult{
-		Columns: stream.Columns(),
+		Columns: resCols,
 		Rows:    rows,
 		HasMore: hasMore,
 	}, nil
@@ -546,6 +637,12 @@ func ApplyChanges(ctx context.Context, conn PinnedConn, spec DataApplySpec) (Dat
 // Oracle uses OFFSET :N ROWS FETCH NEXT :M ROWS ONLY.
 // Other SQL dialects use LIMIT ... OFFSET ... .
 func BuildPaginatedSelectSQL(d Dialect, quotedSelect, target, whereClause, orderClause, fallbackOrder string, baseArgs []any, limit, offset int) (string, []any) {
+	if limit < 0 {
+		limit = 0
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	queryArgs := append([]any(nil), baseArgs...)
 	switch BaseSQLFamily(d.Engine()) {
 	case "mssql":
@@ -577,11 +674,8 @@ func BuildPaginatedSelectSQL(d Dialect, quotedSelect, target, whereClause, order
 			quotedSelect, target, whereClause, orderClause, pOffset, pLimit), queryArgs
 
 	default:
-		pLimit := d.Placeholder(len(queryArgs) + 1)
-		pOffset := d.Placeholder(len(queryArgs) + 2)
-		queryArgs = append(queryArgs, limit, offset)
-		return fmt.Sprintf("SELECT %s FROM %s%s%s LIMIT %s OFFSET %s",
-			quotedSelect, target, whereClause, orderClause, pLimit, pOffset), queryArgs
+		return fmt.Sprintf("SELECT %s FROM %s%s%s LIMIT %d OFFSET %d",
+			quotedSelect, target, whereClause, orderClause, limit, offset), queryArgs
 	}
 }
 

@@ -676,8 +676,26 @@ func (i *mssqlIntrospector) resolveSchema(schema string) string {
 	return "dbo"
 }
 
+func (i *mssqlIntrospector) sysPrefix(database string) string {
+	db := strings.TrimSpace(database)
+	if db != "" && !strings.EqualFold(db, i.defaultDB) {
+		return i.dialect.QuoteIdent(db) + ".sys."
+	}
+	return "sys."
+}
+
+func (i *mssqlIntrospector) infoSchemaPrefix(database string) string {
+	db := strings.TrimSpace(database)
+	if db != "" && !strings.EqualFold(db, i.defaultDB) {
+		return i.dialect.QuoteIdent(db) + ".INFORMATION_SCHEMA."
+	}
+	return "INFORMATION_SCHEMA."
+}
+
 func (i *mssqlIntrospector) ListObjects(ctx context.Context, database, schema, kind, filter string, limit, offset int) ([]ObjectSummary, int, bool, error) {
 	sc := i.resolveSchema(schema)
+	sys := i.sysPrefix(database)
+	infoSchema := i.infoSchemaPrefix(database)
 	var items []ObjectSummary
 
 	switch kind {
@@ -694,7 +712,7 @@ func (i *mssqlIntrospector) ListObjects(ctx context.Context, database, schema, k
 			}
 		}
 	case "schema":
-		rows, err := i.q.QueryContext(ctx, `SELECT name FROM sys.schemas WHERE name NOT IN ('INFORMATION_SCHEMA','sys','guest','db_owner','db_accessadmin','db_securityadmin','db_ddladmin','db_backupoperator','db_datareader','db_datawriter','db_denydatareader','db_denydatawriter') ORDER BY name`)
+		rows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT name FROM %sschemas WHERE name NOT IN ('INFORMATION_SCHEMA','sys','guest','db_owner','db_accessadmin','db_securityadmin','db_ddladmin','db_backupoperator','db_datareader','db_datawriter','db_denydatareader','db_denydatawriter') ORDER BY name`, sys))
 		if err != nil {
 			return nil, 0, false, classifyMSSQLErr(err)
 		}
@@ -706,13 +724,13 @@ func (i *mssqlIntrospector) ListObjects(ctx context.Context, database, schema, k
 			}
 		}
 	case "table":
-		rows, err := i.q.QueryContext(ctx, `SELECT t.name, COALESCE(SUM(p.rows), 0)
-			FROM sys.tables t
-			JOIN sys.schemas s ON s.schema_id = t.schema_id
-			LEFT JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)
+		rows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT t.name, COALESCE(SUM(p.rows), 0)
+			FROM %stables t
+			JOIN %sschemas s ON s.schema_id = t.schema_id
+			LEFT JOIN %spartitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)
 			WHERE s.name = @p1
 			GROUP BY t.name
-			ORDER BY t.name`, sc)
+			ORDER BY t.name`, sys, sys, sys), sc)
 		if err != nil {
 			return nil, 0, false, classifyMSSQLErr(err)
 		}
@@ -726,7 +744,7 @@ func (i *mssqlIntrospector) ListObjects(ctx context.Context, database, schema, k
 			}
 		}
 	case "view":
-		rows, err := i.q.QueryContext(ctx, `SELECT v.name FROM sys.views v JOIN sys.schemas s ON s.schema_id = v.schema_id WHERE s.name = @p1 ORDER BY v.name`, sc)
+		rows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT v.name FROM %sviews v JOIN %sschemas s ON s.schema_id = v.schema_id WHERE s.name = @p1 ORDER BY v.name`, sys, sys), sc)
 		if err != nil {
 			return nil, 0, false, classifyMSSQLErr(err)
 		}
@@ -742,7 +760,7 @@ func (i *mssqlIntrospector) ListObjects(ctx context.Context, database, schema, k
 		if kind == "procedure" {
 			rType = "PROCEDURE"
 		}
-		rows, err := i.q.QueryContext(ctx, `SELECT ROUTINE_NAME FROM INFORMATION_SCHEMA.ROUTINES WHERE ROUTINE_SCHEMA = @p1 AND ROUTINE_TYPE = @p2 ORDER BY ROUTINE_NAME`, sc, rType)
+		rows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT ROUTINE_NAME FROM %sROUTINES WHERE ROUTINE_SCHEMA = @p1 AND ROUTINE_TYPE = @p2 ORDER BY ROUTINE_NAME`, infoSchema), sc, rType)
 		if err != nil {
 			return nil, 0, false, classifyMSSQLErr(err)
 		}
@@ -754,11 +772,11 @@ func (i *mssqlIntrospector) ListObjects(ctx context.Context, database, schema, k
 			}
 		}
 	case "trigger":
-		rows, err := i.q.QueryContext(ctx, `SELECT tr.name, OBJECT_NAME(tr.parent_id)
-			FROM sys.triggers tr
-			JOIN sys.objects o ON o.object_id = tr.parent_id
-			JOIN sys.schemas s ON s.schema_id = o.schema_id
-			WHERE s.name = @p1 ORDER BY tr.name`, sc)
+		rows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT tr.name, o.name
+			FROM %striggers tr
+			JOIN %sobjects o ON o.object_id = tr.parent_id
+			JOIN %sschemas s ON s.schema_id = o.schema_id
+			WHERE s.name = @p1 ORDER BY tr.name`, sys, sys, sys), sc)
 		if err != nil {
 			return nil, 0, false, classifyMSSQLErr(err)
 		}
@@ -770,7 +788,7 @@ func (i *mssqlIntrospector) ListObjects(ctx context.Context, database, schema, k
 			}
 		}
 	case "sequence":
-		rows, err := i.q.QueryContext(ctx, `SELECT seq.name FROM sys.sequences seq JOIN sys.schemas s ON s.schema_id = seq.schema_id WHERE s.name = @p1 ORDER BY seq.name`, sc)
+		rows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT seq.name FROM %ssequences seq JOIN %sschemas s ON s.schema_id = seq.schema_id WHERE s.name = @p1 ORDER BY seq.name`, sys, sys), sc)
 		if err != nil {
 			return nil, 0, false, classifyMSSQLErr(err)
 		}
@@ -782,12 +800,12 @@ func (i *mssqlIntrospector) ListObjects(ctx context.Context, database, schema, k
 			}
 		}
 	case "index":
-		rows, err := i.q.QueryContext(ctx, `SELECT ix.name, t.name
-			FROM sys.indexes ix
-			JOIN sys.tables t ON t.object_id = ix.object_id
-			JOIN sys.schemas s ON s.schema_id = t.schema_id
+		rows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT ix.name, t.name
+			FROM %sindexes ix
+			JOIN %stables t ON t.object_id = ix.object_id
+			JOIN %sschemas s ON s.schema_id = t.schema_id
 			WHERE s.name = @p1 AND ix.name IS NOT NULL AND ix.is_primary_key = 0
-			ORDER BY ix.name`, sc)
+			ORDER BY ix.name`, sys, sys, sys), sc)
 		if err != nil {
 			return nil, 0, false, classifyMSSQLErr(err)
 		}
@@ -807,6 +825,7 @@ func (i *mssqlIntrospector) ListObjects(ctx context.Context, database, schema, k
 
 func (i *mssqlIntrospector) InspectObject(ctx context.Context, database, schema, kind, name string) (TableInspect, error) {
 	sc := i.resolveSchema(schema)
+	sys := i.sysPrefix(database)
 	res := TableInspect{
 		Database:    database,
 		Schema:      sc,
@@ -824,11 +843,11 @@ func (i *mssqlIntrospector) InspectObject(ctx context.Context, database, schema,
 		var startVal, incVal, minVal, maxVal, curVal sql.NullInt64
 		var cacheVal sql.NullInt64
 		var isCycling bool
-		err := i.q.QueryRowContext(ctx, `SELECT CAST(start_value AS BIGINT), CAST(increment AS BIGINT), CAST(minimum_value AS BIGINT),
+		err := i.q.QueryRowContext(ctx, fmt.Sprintf(`SELECT CAST(start_value AS BIGINT), CAST(increment AS BIGINT), CAST(minimum_value AS BIGINT),
 				CAST(maximum_value AS BIGINT), CAST(current_value AS BIGINT), CAST(cache_size AS BIGINT), is_cycling
-			FROM sys.sequences seq
-			JOIN sys.schemas s ON s.schema_id = seq.schema_id
-			WHERE s.name = @p1 AND seq.name = @p2`, sc, name).
+			FROM %ssequences seq
+			JOIN %sschemas s ON s.schema_id = seq.schema_id
+			WHERE s.name = @p1 AND seq.name = @p2`, sys, sys), sc, name).
 			Scan(&startVal, &incVal, &minVal, &maxVal, &curVal, &cacheVal, &isCycling)
 		if errors.Is(err, sql.ErrNoRows) {
 			return res, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("找不到 SQL Server 序列 %s.%s", sc, name))
@@ -871,7 +890,15 @@ func (i *mssqlIntrospector) InspectObject(ctx context.Context, database, schema,
 
 	if kind == "view" || kind == "function" || kind == "procedure" || kind == "trigger" {
 		var def sql.NullString
-		_ = i.q.QueryRowContext(ctx, `SELECT OBJECT_DEFINITION(OBJECT_ID(@p1))`, i.dialect.QuoteTable("", sc, name)).Scan(&def)
+		if sys != "sys." {
+			_ = i.q.QueryRowContext(ctx, fmt.Sprintf(`SELECT m.definition
+				FROM %ssql_modules m
+				JOIN %sobjects o ON o.object_id = m.object_id
+				JOIN %sschemas s ON s.schema_id = o.schema_id
+				WHERE s.name = @p1 AND o.name = @p2`, sys, sys, sys), sc, name).Scan(&def)
+		} else {
+			_ = i.q.QueryRowContext(ctx, `SELECT OBJECT_DEFINITION(OBJECT_ID(@p1))`, i.dialect.QuoteTable("", sc, name)).Scan(&def)
+		}
 		if def.Valid {
 			res.Definition = def.String
 			res.DDL = def.String
@@ -889,11 +916,11 @@ func (i *mssqlIntrospector) InspectObject(ctx context.Context, database, schema,
 			} else if kind == "trigger" {
 				var tblName string
 				var isDisabled bool
-				_ = i.q.QueryRowContext(ctx, `SELECT OBJECT_NAME(tr.parent_id), tr.is_disabled
-					FROM sys.triggers tr
-					JOIN sys.objects o ON o.object_id = tr.parent_id
-					JOIN sys.schemas s ON s.schema_id = o.schema_id
-					WHERE s.name = @p1 AND tr.name = @p2`, sc, name).Scan(&tblName, &isDisabled)
+				_ = i.q.QueryRowContext(ctx, fmt.Sprintf(`SELECT o.name, tr.is_disabled
+					FROM %striggers tr
+					JOIN %sobjects o ON o.object_id = tr.parent_id
+					JOIN %sschemas s ON s.schema_id = o.schema_id
+					WHERE s.name = @p1 AND tr.name = @p2`, sys, sys, sys), sc, name).Scan(&tblName, &isDisabled)
 				timing, ev := parseTriggerTimingEvent(def.String)
 				body, _ := NormalizeTriggerBody("mssql", def.String)
 				en := !isDisabled
@@ -913,27 +940,27 @@ func (i *mssqlIntrospector) InspectObject(ctx context.Context, database, schema,
 	}
 
 	// Columns
-	colRows, err := i.q.QueryContext(ctx, `SELECT c.name, ty.name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity,
+	colRows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT c.name, ty.name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity,
 			COALESCE(dc.definition, ''), COALESCE(cc.definition, ''), COALESCE(cc.is_persisted, 0),
 			COALESCE(CAST(ep.value AS NVARCHAR(MAX)), ''), c.column_id
-		FROM sys.columns c
-		JOIN sys.objects o ON o.object_id = c.object_id
-		JOIN sys.schemas s ON s.schema_id = o.schema_id
-		JOIN sys.types ty ON ty.user_type_id = c.user_type_id
-		LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
-		LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
-		LEFT JOIN sys.extended_properties ep ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description'
+		FROM %scolumns c
+		JOIN %sobjects o ON o.object_id = c.object_id
+		JOIN %sschemas s ON s.schema_id = o.schema_id
+		JOIN %stypes ty ON ty.user_type_id = c.user_type_id
+		LEFT JOIN %sdefault_constraints dc ON dc.object_id = c.default_object_id
+		LEFT JOIN %scomputed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
+		LEFT JOIN %sextended_properties ep ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description'
 		WHERE s.name = @p1 AND o.name = @p2
-		ORDER BY c.column_id`, sc, name)
+		ORDER BY c.column_id`, sys, sys, sys, sys, sys, sys, sys), sc, name)
 	if err != nil {
 		return res, classifyMSSQLErr(err)
 	}
-	defer colRows.Close()
 	for colRows.Next() {
 		var cName, tName, defVal, compDef, comment string
 		var maxLen, prec, scale, colID int
 		var nullable, isIdent, isPersisted bool
 		if err := colRows.Scan(&cName, &tName, &maxLen, &prec, &scale, &nullable, &isIdent, &defVal, &compDef, &isPersisted, &comment, &colID); err != nil {
+			_ = colRows.Close()
 			return res, classifyMSSQLErr(err)
 		}
 		fullType := formatMSSQLType(tName, maxLen, prec, scale)
@@ -955,21 +982,25 @@ func (i *mssqlIntrospector) InspectObject(ctx context.Context, database, schema,
 			OrdinalPosition: colID,
 		})
 	}
+	colErr := colRows.Err()
+	_ = colRows.Close()
+	if colErr != nil {
+		return res, classifyMSSQLErr(colErr)
+	}
 	if len(res.Columns) == 0 {
 		return res, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("找不到对象 %s.%s", sc, name))
 	}
 
 	// Primary key & Indexes
-	idxRows, err := i.q.QueryContext(ctx, `SELECT ix.name, ix.is_unique, ix.is_primary_key, c.name, ic.is_descending_key, ic.is_included_column, COALESCE(ix.filter_definition, '')
-		FROM sys.indexes ix
-		JOIN sys.index_columns ic ON ic.object_id = ix.object_id AND ic.index_id = ix.index_id
-		JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-		JOIN sys.objects o ON o.object_id = ix.object_id
-		JOIN sys.schemas s ON s.schema_id = o.schema_id
+	idxRows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT ix.name, ix.is_unique, ix.is_primary_key, c.name, ic.is_descending_key, ic.is_included_column, COALESCE(ix.filter_definition, '')
+		FROM %sindexes ix
+		JOIN %sindex_columns ic ON ic.object_id = ix.object_id AND ic.index_id = ix.index_id
+		JOIN %scolumns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+		JOIN %sobjects o ON o.object_id = ix.object_id
+		JOIN %sschemas s ON s.schema_id = o.schema_id
 		WHERE s.name = @p1 AND o.name = @p2 AND ix.name IS NOT NULL
-		ORDER BY ix.index_id, ic.key_ordinal, ic.index_column_id`, sc, name)
+		ORDER BY ix.index_id, ic.key_ordinal, ic.index_column_id`, sys, sys, sys, sys, sys), sc, name)
 	if err == nil {
-		defer idxRows.Close()
 		idxMap := map[string]*IndexDef{}
 		var idxOrder []string
 		pkSet := map[string]bool{}
@@ -997,6 +1028,7 @@ func (i *mssqlIntrospector) InspectObject(ctx context.Context, database, schema,
 				}
 			}
 		}
+		_ = idxRows.Close()
 		for _, k := range idxOrder {
 			res.Indexes = append(res.Indexes, *idxMap[k])
 		}
@@ -1008,19 +1040,18 @@ func (i *mssqlIntrospector) InspectObject(ctx context.Context, database, schema,
 	}
 
 	// Foreign Keys
-	fkRows, err := i.q.QueryContext(ctx, `SELECT fk.name, pc.name, rs.name, rt.name, rc.name, fk.delete_referential_action_desc, fk.update_referential_action_desc
-		FROM sys.foreign_keys fk
-		JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
-		JOIN sys.tables pt ON pt.object_id = fk.parent_object_id
-		JOIN sys.schemas ps ON ps.schema_id = pt.schema_id
-		JOIN sys.columns pc ON pc.object_id = pt.object_id AND pc.column_id = fkc.parent_column_id
-		JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id
-		JOIN sys.schemas rs ON rs.schema_id = rt.schema_id
-		JOIN sys.columns rc ON rc.object_id = rt.object_id AND rc.column_id = fkc.referenced_column_id
+	fkRows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT fk.name, pc.name, rs.name, rt.name, rc.name, fk.delete_referential_action_desc, fk.update_referential_action_desc
+		FROM %sforeign_keys fk
+		JOIN %sforeign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+		JOIN %stables pt ON pt.object_id = fk.parent_object_id
+		JOIN %sschemas ps ON ps.schema_id = pt.schema_id
+		JOIN %scolumns pc ON pc.object_id = pt.object_id AND pc.column_id = fkc.parent_column_id
+		JOIN %stables rt ON rt.object_id = fk.referenced_object_id
+		JOIN %sschemas rs ON rs.schema_id = rt.schema_id
+		JOIN %scolumns rc ON rc.object_id = rt.object_id AND rc.column_id = fkc.referenced_column_id
 		WHERE ps.name = @p1 AND pt.name = @p2
-		ORDER BY fk.name, fkc.constraint_column_id`, sc, name)
+		ORDER BY fk.name, fkc.constraint_column_id`, sys, sys, sys, sys, sys, sys, sys, sys), sc, name)
 	if err == nil {
-		defer fkRows.Close()
 		fkMap := map[string]*ForeignKeyDef{}
 		var fkOrder []string
 		for fkRows.Next() {
@@ -1042,25 +1073,26 @@ func (i *mssqlIntrospector) InspectObject(ctx context.Context, database, schema,
 				entry.RefColumns = append(entry.RefColumns, refCol)
 			}
 		}
+		_ = fkRows.Close()
 		for _, k := range fkOrder {
 			res.ForeignKeys = append(res.ForeignKeys, *fkMap[k])
 		}
 	}
 
 	// Checks
-	chkRows, err := i.q.QueryContext(ctx, `SELECT cc.name, cc.definition
-		FROM sys.check_constraints cc
-		JOIN sys.tables t ON t.object_id = cc.parent_object_id
-		JOIN sys.schemas s ON s.schema_id = t.schema_id
-		WHERE s.name = @p1 AND t.name = @p2`, sc, name)
+	chkRows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT cc.name, cc.definition
+		FROM %scheck_constraints cc
+		JOIN %stables t ON t.object_id = cc.parent_object_id
+		JOIN %sschemas s ON s.schema_id = t.schema_id
+		WHERE s.name = @p1 AND t.name = @p2`, sys, sys, sys), sc, name)
 	if err == nil {
-		defer chkRows.Close()
 		for chkRows.Next() {
 			var cName, expr string
 			if err := chkRows.Scan(&cName, &expr); err == nil {
 				res.Checks = append(res.Checks, CheckConstraintDef{Name: cName, Expression: expr})
 			}
 		}
+		_ = chkRows.Close()
 	}
 
 	if res.DDL == "" && kind == "table" {
@@ -1251,6 +1283,7 @@ func (i *mssqlIntrospector) MaintainObject(ctx context.Context, database, schema
 
 func (i *mssqlIntrospector) Dependencies(ctx context.Context, connectionID, database, schema, objectKind, objectName string) (DependenciesResult, error) {
 	sc := i.resolveSchema(schema)
+	sys := i.sysPrefix(database)
 	res := DependenciesResult{
 		Object: ObjectRef{
 			ConnectionID: connectionID,
@@ -1267,46 +1300,45 @@ func (i *mssqlIntrospector) Dependencies(ctx context.Context, connectionID, data
 	}
 
 	// Outgoing foreign keys
-	if rows, err := i.q.QueryContext(ctx, `SELECT fk.name, rs.name, rt.name
-		FROM sys.foreign_keys fk
-		JOIN sys.tables pt ON pt.object_id = fk.parent_object_id
-		JOIN sys.schemas ps ON ps.schema_id = pt.schema_id
-		JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id
-		JOIN sys.schemas rs ON rs.schema_id = rt.schema_id
-		WHERE ps.name = @p1 AND pt.name = @p2`, sc, objectName); err == nil {
-		defer rows.Close()
+	if rows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT fk.name, rs.name, rt.name
+		FROM %sforeign_keys fk
+		JOIN %stables pt ON pt.object_id = fk.parent_object_id
+		JOIN %sschemas ps ON ps.schema_id = pt.schema_id
+		JOIN %stables rt ON rt.object_id = fk.referenced_object_id
+		JOIN %sschemas rs ON rs.schema_id = rt.schema_id
+		WHERE ps.name = @p1 AND pt.name = @p2`, sys, sys, sys, sys, sys), sc, objectName); err == nil {
 		for rows.Next() {
 			var fkName, refSc, refTbl string
 			if err := rows.Scan(&fkName, &refSc, &refTbl); err == nil {
 				res.References = append(res.References, DependencyEdge{Kind: "table", Database: database, Schema: refSc, Name: refTbl, Relation: "foreign_key", Detail: fkName})
 			}
 		}
+		_ = rows.Close()
 	}
 
 	// Incoming foreign keys
-	if rows, err := i.q.QueryContext(ctx, `SELECT fk.name, ps.name, pt.name
-		FROM sys.foreign_keys fk
-		JOIN sys.tables pt ON pt.object_id = fk.parent_object_id
-		JOIN sys.schemas ps ON ps.schema_id = pt.schema_id
-		JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id
-		JOIN sys.schemas rs ON rs.schema_id = rt.schema_id
-		WHERE rs.name = @p1 AND rt.name = @p2`, sc, objectName); err == nil {
-		defer rows.Close()
+	if rows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT fk.name, ps.name, pt.name
+		FROM %sforeign_keys fk
+		JOIN %stables pt ON pt.object_id = fk.parent_object_id
+		JOIN %sschemas ps ON ps.schema_id = pt.schema_id
+		JOIN %stables rt ON rt.object_id = fk.referenced_object_id
+		JOIN %sschemas rs ON rs.schema_id = rt.schema_id
+		WHERE rs.name = @p1 AND rt.name = @p2`, sys, sys, sys, sys, sys), sc, objectName); err == nil {
 		for rows.Next() {
 			var fkName, srcSc, srcTbl string
 			if err := rows.Scan(&fkName, &srcSc, &srcTbl); err == nil {
 				res.ReferencedBy = append(res.ReferencedBy, DependencyEdge{Kind: "table", Database: database, Schema: srcSc, Name: srcTbl, Relation: "foreign_key", Detail: fkName})
 			}
 		}
+		_ = rows.Close()
 	}
 
 	// SQL expression dependencies (incoming: views/triggers/routines referencing objectName)
-	if rows, err := i.q.QueryContext(ctx, `SELECT DISTINCT s.name, o.name, o.type
-		FROM sys.sql_expression_dependencies d
-		JOIN sys.objects o ON o.object_id = d.referencing_id
-		JOIN sys.schemas s ON s.schema_id = o.schema_id
-		WHERE COALESCE(d.referenced_schema_name, 'dbo') = @p1 AND d.referenced_entity_name = @p2`, sc, objectName); err == nil {
-		defer rows.Close()
+	if rows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT DISTINCT s.name, o.name, o.type
+		FROM %ssql_expression_dependencies d
+		JOIN %sobjects o ON o.object_id = d.referencing_id
+		JOIN %sschemas s ON s.schema_id = o.schema_id
+		WHERE COALESCE(d.referenced_schema_name, 'dbo') = @p1 AND d.referenced_entity_name = @p2`, sys, sys, sys), sc, objectName); err == nil {
 		for rows.Next() {
 			var refSc, refName, oType string
 			if err := rows.Scan(&refSc, &refName, &oType); err == nil {
@@ -1314,21 +1346,22 @@ func (i *mssqlIntrospector) Dependencies(ctx context.Context, connectionID, data
 				res.ReferencedBy = append(res.ReferencedBy, DependencyEdge{Kind: k, Database: database, Schema: refSc, Name: refName, Relation: rel, Detail: "sys.sql_expression_dependencies"})
 			}
 		}
+		_ = rows.Close()
 	}
 
 	// SQL expression dependencies (outgoing)
-	if rows, err := i.q.QueryContext(ctx, `SELECT DISTINCT COALESCE(d.referenced_schema_name, 'dbo'), d.referenced_entity_name
-		FROM sys.sql_expression_dependencies d
-		JOIN sys.objects o ON o.object_id = d.referencing_id
-		JOIN sys.schemas s ON s.schema_id = o.schema_id
-		WHERE s.name = @p1 AND o.name = @p2`, sc, objectName); err == nil {
-		defer rows.Close()
+	if rows, err := i.q.QueryContext(ctx, fmt.Sprintf(`SELECT DISTINCT COALESCE(d.referenced_schema_name, 'dbo'), d.referenced_entity_name
+		FROM %ssql_expression_dependencies d
+		JOIN %sobjects o ON o.object_id = d.referencing_id
+		JOIN %sschemas s ON s.schema_id = o.schema_id
+		WHERE s.name = @p1 AND o.name = @p2`, sys, sys, sys), sc, objectName); err == nil {
 		for rows.Next() {
 			var refSc, refName string
 			if err := rows.Scan(&refSc, &refName); err == nil {
 				res.References = append(res.References, DependencyEdge{Kind: "table", Database: database, Schema: refSc, Name: refName, Relation: "view", Detail: "sys.sql_expression_dependencies"})
 			}
 		}
+		_ = rows.Close()
 	}
 
 	return res, nil
@@ -1425,5 +1458,9 @@ func classifyMSSQLErr(err error) error {
 	if strings.Contains(msg, "connection refused") || strings.Contains(msg, "no such host") || strings.Contains(msg, "i/o timeout") {
 		return rpc.Retry("DB_CONNECT_FAILED", "无法连接到 SQL Server 服务器")
 	}
-	return rpc.Error("DB_QUERY_FAILED", sqlutil.RedactSQL(err.Error()))
+	safe := sqlutil.RedactSQL(err.Error())
+	if !strings.HasPrefix(safe, "SQL Server") {
+		safe = "SQL Server 查询失败：" + safe
+	}
+	return rpc.Error("DB_QUERY_FAILED", safe)
 }

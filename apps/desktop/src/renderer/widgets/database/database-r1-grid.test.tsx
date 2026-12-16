@@ -687,4 +687,96 @@ describe('Wave R1 数据网格：嵌套筛选组、生成列保护、ENUM/SET/Da
     expect(mp?.polygons).toHaveLength(2);
     expect(parseSpatialGeometry('not spatial text')).toBeNull();
   });
+
+  it('db.meta.inspectObject 不携带 sessionId，且跨库或已关闭会话会先调用 onEnsureSession 再浏览数据', async () => {
+    const sessDbA: DbSessionSummary = {
+      ...sampleSession,
+      sessionId: 'sess-db-a',
+      databaseName: 'db_a',
+    };
+    const sessDbB: DbSessionSummary = {
+      ...sampleSession,
+      sessionId: 'sess-db-b',
+      databaseName: 'db_b',
+    };
+    const onEnsureSession = vi.fn(async () => sessDbB);
+    const { api, call } = createGridBridge({
+      'db.data.browse': () => ({
+        ...defaultBrowseResult,
+        database: 'db_b',
+        table: 'invoices',
+      }),
+      'db.meta.inspectObject': () => ({
+        ...defaultInspectResult,
+        database: 'db_b',
+        name: 'invoices',
+      }),
+    });
+
+    render(
+      <DbDataGrid
+        api={api}
+        connection={sampleConn}
+        session={sessDbA}
+        database="db_b"
+        table="invoices"
+        onEnsureSession={onEnsureSession}
+        onSessionChange={() => {}}
+      />,
+    );
+
+    await screen.findByText('GEN-1');
+
+    // 1. inspectObject 必须走连接级 MetaPool，绝不携带 sessionId
+    const inspectCalls = call.mock.calls.filter(([m]) => m === 'db.meta.inspectObject');
+    expect(inspectCalls.length).toBeGreaterThanOrEqual(1);
+    for (const [, params] of inspectCalls) {
+      expect(params).toEqual({
+        connectionId: sampleConn.id,
+        database: 'db_b',
+        kind: 'table',
+        name: 'invoices',
+      });
+      expect(params).not.toHaveProperty('sessionId');
+    }
+
+    // 2. session 绑定 db_a 而目标表在 db_b，必须先调用 onEnsureSession 并在 db_b 会话上执行 browse
+    expect(onEnsureSession).toHaveBeenCalledTimes(1);
+    const browseCalls = call.mock.calls.filter(([m]) => m === 'db.data.browse');
+    expect(browseCalls).toHaveLength(1);
+    expect(browseCalls[0][1]).toEqual(expect.objectContaining({
+      sessionId: 'sess-db-b',
+      database: 'db_b',
+      table: 'invoices',
+    }));
+
+    cleanup();
+
+    // 3. 已关闭会话即使库名一致也必须重新 ensureSession
+    const closedSess: DbSessionSummary = {
+      ...sessDbB,
+      sessionId: 'sess-db-b-closed',
+      state: 'closed',
+    };
+    const onEnsureReopen = vi.fn(async () => sessDbB);
+    call.mockClear();
+    render(
+      <DbDataGrid
+        api={api}
+        connection={sampleConn}
+        session={closedSess}
+        database="db_b"
+        table="invoices"
+        onEnsureSession={onEnsureReopen}
+        onSessionChange={() => {}}
+      />,
+    );
+    await screen.findByText('GEN-1');
+    expect(onEnsureReopen).toHaveBeenCalledTimes(1);
+    expect(call).toHaveBeenCalledWith('db.data.browse', expect.objectContaining({
+      sessionId: 'sess-db-b',
+      database: 'db_b',
+      table: 'invoices',
+    }));
+  });
 });

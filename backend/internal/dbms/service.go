@@ -482,6 +482,11 @@ func (s *Service) handleSession(ctx context.Context, method string, raw json.Raw
 		if err != nil {
 			return nil, err
 		}
+		release, err := s.acquireSessionOp(ctx, sess, true)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		if err := sess.Conn.UseDatabase(ctx, p.DatabaseName, p.SchemaName); err != nil {
 			return nil, err
 		}
@@ -501,6 +506,11 @@ func (s *Service) handleSession(ctx context.Context, method string, raw json.Raw
 		if err != nil {
 			return nil, err
 		}
+		release, err := s.acquireSessionOp(ctx, sess, true)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		if err := sess.Conn.TxBegin(ctx, p.ReadOnly, p.IsolationLevel); err != nil {
 			return nil, err
 		}
@@ -518,6 +528,11 @@ func (s *Service) handleSession(ctx context.Context, method string, raw json.Raw
 		if err != nil {
 			return nil, err
 		}
+		release, err := s.acquireSessionOp(ctx, sess, true)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		if err := sess.Conn.TxCommit(ctx); err != nil {
 			return nil, err
 		}
@@ -536,6 +551,11 @@ func (s *Service) handleSession(ctx context.Context, method string, raw json.Raw
 		if err != nil {
 			return nil, err
 		}
+		release, err := s.acquireSessionOp(ctx, sess, true)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		if err := sess.Conn.TxRollback(ctx, p.Savepoint); err != nil {
 			return nil, err
 		}
@@ -555,6 +575,11 @@ func (s *Service) handleSession(ctx context.Context, method string, raw json.Raw
 		if err != nil {
 			return nil, err
 		}
+		release, err := s.acquireSessionOp(ctx, sess, true)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		if err := sess.Conn.TxSavepoint(ctx, p.Action, p.Name); err != nil {
 			return nil, err
 		}
@@ -564,6 +589,23 @@ func (s *Service) handleSession(ctx context.Context, method string, raw json.Raw
 	default:
 		return nil, rpc.Error("UNKNOWN_METHOD", "不受支持的数据库会话操作")
 	}
+}
+
+func (s *Service) acquireSessionOp(ctx context.Context, sess *session.PinnedSession, closeCursors bool) (func(), error) {
+	if sess.IsBusy() {
+		return nil, rpc.Retry("DB_SESSION_BUSY", "当前数据库会话正在执行查询，请等待完成或先取消当前查询")
+	}
+	if err := sess.LockOp(ctx); err != nil {
+		return nil, err
+	}
+	if sess.IsBusy() {
+		sess.UnlockOp()
+		return nil, rpc.Retry("DB_SESSION_BUSY", "当前数据库会话正在执行查询，请等待完成或先取消当前查询")
+	}
+	if closeCursors {
+		s.sessions.Cursors.CloseSession(sess.ID)
+	}
+	return sess.UnlockOp, nil
 }
 
 func (s *Service) handleQuery(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -656,6 +698,11 @@ func (s *Service) handleQuery(ctx context.Context, method string, raw json.RawMe
 		if p.Analyze && sess.Conn.ReadOnly() && sqlutil.IsWriteStatement(sess.Engine, stmts[0].Text) {
 			return nil, rpc.Error("DB_READ_ONLY", "只读模式下禁止对写入语句运行 EXPLAIN ANALYZE")
 		}
+		release, err := s.acquireSessionOp(ctx, sess, true)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		return sess.Conn.Explain(ctx, stmts[0].Text, p.Analyze, p.Format)
 
 	case "db.query.profile":

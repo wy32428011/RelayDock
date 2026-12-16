@@ -1281,16 +1281,34 @@ func mergeDraftIntoModel(draft connectionDraft, existing *state.DbConnection) (s
 		}
 	}
 	if draft.HttpTunnel != nil {
-		m.HttpTunnelURL = draft.HttpTunnel.URL
-		hs := httpTunnelStored{
-			AuthMode:          draft.HttpTunnel.AuthMode,
-			Username:          draft.HttpTunnel.Username,
-			AllowInsecureHTTP: draft.HttpTunnel.AllowInsecureHTTP,
-			Headers:           draft.HttpTunnel.Headers,
-			ScriptType:        draft.HttpTunnel.ScriptType,
-			Encoding:          draft.HttpTunnel.Encoding,
-			UseBase64:         draft.HttpTunnel.UseBase64,
+		if strings.TrimSpace(draft.HttpTunnel.URL) != "" {
+			m.HttpTunnelURL = draft.HttpTunnel.URL
 		}
+		var hs httpTunnelStored
+		if len(m.HttpTunnelConfigJSON) > 0 {
+			_ = json.Unmarshal(m.HttpTunnelConfigJSON, &hs)
+		}
+		if draft.HttpTunnel.ClearSecret {
+			hs.AuthMode = ""
+			hs.Username = ""
+		}
+		if draft.HttpTunnel.AuthMode != "" {
+			hs.AuthMode = draft.HttpTunnel.AuthMode
+		}
+		if draft.HttpTunnel.Username != "" {
+			hs.Username = draft.HttpTunnel.Username
+		}
+		hs.AllowInsecureHTTP = draft.HttpTunnel.AllowInsecureHTTP
+		if draft.HttpTunnel.Headers != nil {
+			hs.Headers = draft.HttpTunnel.Headers
+		}
+		if draft.HttpTunnel.ScriptType != "" {
+			hs.ScriptType = draft.HttpTunnel.ScriptType
+		}
+		if draft.HttpTunnel.Encoding != "" {
+			hs.Encoding = draft.HttpTunnel.Encoding
+		}
+		hs.UseBase64 = draft.HttpTunnel.UseBase64
 		b, _ := json.Marshal(hs)
 		m.HttpTunnelConfigJSON = b
 	}

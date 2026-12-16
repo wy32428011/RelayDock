@@ -839,7 +839,6 @@ func (i *sqliteIntrospector) InspectObject(ctx context.Context, database, _, kin
 	if err != nil {
 		return TableInspect{}, classifySQLiteErr(err)
 	}
-	defer colRows.Close()
 	type pkEntry struct {
 		pos  int
 		name string
@@ -851,7 +850,8 @@ func (i *sqliteIntrospector) InspectObject(ctx context.Context, database, _, kin
 		var colName, colType string
 		var dflt sql.NullString
 		if err := colRows.Scan(&cid, &colName, &colType, &notNull, &dflt, &pk); err != nil {
-			return TableInspect{}, err
+			_ = colRows.Close()
+			return TableInspect{}, classifySQLiteErr(err)
 		}
 		col := ColumnDef{
 			Name:            colName,
@@ -873,8 +873,10 @@ func (i *sqliteIntrospector) InspectObject(ctx context.Context, database, _, kin
 		}
 		inspect.Columns = append(inspect.Columns, col)
 	}
-	if err := colRows.Err(); err != nil {
-		return TableInspect{}, err
+	colErr := colRows.Err()
+	_ = colRows.Close()
+	if colErr != nil {
+		return TableInspect{}, classifySQLiteErr(colErr)
 	}
 	slices.SortFunc(pkList, func(a, b pkEntry) int { return a.pos - b.pos })
 	for _, p := range pkList {
@@ -1144,5 +1146,9 @@ func classifySQLiteErr(err error) error {
 	if strings.Contains(msg, "readonly") || strings.Contains(msg, "read-only") {
 		return rpc.Error("DB_READ_ONLY", "当前 SQLite 数据库处于只读模式，已拦截写入操作")
 	}
-	return rpc.Error("DB_QUERY_FAILED", sqlutil.RedactSQL(err.Error()))
+	safe := sqlutil.RedactSQL(err.Error())
+	if !strings.HasPrefix(safe, "SQLite") {
+		safe = "SQLite 错误：" + safe
+	}
+	return rpc.Error("DB_QUERY_FAILED", safe)
 }

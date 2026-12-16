@@ -928,4 +928,250 @@ describe('Wave R1 DatabaseWorkspace 集成：概览三视图与批量操作、Co
       filters: [{ column: 'id', operator: 'eq', value: 42 }],
     })));
   }, 15_000);
+
+  it('DbInfoInspector 的 inspectObject/getDDL 不携带 sessionId，且跨库数据预览先切到目标库会话', async () => {
+    const sessDbA: DbSessionSummary = {
+      ...sampleSession,
+      sessionId: 'sess-db-a',
+      databaseName: 'db_a',
+    };
+    const sessDbB: DbSessionSummary = {
+      ...sampleSession,
+      sessionId: 'sess-db-b',
+      databaseName: 'db_b',
+    };
+    const onEnsureSession = vi.fn(async () => sessDbB);
+    const { api, call } = createMockBridge({
+      'db.meta.inspectObject': () => ({
+        ...ordersInspect,
+        database: 'db_b',
+        name: 'invoices',
+      }),
+      'db.meta.getDDL': () => ({
+        ddl: 'CREATE TABLE `invoices` (`id` BIGINT PRIMARY KEY);',
+        dialect: 'mysql',
+      }),
+      'db.data.browse': () => ({
+        database: 'db_b',
+        table: 'invoices',
+        columns: [
+          { name: 'id', dbType: 'bigint', canonicalType: 'int', nullable: false, primaryKey: true },
+          { name: 'code', dbType: 'varchar', canonicalType: 'string', nullable: false },
+        ],
+        rows: [[901, 'INV-901']],
+        totalRows: 1,
+        offset: 0,
+        limit: 10,
+        hasMore: false,
+        elapsedMs: 3,
+        editable: true,
+        primaryKey: ['id'],
+      }),
+    });
+
+    render(
+      <DbInfoInspector
+        api={api}
+        width={300}
+        connection={prodMysqlConn}
+        session={sessDbA}
+        selectedNode={{
+          nodeType: 'object',
+          connectionId: prodMysqlConn.id,
+          database: 'db_b',
+          kind: 'table',
+          name: 'invoices',
+        }}
+        objectSummary={{ kind: 'table', name: 'invoices', engine: 'InnoDB', rowCountEstimate: 12 }}
+        onClose={() => {}}
+        onEnsureSession={onEnsureSession}
+      />,
+    );
+
+    const panel = screen.getByRole('complementary', { name: '对象信息面板' });
+
+    // 1. 挂载自动调用 db.meta.inspectObject 且严格不含 sessionId
+    await waitFor(() => {
+      const inspectCall = call.mock.calls.find(([m]) => m === 'db.meta.inspectObject');
+      expect(inspectCall).toBeTruthy();
+      expect(inspectCall?.[1]).toEqual({
+        connectionId: prodMysqlConn.id,
+        database: 'db_b',
+        kind: 'table',
+        name: 'invoices',
+      });
+      expect(inspectCall?.[1]).not.toHaveProperty('sessionId');
+    });
+
+    // 2. 切换 DDL 页签 -> 调用 db.meta.getDDL 且严格不含 sessionId
+    fireEvent.click(within(panel).getByRole('tab', { name: 'DDL' }));
+    await waitFor(() => {
+      const ddlCall = call.mock.calls.find(([m]) => m === 'db.meta.getDDL');
+      expect(ddlCall).toBeTruthy();
+      expect(ddlCall?.[1]).toEqual({
+        connectionId: prodMysqlConn.id,
+        database: 'db_b',
+        kind: 'table',
+        name: 'invoices',
+      });
+      expect(ddlCall?.[1]).not.toHaveProperty('sessionId');
+    });
+    expect(await within(panel).findByText(/CREATE TABLE `invoices`/)).toBeTruthy();
+
+    // 3. 切换数据预览 -> 检测到 session 绑定 db_a != db_b，先调用 onEnsureSession(connId, 'db_b', 'data') 再用 sess-db-b 浏览
+    fireEvent.click(within(panel).getByRole('tab', { name: '数据预览' }));
+    await waitFor(() => expect(onEnsureSession).toHaveBeenCalledWith(prodMysqlConn.id, 'db_b', 'data'));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('db.data.browse', expect.objectContaining({
+      sessionId: 'sess-db-b',
+      database: 'db_b',
+      table: 'invoices',
+      limit: 10,
+      offset: 0,
+    })));
+    expect(await within(panel).findByText('INV-901')).toBeTruthy();
+  });
+
+  it('活跃会话绑定 db_a 时打开 db_b 表会请求 db.session.open(db_b) 并在新会话上浏览，且双击树节点去重 inspectObject 且不带 sessionId', async () => {
+    const sessDbA: DbSessionSummary = {
+      ...sampleSession,
+      sessionId: 'sess-db-a',
+      databaseName: 'db_a',
+    };
+    const sessDbB: DbSessionSummary = {
+      ...sampleSession,
+      sessionId: 'sess-db-b',
+      databaseName: 'db_b',
+    };
+
+    const { api, call } = createMockBridge({
+      'db.session.list': () => [sessDbA],
+      'db.session.open': (params) => {
+        const p = (params ?? {}) as { databaseName?: string };
+        return p.databaseName === 'db_b' ? sessDbB : sessDbA;
+      },
+      'db.meta.listObjects': (params) => {
+        const p = (params ?? {}) as { kind?: string; database?: string };
+        if (p.kind === 'database') {
+          return {
+            items: [
+              { kind: 'database', name: 'db_a' },
+              { kind: 'database', name: 'db_b' },
+            ],
+          };
+        }
+        if (p.database === 'db_b') {
+          return {
+            items: [{ kind: 'table', name: 'invoices', engine: 'InnoDB', rowCountEstimate: 12 }],
+          };
+        }
+        return { items: sampleTables };
+      },
+      'db.meta.inspectObject': (params) => {
+        const p = (params ?? {}) as { database?: string; name?: string };
+        return {
+          ...ordersInspect,
+          database: p.database ?? 'db_b',
+          name: p.name ?? 'invoices',
+        };
+      },
+      'db.data.browse': (params) => {
+        const p = (params ?? {}) as { database?: string; table?: string };
+        return {
+          database: p.database ?? 'db_b',
+          table: p.table ?? 'invoices',
+          columns: [
+            { name: 'id', dbType: 'bigint', canonicalType: 'int', nullable: false, primaryKey: true },
+            { name: 'invoice_no', dbType: 'varchar', canonicalType: 'string', nullable: false },
+          ],
+          rows: [[701, 'INV-2026-B']],
+          totalRows: 1,
+          offset: 0,
+          limit: 100,
+          hasMore: false,
+          elapsedMs: 5,
+          editable: true,
+          primaryKey: ['id'],
+        };
+      },
+    });
+
+    render(
+      <DatabaseWorkspace
+        api={api}
+        hosts={[sampleHost]}
+        visible
+        onOpenHostTerminal={() => {}}
+        onOpenHostFiles={() => {}}
+        onFocusHostOverview={() => {}}
+      />,
+    );
+
+    const explorer = screen.getByRole('complementary', { name: '数据库对象资源管理器' });
+    const connBtn = await within(explorer).findByText('订单主库 MySQL');
+    // 展开连接并加载数据库列表（初始活跃会话为 sess-db-a / db_a）
+    fireEvent.doubleClick(connBtn);
+    const dbBBtn = await within(explorer).findByText('db_b');
+    fireEvent.click(dbBBtn);
+
+    // 展开 db_b 下的「表」分类
+    const dbBItem = dbBBtn.closest('li')!;
+    const tableCatBtn = await within(dbBItem).findByText('表');
+    fireEvent.click(tableCatBtn);
+    const invoicesBtn = (await within(dbBItem).findByText('invoices')).closest('button')!;
+
+    call.mockClear();
+
+    // 模拟真实双击的第一次 click（detail=1）并等待元数据回填，再触发第二次 click（detail=2）验证去重不再发 inspectObject
+    fireEvent.click(invoicesBtn, { detail: 1 });
+    await waitFor(() => {
+      expect(useDbStore.getState().inspectedObject?.name).toBe('invoices');
+      expect(call).toHaveBeenCalledWith('db.meta.inspectObject', expect.objectContaining({
+        connectionId: prodMysqlConn.id,
+        database: 'db_b',
+        kind: 'table',
+        name: 'invoices',
+      }));
+    });
+    for (const [, params] of call.mock.calls.filter(([m]) => m === 'db.meta.inspectObject')) {
+      expect(params).not.toHaveProperty('sessionId');
+    }
+
+    call.mockClear();
+    fireEvent.click(invoicesBtn, { detail: 2 });
+    expect(call.mock.calls.filter(([m]) => m === 'db.meta.inspectObject')).toHaveLength(0);
+
+    // 触发 doubleClick 打开 db_b.invoices 表标签
+    fireEvent.doubleClick(invoicesBtn, { detail: 2 });
+
+    // 必须为 db_b 打开新会话，且在该会话上执行 db.data.browse
+    await waitFor(() => expect(call).toHaveBeenCalledWith('db.session.open', {
+      connectionId: prodMysqlConn.id,
+      databaseName: 'db_b',
+      purpose: 'data',
+    }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('db.data.browse', expect.objectContaining({
+      sessionId: 'sess-db-b',
+      database: 'db_b',
+      table: 'invoices',
+    })));
+    expect(await screen.findByText('INV-2026-B')).toBeTruthy();
+
+    // 不得在 db_a 会话上浏览 db_b 的表
+    const browseCalls = call.mock.calls.filter(([m]) => m === 'db.data.browse');
+    expect(browseCalls.some(([, p]) => (p as { sessionId?: string }).sessionId === 'sess-db-a')).toBe(false);
+
+    // 主会话仍保留 db_a，同时 db_b 会话已登记并绑定到 invoices 标签页
+    const st = useDbStore.getState();
+    expect(st.connSessionMap[prodMysqlConn.id]).toBe('sess-db-a');
+    expect(st.sessions['sess-db-b']?.databaseName).toBe('db_b');
+    const invTab = st.tabs.find((t) => t.kind === 'table' && t.table === 'invoices');
+    expect(invTab && 'sessionId' in invTab ? invTab.sessionId : undefined).toBe('sess-db-b');
+
+    // 所有 db.meta.inspectObject 调用均不携带 sessionId
+    const allInspectCalls = call.mock.calls.filter(([m]) => m === 'db.meta.inspectObject');
+    expect(allInspectCalls.length).toBeGreaterThanOrEqual(1);
+    for (const [, params] of allInspectCalls) {
+      expect(params).not.toHaveProperty('sessionId');
+    }
+  }, 15_000);
 });

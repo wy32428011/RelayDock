@@ -988,10 +988,10 @@ func (i *oracleIntrospector) InspectObject(ctx context.Context, database, schema
 				}
 			}
 		}
-		var partStrat string
-		if i.q.QueryRowContext(ctx, `SELECT PARTITIONING_TYPE FROM ALL_PART_TABLES WHERE OWNER = :1 AND TABLE_NAME = :2`, sc, name).Scan(&partStrat) == nil && partStrat != "" {
-			res.PartitionStrategy = strings.ToUpper(strings.TrimSpace(partStrat))
-			if pRows, pErr := i.q.QueryContext(ctx, `SELECT PARTITION_NAME, COALESCE(TABLESPACE_NAME, ''), COALESCE(NUM_ROWS, 0)
+		var partStrat sql.NullString
+		if i.q.QueryRowContext(ctx, `SELECT COALESCE(PARTITIONING_TYPE, '') FROM ALL_PART_TABLES WHERE OWNER = :1 AND TABLE_NAME = :2`, sc, name).Scan(&partStrat) == nil && strings.TrimSpace(partStrat.String) != "" {
+			res.PartitionStrategy = strings.ToUpper(strings.TrimSpace(partStrat.String))
+			if pRows, pErr := i.q.QueryContext(ctx, `SELECT COALESCE(PARTITION_NAME, ''), COALESCE(TABLESPACE_NAME, ''), COALESCE(NUM_ROWS, 0)
 				FROM ALL_TAB_PARTITIONS WHERE TABLE_OWNER = :1 AND TABLE_NAME = :2 ORDER BY PARTITION_POSITION`, sc, name); pErr == nil {
 				for pRows.Next() {
 					var pName, pTS string
@@ -1012,8 +1012,8 @@ func (i *oracleIntrospector) InspectObject(ctx context.Context, database, schema
 	}
 
 	// Columns
-	colRows, err := i.q.QueryContext(ctx, `SELECT c.COLUMN_NAME, c.DATA_TYPE, COALESCE(c.DATA_LENGTH, 0), c.DATA_PRECISION, c.DATA_SCALE,
-			c.NULLABLE, COALESCE(cm.COMMENTS, ''), c.COLUMN_ID
+	colRows, err := i.q.QueryContext(ctx, `SELECT COALESCE(c.COLUMN_NAME, ''), COALESCE(c.DATA_TYPE, ''), COALESCE(c.DATA_LENGTH, 0), c.DATA_PRECISION, c.DATA_SCALE,
+			COALESCE(c.NULLABLE, 'Y'), COALESCE(cm.COMMENTS, ''), COALESCE(c.COLUMN_ID, 0)
 		FROM ALL_TAB_COLUMNS c
 		LEFT JOIN ALL_COL_COMMENTS cm ON cm.OWNER = c.OWNER AND cm.TABLE_NAME = c.TABLE_NAME AND cm.COLUMN_NAME = c.COLUMN_NAME
 		WHERE c.OWNER = :1 AND c.TABLE_NAME = :2
@@ -1021,12 +1021,12 @@ func (i *oracleIntrospector) InspectObject(ctx context.Context, database, schema
 	if err != nil {
 		return res, classifyOracleErr(err)
 	}
-	defer colRows.Close()
 	for colRows.Next() {
 		var cName, dType, nullableStr, comment string
 		var dataLen, colID int
 		var prec, scale sql.NullInt64
 		if err := colRows.Scan(&cName, &dType, &dataLen, &prec, &scale, &nullableStr, &comment, &colID); err != nil {
+			_ = colRows.Close()
 			return res, classifyOracleErr(err)
 		}
 		fullType := formatOracleType(dType, dataLen, prec, scale)
@@ -1039,26 +1039,31 @@ func (i *oracleIntrospector) InspectObject(ctx context.Context, database, schema
 			OrdinalPosition: colID,
 		})
 	}
+	colErr := colRows.Err()
+	_ = colRows.Close()
+	if colErr != nil {
+		return res, classifyOracleErr(colErr)
+	}
 	if len(res.Columns) == 0 {
 		return res, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("找不到 Oracle 对象 %s.%s", sc, name))
 	}
 
 	// Primary key
-	pkRows, err := i.q.QueryContext(ctx, `SELECT cols.COLUMN_NAME
+	pkRows, err := i.q.QueryContext(ctx, `SELECT COALESCE(cols.COLUMN_NAME, '')
 		FROM ALL_CONSTRAINTS cons
 		JOIN ALL_CONS_COLUMNS cols ON cols.OWNER = cons.OWNER AND cols.CONSTRAINT_NAME = cons.CONSTRAINT_NAME
 		WHERE cons.OWNER = :1 AND cons.TABLE_NAME = :2 AND cons.CONSTRAINT_TYPE = 'P'
 		ORDER BY cols.POSITION`, sc, name)
 	if err == nil {
-		defer pkRows.Close()
 		pkSet := map[string]bool{}
 		for pkRows.Next() {
 			var col string
-			if err := pkRows.Scan(&col); err == nil {
+			if err := pkRows.Scan(&col); err == nil && col != "" {
 				res.PrimaryKey = append(res.PrimaryKey, col)
 				pkSet[col] = true
 			}
 		}
+		_ = pkRows.Close()
 		for idx := range res.Columns {
 			if pkSet[res.Columns[idx].Name] {
 				res.Columns[idx].PrimaryKey = true
@@ -1067,18 +1072,17 @@ func (i *oracleIntrospector) InspectObject(ctx context.Context, database, schema
 	}
 
 	// Indexes
-	idxRows, err := i.q.QueryContext(ctx, `SELECT i.INDEX_NAME, i.UNIQUENESS, ic.COLUMN_NAME, ic.DESCEND
+	idxRows, err := i.q.QueryContext(ctx, `SELECT COALESCE(i.INDEX_NAME, ''), COALESCE(i.UNIQUENESS, ''), COALESCE(ic.COLUMN_NAME, ''), COALESCE(ic.DESCEND, 'ASC')
 		FROM ALL_INDEXES i
 		JOIN ALL_IND_COLUMNS ic ON ic.INDEX_OWNER = i.OWNER AND ic.INDEX_NAME = i.INDEX_NAME
 		WHERE i.TABLE_OWNER = :1 AND i.TABLE_NAME = :2
 		ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION`, sc, name)
 	if err == nil {
-		defer idxRows.Close()
 		idxMap := map[string]*IndexDef{}
 		var idxOrder []string
 		for idxRows.Next() {
 			var iName, uniq, col, desc string
-			if err := idxRows.Scan(&iName, &uniq, &col, &desc); err == nil {
+			if err := idxRows.Scan(&iName, &uniq, &col, &desc); err == nil && iName != "" {
 				entry, ok := idxMap[iName]
 				if !ok {
 					entry = &IndexDef{Name: iName, Unique: strings.EqualFold(uniq, "UNIQUE")}
@@ -1091,13 +1095,14 @@ func (i *oracleIntrospector) InspectObject(ctx context.Context, database, schema
 				}
 			}
 		}
+		_ = idxRows.Close()
 		for _, k := range idxOrder {
 			res.Indexes = append(res.Indexes, *idxMap[k])
 		}
 	}
 
 	// Foreign Keys
-	fkRows, err := i.q.QueryContext(ctx, `SELECT c.CONSTRAINT_NAME, a.COLUMN_NAME, r.OWNER, r.TABLE_NAME, ra.COLUMN_NAME, COALESCE(c.DELETE_RULE, '')
+	fkRows, err := i.q.QueryContext(ctx, `SELECT COALESCE(c.CONSTRAINT_NAME, ''), COALESCE(a.COLUMN_NAME, ''), COALESCE(r.OWNER, ''), COALESCE(r.TABLE_NAME, ''), COALESCE(ra.COLUMN_NAME, ''), COALESCE(c.DELETE_RULE, '')
 		FROM ALL_CONSTRAINTS c
 		JOIN ALL_CONS_COLUMNS a ON a.OWNER = c.OWNER AND a.CONSTRAINT_NAME = c.CONSTRAINT_NAME
 		JOIN ALL_CONSTRAINTS r ON r.OWNER = c.R_OWNER AND r.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME
@@ -1105,12 +1110,11 @@ func (i *oracleIntrospector) InspectObject(ctx context.Context, database, schema
 		WHERE c.OWNER = :1 AND c.TABLE_NAME = :2 AND c.CONSTRAINT_TYPE = 'R'
 		ORDER BY c.CONSTRAINT_NAME, a.POSITION`, sc, name)
 	if err == nil {
-		defer fkRows.Close()
 		fkMap := map[string]*ForeignKeyDef{}
 		var fkOrder []string
 		for fkRows.Next() {
 			var fkName, col, rOwner, rTbl, rCol, delRule string
-			if err := fkRows.Scan(&fkName, &col, &rOwner, &rTbl, &rCol, &delRule); err == nil {
+			if err := fkRows.Scan(&fkName, &col, &rOwner, &rTbl, &rCol, &delRule); err == nil && fkName != "" {
 				entry, ok := fkMap[fkName]
 				if !ok {
 					entry = &ForeignKeyDef{Name: fkName, RefSchema: rOwner, RefTable: rTbl, OnDelete: delRule}
@@ -1121,6 +1125,7 @@ func (i *oracleIntrospector) InspectObject(ctx context.Context, database, schema
 				entry.RefColumns = append(entry.RefColumns, rCol)
 			}
 		}
+		_ = fkRows.Close()
 		for _, k := range fkOrder {
 			res.ForeignKeys = append(res.ForeignKeys, *fkMap[k])
 		}
@@ -1403,13 +1408,13 @@ func (i *oracleIntrospector) Dependencies(ctx context.Context, connectionID, dat
 		FROM ALL_CONSTRAINTS c
 		JOIN ALL_CONSTRAINTS r ON r.OWNER = c.R_OWNER AND r.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME
 		WHERE c.OWNER = :1 AND c.TABLE_NAME = :2 AND c.CONSTRAINT_TYPE = 'R'`, sc, objectName); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var fkName, rOwner, rTbl string
 			if err := rows.Scan(&fkName, &rOwner, &rTbl); err == nil {
 				res.References = append(res.References, DependencyEdge{Kind: "table", Database: database, Schema: rOwner, Name: rTbl, Relation: "foreign_key", Detail: fkName})
 			}
 		}
+		_ = rows.Close()
 	}
 
 	// Incoming foreign keys
@@ -1417,18 +1422,17 @@ func (i *oracleIntrospector) Dependencies(ctx context.Context, connectionID, dat
 		FROM ALL_CONSTRAINTS c
 		JOIN ALL_CONSTRAINTS r ON r.OWNER = c.R_OWNER AND r.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME
 		WHERE r.OWNER = :1 AND r.TABLE_NAME = :2 AND c.CONSTRAINT_TYPE = 'R'`, sc, objectName); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var fkName, cOwner, cTbl string
 			if err := rows.Scan(&fkName, &cOwner, &cTbl); err == nil {
 				res.ReferencedBy = append(res.ReferencedBy, DependencyEdge{Kind: "table", Database: database, Schema: cOwner, Name: cTbl, Relation: "foreign_key", Detail: fkName})
 			}
 		}
+		_ = rows.Close()
 	}
 
 	// ALL_DEPENDENCIES incoming (who depends on objectName)
 	if rows, err := i.q.QueryContext(ctx, `SELECT OWNER, NAME, TYPE FROM ALL_DEPENDENCIES WHERE REFERENCED_OWNER = :1 AND REFERENCED_NAME = :2`, sc, objectName); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var oOwner, oName, oType string
 			if err := rows.Scan(&oOwner, &oName, &oType); err == nil {
@@ -1436,11 +1440,11 @@ func (i *oracleIntrospector) Dependencies(ctx context.Context, connectionID, dat
 				res.ReferencedBy = append(res.ReferencedBy, DependencyEdge{Kind: k, Database: database, Schema: oOwner, Name: oName, Relation: rel, Detail: "ALL_DEPENDENCIES"})
 			}
 		}
+		_ = rows.Close()
 	}
 
 	// ALL_DEPENDENCIES outgoing (what objectName depends on)
 	if rows, err := i.q.QueryContext(ctx, `SELECT REFERENCED_OWNER, REFERENCED_NAME, REFERENCED_TYPE FROM ALL_DEPENDENCIES WHERE OWNER = :1 AND NAME = :2`, sc, objectName); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var rOwner, rName, rType string
 			if err := rows.Scan(&rOwner, &rName, &rType); err == nil {
@@ -1448,6 +1452,7 @@ func (i *oracleIntrospector) Dependencies(ctx context.Context, connectionID, dat
 				res.References = append(res.References, DependencyEdge{Kind: k, Database: database, Schema: rOwner, Name: rName, Relation: rel, Detail: "ALL_DEPENDENCIES"})
 			}
 		}
+		_ = rows.Close()
 	}
 
 	return res, nil
@@ -1521,5 +1526,9 @@ func classifyOracleErr(err error) error {
 	if strings.Contains(low, "connection refused") || strings.Contains(low, "no such host") || strings.Contains(low, "i/o timeout") || strings.Contains(msg, "ORA-12541") || strings.Contains(msg, "ORA-12514") {
 		return rpc.Retry("DB_CONNECT_FAILED", "无法连接到 Oracle 数据库服务，请检查地址、端口及 SID/ServiceName")
 	}
-	return rpc.Error("DB_QUERY_FAILED", sqlutil.RedactSQL(msg))
+	safe := sqlutil.RedactSQL(msg)
+	if !strings.HasPrefix(safe, "ORA-") && !strings.HasPrefix(safe, "Oracle") {
+		safe = "Oracle 查询失败：" + safe
+	}
+	return rpc.Error("DB_QUERY_FAILED", safe)
 }

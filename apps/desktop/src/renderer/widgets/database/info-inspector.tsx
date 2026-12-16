@@ -196,7 +196,6 @@ export function DbInfoInspector({
     try {
       const info = await api.call('db.meta.inspectObject', {
         connectionId: connection.id,
-        ...(session?.sessionId ? { sessionId: session.sessionId } : {}),
         ...(objectDatabase ? { database: objectDatabase } : {}),
         ...(objectSchema ? { schema: objectSchema } : {}),
         kind: objectKind,
@@ -209,7 +208,7 @@ export function DbInfoInspector({
     } finally {
       setInspectLoading(false);
     }
-  }, [api, canInspectMeta, connection, matchingPropInspect, objectDatabase, objectKind, objectName, objectSchema, session?.sessionId]);
+  }, [api, canInspectMeta, connection, matchingPropInspect, objectDatabase, objectKind, objectName, objectSchema]);
 
   useEffect(() => {
     if (!canInspectMeta || !objectTargetKey) return;
@@ -219,7 +218,6 @@ export function DbInfoInspector({
     setInspectError('');
     api.call('db.meta.inspectObject', {
       connectionId: connection!.id,
-      ...(session?.sessionId ? { sessionId: session.sessionId } : {}),
       ...(objectDatabase ? { database: objectDatabase } : {}),
       ...(objectSchema ? { schema: objectSchema } : {}),
       kind: objectKind!,
@@ -237,7 +235,7 @@ export function DbInfoInspector({
         if (live) setInspectLoading(false);
       });
     return () => { live = false; };
-  }, [api, canInspectMeta, connection, matchingPropInspect, objectDatabase, objectKind, objectName, objectSchema, objectTargetKey, session?.sessionId]);
+  }, [api, canInspectMeta, connection, matchingPropInspect, objectDatabase, objectKind, objectName, objectSchema, objectTargetKey]);
 
   // Load DDL lazily when DDL tab is active
   const fetchDdl = useCallback(async () => {
@@ -247,7 +245,6 @@ export function DbInfoInspector({
     try {
       const res = await api.call('db.meta.getDDL', {
         connectionId: connection.id,
-        ...(session?.sessionId ? { sessionId: session.sessionId } : {}),
         ...(objectDatabase ? { database: objectDatabase } : {}),
         ...(objectSchema ? { schema: objectSchema } : {}),
         kind: objectKind,
@@ -259,7 +256,7 @@ export function DbInfoInspector({
     } finally {
       setDdlLoading(false);
     }
-  }, [api, canInspectMeta, connection, objectDatabase, objectKind, objectName, objectSchema, session?.sessionId]);
+  }, [api, canInspectMeta, connection, objectDatabase, objectKind, objectName, objectSchema]);
 
   useEffect(() => {
     if (activeTab !== 'ddl' || !canInspectMeta || !objectTargetKey || ddlText !== undefined) return;
@@ -268,7 +265,6 @@ export function DbInfoInspector({
     setDdlError('');
     api.call('db.meta.getDDL', {
       connectionId: connection!.id,
-      ...(session?.sessionId ? { sessionId: session.sessionId } : {}),
       ...(objectDatabase ? { database: objectDatabase } : {}),
       ...(objectSchema ? { schema: objectSchema } : {}),
       kind: objectKind!,
@@ -284,7 +280,7 @@ export function DbInfoInspector({
         if (live) setDdlLoading(false);
       });
     return () => { live = false; };
-  }, [activeTab, api, canInspectMeta, connection, ddlText, objectDatabase, objectKind, objectName, objectSchema, objectTargetKey, session?.sessionId]);
+  }, [activeTab, api, canInspectMeta, connection, ddlText, objectDatabase, objectKind, objectName, objectSchema, objectTargetKey]);
 
   // Load top-10 read-only preview lazily when preview tab is active
   const fetchPreview = useCallback(async () => {
@@ -292,7 +288,17 @@ export function DbInfoInspector({
     setPreviewLoading(true);
     setPreviewError('');
     try {
-      const activeSession = session && session.state !== 'closed' && session.state !== 'disconnected'
+      const targetDb = objectDatabase?.trim();
+      const canReuseSession = Boolean(
+        session
+        && session.state !== 'closed'
+        && session.state !== 'disconnected'
+        && (
+          !targetDb
+          || (session.databaseName ? session.databaseName === targetDb : session.engine === 'sqlite' && targetDb === 'main')
+        ),
+      );
+      const activeSession = canReuseSession && session
         ? session
         : await onEnsureSession(connection.id, objectDatabase, 'data');
       const res = await api.call('db.data.browse', {

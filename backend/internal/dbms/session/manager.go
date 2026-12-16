@@ -15,8 +15,14 @@ import (
 const (
 	MaxSessionsPerConnection = 16
 	MaxSessionsGlobal        = 64
+	MaxPoolsPerConnection    = 8
 	DefaultIdleTimeout       = 30 * time.Minute
 )
+
+type poolKey struct {
+	connectionID string
+	database     string
+}
 
 type poolEntry struct {
 	pool      driver.Pool
@@ -24,24 +30,25 @@ type poolEntry struct {
 	lastUsed  time.Time
 }
 
-// PoolManager maintains one MetaPool (MaxOpen=4) per active connectionId.
+// PoolManager maintains cached MetaPools (MaxOpen=4) keyed by (connectionId, database).
 type PoolManager struct {
 	mu    sync.Mutex
-	pools map[string]*poolEntry
+	pools map[poolKey]*poolEntry
 }
 
 // NewPoolManager creates a PoolManager.
 func NewPoolManager() *PoolManager {
 	return &PoolManager{
-		pools: make(map[string]*poolEntry),
+		pools: make(map[poolKey]*poolEntry),
 	}
 }
 
-// Peek returns a cached MetaPool for (connectionID, connUpdatedAt) if already open.
-func (m *PoolManager) Peek(connectionID, connUpdatedAt string) (driver.Pool, bool) {
+// PeekForDB returns a cached MetaPool for (connectionID, database, connUpdatedAt) if already open.
+func (m *PoolManager) PeekForDB(connectionID, database, connUpdatedAt string) (driver.Pool, bool) {
+	key := poolKey{connectionID: connectionID, database: strings.TrimSpace(database)}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.pools[connectionID]
+	e, ok := m.pools[key]
 	if !ok || e.updatedAt != connUpdatedAt {
 		return nil, false
 	}
@@ -49,27 +56,40 @@ func (m *PoolManager) Peek(connectionID, connUpdatedAt string) (driver.Pool, boo
 	return e.pool, true
 }
 
-// Get returns a cached MetaPool or opens a new one for the resolved config.
+// Peek returns a cached MetaPool for (connectionID, "", connUpdatedAt) if already open.
+func (m *PoolManager) Peek(connectionID, connUpdatedAt string) (driver.Pool, bool) {
+	return m.PeekForDB(connectionID, "", connUpdatedAt)
+}
+
+// Get returns a cached MetaPool or opens a new one for the resolved config keyed by (connectionID, database).
 // On error, caller retains responsibility for closing cfg.Dialer; on cache hit, cfg.Dialer is closed.
 func (m *PoolManager) Get(ctx context.Context, cfg driver.ResolvedConfig, connUpdatedAt string) (driver.Pool, error) {
+	key := poolKey{
+		connectionID: cfg.ConnectionID,
+		database:     strings.TrimSpace(cfg.DatabaseName),
+	}
+	var stalePools []driver.Pool
+
 	m.mu.Lock()
-	if e, ok := m.pools[cfg.ConnectionID]; ok {
-		if e.updatedAt == connUpdatedAt {
-			e.lastUsed = time.Now()
-			pool := e.pool
-			m.mu.Unlock()
-			if cfg.Dialer != nil {
-				cfg.Dialer.Close()
-			}
-			return pool, nil
+	if e, ok := m.pools[key]; ok && e.updatedAt == connUpdatedAt {
+		e.lastUsed = time.Now()
+		pool := e.pool
+		m.mu.Unlock()
+		if cfg.Dialer != nil && cfg.Dialer.Close != nil {
+			cfg.Dialer.Close()
 		}
-		// Connection changed; evict stale pool
-		delete(m.pools, cfg.ConnectionID)
-		stale := e.pool
-		m.mu.Unlock()
-		_ = stale.Close()
-	} else {
-		m.mu.Unlock()
+		return pool, nil
+	}
+	// Evict any stale pools for this connectionID whose connUpdatedAt has changed.
+	for k, e := range m.pools {
+		if k.connectionID == cfg.ConnectionID && e.updatedAt != connUpdatedAt {
+			stalePools = append(stalePools, e.pool)
+			delete(m.pools, k)
+		}
+	}
+	m.mu.Unlock()
+	for _, p := range stalePools {
+		_ = p.Close()
 	}
 
 	drv, err := driver.Get(cfg.Engine)
@@ -81,33 +101,70 @@ func (m *PoolManager) Get(ctx context.Context, cfg driver.ResolvedConfig, connUp
 		return nil, err
 	}
 
+	var evictedPools []driver.Pool
 	m.mu.Lock()
-	if existing, ok := m.pools[cfg.ConnectionID]; ok && existing.updatedAt == connUpdatedAt {
+	if existing, ok := m.pools[key]; ok && existing.updatedAt == connUpdatedAt {
 		existing.lastUsed = time.Now()
 		p := existing.pool
 		m.mu.Unlock()
 		_ = pool.Close()
 		return p, nil
 	}
-	m.pools[cfg.ConnectionID] = &poolEntry{
+	if old, ok := m.pools[key]; ok {
+		evictedPools = append(evictedPools, old.pool)
+	}
+	m.pools[key] = &poolEntry{
 		pool:      pool,
 		updatedAt: connUpdatedAt,
 		lastUsed:  time.Now(),
 	}
+	// Enforce per-connection pool cap by evicting the oldest lastUsed entry for this connectionID.
+	for {
+		connCount := 0
+		var oldestKey poolKey
+		var oldestTime time.Time
+		hasOldest := false
+		for k, e := range m.pools {
+			if k.connectionID != cfg.ConnectionID {
+				continue
+			}
+			connCount++
+			if k == key {
+				continue
+			}
+			if !hasOldest || e.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = e.lastUsed
+				hasOldest = true
+			}
+		}
+		if connCount <= MaxPoolsPerConnection || !hasOldest {
+			break
+		}
+		evictedPools = append(evictedPools, m.pools[oldestKey].pool)
+		delete(m.pools, oldestKey)
+	}
 	m.mu.Unlock()
+
+	for _, p := range evictedPools {
+		_ = p.Close()
+	}
 	return pool, nil
 }
 
-// Evict closes and removes any cached MetaPool for connectionID.
+// Evict closes and removes all cached MetaPools for connectionID across all databases.
 func (m *PoolManager) Evict(connectionID string) {
 	m.mu.Lock()
-	e, ok := m.pools[connectionID]
-	if ok {
-		delete(m.pools, connectionID)
+	var toClose []driver.Pool
+	for k, e := range m.pools {
+		if k.connectionID == connectionID {
+			toClose = append(toClose, e.pool)
+			delete(m.pools, k)
+		}
 	}
 	m.mu.Unlock()
-	if ok {
-		_ = e.pool.Close()
+	for _, p := range toClose {
+		_ = p.Close()
 	}
 }
 
@@ -139,12 +196,55 @@ type PinnedSession struct {
 
 	seq atomic.Int64
 
+	opOnce sync.Once
+	opSem  chan struct{}
+
 	mu           sync.Mutex
 	state        string
 	lastActivity time.Time
 	activeExecID string
 	activeCancel context.CancelFunc
 	closed       bool
+}
+
+func (s *PinnedSession) ensureOpSem() chan struct{} {
+	s.opOnce.Do(func() {
+		s.opSem = make(chan struct{}, 1)
+	})
+	return s.opSem
+}
+
+// LockOp acquires exclusive wire access on this session's PinnedConn, honoring ctx cancellation.
+func (s *PinnedSession) LockOp(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sem := s.ensureOpSem()
+	select {
+	case sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// UnlockOp releases exclusive wire access previously acquired via LockOp.
+func (s *PinnedSession) UnlockOp() {
+	sem := s.ensureOpSem()
+	select {
+	case <-sem:
+	default:
+	}
+}
+
+// IsBusy reports whether an active query or routine execution holds this session.
+func (s *PinnedSession) IsBusy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.activeExecID != ""
 }
 
 // NextSeq returns the next strictly monotonic sequence number (>= 1) for this session's events.

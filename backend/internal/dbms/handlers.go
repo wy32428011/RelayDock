@@ -17,42 +17,131 @@ import (
 
 // --- db.meta.* helpers & handlers ---
 
-func (s *Service) resolveMetaTarget(ctx context.Context, connID, sessionID, database, schema string) (driver.MetaIntrospector, driver.Dialect, bool, string, error) {
+type metaTarget struct {
+	intro    driver.MetaIntrospector
+	dialect  driver.Dialect
+	readOnly bool
+	engine   string
+	connID   string
+	database string
+	schema   string
+	release  func()
+}
+
+func (s *Service) resolveMetaTargetWithContext(ctx context.Context, connID, sessionID, database, schema string, inheritSessionDB bool) (metaTarget, error) {
+	var sess *session.PinnedSession
+	var sessReadOnly bool
 	if sessionID != "" {
-		sess, err := s.sessions.Get(sessionID)
+		var err error
+		sess, err = s.sessions.Get(sessionID)
 		if err != nil {
-			return nil, nil, false, "", err
+			return metaTarget{}, err
 		}
+		sessReadOnly = sess.Conn.ReadOnly()
+		if connID == "" {
+			connID = sess.ConnectionID
+		}
+		if inheritSessionDB {
+			if strings.TrimSpace(database) == "" {
+				database = sess.Conn.DatabaseName()
+			}
+			if strings.TrimSpace(schema) == "" {
+				schema = sess.Conn.SchemaName()
+			}
+		}
+	}
+
+	if connID != "" && s.store != nil {
+		conn, err := s.store.GetDbConnection(ctx, connID)
+		if err == nil {
+			effectiveDB := strings.TrimSpace(database)
+			if effectiveDB == "" {
+				effectiveDB = strings.TrimSpace(conn.DatabaseName)
+			}
+			// For Oracle/DM8, DatabaseName is the TNS service name/SID rather than a switchable catalog.
+			poolDB := effectiveDB
+			if fam := driver.BaseSQLFamily(conn.Engine); fam == "oracle" || fam == "dm" {
+				poolDB = strings.TrimSpace(conn.DatabaseName)
+			}
+			readOnly := conn.ReadOnly || sessReadOnly
+			if pool, ok := s.sessions.Pools.PeekForDB(conn.ID, poolDB, conn.UpdatedAt); ok {
+				if pool.Introspector() == nil {
+					return metaTarget{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "该引擎不支持元数据内省")
+				}
+				return metaTarget{
+					intro:    pool.Introspector(),
+					dialect:  pool.Dialect(),
+					readOnly: readOnly,
+					engine:   conn.Engine,
+					connID:   conn.ID,
+					database: database,
+					schema:   schema,
+					release:  func() {},
+				}, nil
+			}
+			cfg, cfgErr := s.resolveConfigFromModel(ctx, conn, nil, poolDB, schema, false)
+			if cfgErr != nil {
+				return metaTarget{}, cfgErr
+			}
+			pool, pErr := s.sessions.Pools.Get(ctx, cfg, conn.UpdatedAt)
+			if pErr != nil {
+				if cfg.Dialer != nil && cfg.Dialer.Close != nil {
+					cfg.Dialer.Close()
+				}
+				return metaTarget{}, pErr
+			}
+			if pool.Introspector() == nil {
+				return metaTarget{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "该引擎不支持元数据内省")
+			}
+			return metaTarget{
+				intro:    pool.Introspector(),
+				dialect:  pool.Dialect(),
+				readOnly: readOnly,
+				engine:   conn.Engine,
+				connID:   conn.ID,
+				database: database,
+				schema:   schema,
+				release:  func() {},
+			}, nil
+		}
+		if sess == nil {
+			return metaTarget{}, err
+		}
+	}
+
+	// Only fall back to sess.Conn.Introspector() when connID is empty or missing from s.store (e.g., synthetic tests).
+	if sess != nil {
 		if sess.Conn.Introspector() == nil {
-			return nil, nil, false, "", rpc.Error("DB_ENGINE_UNSUPPORTED", "该引擎不支持元数据内省")
+			return metaTarget{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "该引擎不支持元数据内省")
 		}
-		return sess.Conn.Introspector(), sess.Conn.Dialect(), sess.Conn.ReadOnly(), sess.Engine, nil
+		release, lockErr := s.acquireSessionOp(ctx, sess, true)
+		if lockErr != nil {
+			return metaTarget{}, lockErr
+		}
+		return metaTarget{
+			intro:    sess.Conn.Introspector(),
+			dialect:  sess.Conn.Dialect(),
+			readOnly: sess.Conn.ReadOnly(),
+			engine:   sess.Engine,
+			connID:   sess.ConnectionID,
+			database: database,
+			schema:   schema,
+			release:  release,
+		}, nil
 	}
-	conn, err := s.store.GetDbConnection(ctx, connID)
+
+	return metaTarget{}, rpc.Error("DB_NOT_FOUND", "找不到指定的数据库连接")
+}
+
+func (s *Service) resolveMetaTarget(ctx context.Context, connID, sessionID, database, schema string) (driver.MetaIntrospector, driver.Dialect, bool, string, error) {
+	t, err := s.resolveMetaTargetWithContext(ctx, connID, sessionID, database, schema, true)
 	if err != nil {
 		return nil, nil, false, "", err
 	}
-	if pool, ok := s.sessions.Pools.Peek(conn.ID, conn.UpdatedAt); ok {
-		if pool.Introspector() == nil {
-			return nil, nil, false, "", rpc.Error("DB_ENGINE_UNSUPPORTED", "该引擎不支持元数据内省")
-		}
-		return pool.Introspector(), pool.Dialect(), conn.ReadOnly, conn.Engine, nil
+	if t.release != nil {
+		t.release()
 	}
-	cfg, err := s.resolveConfigFromModel(ctx, conn, nil, database, schema, false)
-	if err != nil {
-		return nil, nil, false, "", err
-	}
-	pool, err := s.sessions.Pools.Get(ctx, cfg, conn.UpdatedAt)
-	if err != nil {
-		if cfg.Dialer != nil && cfg.Dialer.Close != nil {
-			cfg.Dialer.Close()
-		}
-		return nil, nil, false, "", err
-	}
-	if pool.Introspector() == nil {
-		return nil, nil, false, "", rpc.Error("DB_ENGINE_UNSUPPORTED", "该引擎不支持元数据内省")
-	}
-	return pool.Introspector(), pool.Dialect(), conn.ReadOnly, conn.Engine, nil
+	return t.intro, t.dialect, t.readOnly, t.engine, nil
 }
 
 func isSystemDatabase(engine, dbName string) bool {
@@ -163,23 +252,20 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 		if err := rpc.Decode(raw, &p); err != nil {
 			return nil, err
 		}
-		intro, _, _, _, err := s.resolveMetaTarget(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema)
+		isDatabaseList := strings.EqualFold(strings.TrimSpace(p.Kind), "database")
+		target, err := s.resolveMetaTargetWithContext(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema, !isDatabaseList)
 		if err != nil {
 			return nil, err
 		}
+		defer target.release()
 
 		// When listing databases and connection defines whitelist/blacklist/hideSystemDatabases,
 		// fetch full list before filtering and re-paginate accurately.
-		if strings.EqualFold(strings.TrimSpace(p.Kind), "database") {
-			connID := p.ConnectionID
-			if connID == "" && p.SessionID != "" {
-				if sess, sErr := s.sessions.Get(p.SessionID); sErr == nil {
-					connID = sess.ConnectionID
-				}
-			}
+		if isDatabaseList {
+			connID := target.connID
 			if connID != "" {
 				if connModel, cErr := s.store.GetDbConnection(ctx, connID); cErr == nil && hasDatabaseFilters(connModel) {
-					allItems, _, _, lErr := intro.ListObjects(ctx, p.Database, p.Schema, p.Kind, p.Filter, 10000, 0)
+					allItems, _, _, lErr := target.intro.ListObjects(ctx, target.database, target.schema, p.Kind, p.Filter, 10000, 0)
 					if lErr != nil {
 						return nil, lErr
 					}
@@ -202,7 +288,7 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 			}
 		}
 
-		items, total, hasMore, err := intro.ListObjects(ctx, p.Database, p.Schema, p.Kind, p.Filter, p.Limit, p.Offset)
+		items, total, hasMore, err := target.intro.ListObjects(ctx, target.database, target.schema, p.Kind, p.Filter, p.Limit, p.Offset)
 		if err != nil {
 			return nil, err
 		}
@@ -223,11 +309,12 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 		if err := rpc.Decode(raw, &p); err != nil {
 			return nil, err
 		}
-		intro, _, _, _, err := s.resolveMetaTarget(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema)
+		target, err := s.resolveMetaTargetWithContext(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema, true)
 		if err != nil {
 			return nil, err
 		}
-		return intro.InspectObject(ctx, p.Database, p.Schema, p.Kind, p.Name)
+		defer target.release()
+		return target.intro.InspectObject(ctx, target.database, target.schema, p.Kind, p.Name)
 
 	case "db.meta.getDDL":
 		var p struct {
@@ -241,15 +328,16 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 		if err := rpc.Decode(raw, &p); err != nil {
 			return nil, err
 		}
-		intro, _, _, engine, err := s.resolveMetaTarget(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema)
+		target, err := s.resolveMetaTargetWithContext(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema, true)
 		if err != nil {
 			return nil, err
 		}
-		ddl, err := intro.GetDDL(ctx, p.Database, p.Schema, p.Kind, p.Name)
+		defer target.release()
+		ddl, err := target.intro.GetDDL(ctx, target.database, target.schema, p.Kind, p.Name)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]string{"ddl": ddl, "dialect": engine}, nil
+		return map[string]string{"ddl": ddl, "dialect": target.engine}, nil
 
 	case "db.meta.previewDDL":
 		var p struct {
@@ -316,6 +404,11 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 			if sess.Conn.ReadOnly() {
 				return nil, rpc.Error("DB_READ_ONLY", "当前会话处于只读模式，已拦截 DDL 变更")
 			}
+			release, lockErr := s.acquireSessionOp(ctx, sess, true)
+			if lockErr != nil {
+				return nil, lockErr
+			}
+			cleanup = release
 			pinnedConn = sess.Conn
 		} else {
 			cfg, err := s.resolveConfigFromModel(ctx, connModel, nil, p.Spec.Database, p.Spec.Schema, false)
@@ -380,19 +473,20 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 		if !p.Confirmed {
 			return nil, rpc.Error("DB_CONFIRM_REQUIRED", "删除数据库对象属于高危操作，请显式确认")
 		}
-		intro, _, readOnly, _, err := s.resolveMetaTarget(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema)
+		target, err := s.resolveMetaTargetWithContext(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema, true)
 		if err != nil {
 			return nil, err
 		}
-		if readOnly {
+		defer target.release()
+		if target.readOnly {
 			return nil, rpc.Error("DB_READ_ONLY", "当前连接或会话处于只读模式，已拦截删除操作")
 		}
 		start := time.Now()
-		ddl, err := intro.DropObject(ctx, p.Database, p.Schema, p.Kind, p.Name, p.Cascade, p.IfExists)
+		ddl, err := target.intro.DropObject(ctx, target.database, target.schema, p.Kind, p.Name, p.Cascade, p.IfExists)
 		if err != nil {
 			return nil, err
 		}
-		s.invalidateCompletion(p.ConnectionID)
+		s.invalidateCompletion(target.connID)
 		return map[string]any{"ok": true, "ddl": ddl, "elapsedMs": time.Since(start).Milliseconds()}, nil
 
 	case "db.meta.renameObject":
@@ -412,19 +506,20 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 		if !p.Confirmed {
 			return nil, rpc.Error("DB_CONFIRM_REQUIRED", "重命名数据库对象需要显式确认")
 		}
-		intro, _, readOnly, _, err := s.resolveMetaTarget(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema)
+		target, err := s.resolveMetaTargetWithContext(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema, true)
 		if err != nil {
 			return nil, err
 		}
-		if readOnly {
+		defer target.release()
+		if target.readOnly {
 			return nil, rpc.Error("DB_READ_ONLY", "当前连接或会话处于只读模式，已拦截重命名操作")
 		}
 		start := time.Now()
-		ddl, err := intro.RenameObject(ctx, p.Database, p.Schema, p.Kind, p.Name, p.NewName)
+		ddl, err := target.intro.RenameObject(ctx, target.database, target.schema, p.Kind, p.Name, p.NewName)
 		if err != nil {
 			return nil, err
 		}
-		s.invalidateCompletion(p.ConnectionID)
+		s.invalidateCompletion(target.connID)
 		return map[string]any{"ok": true, "ddl": ddl, "elapsedMs": time.Since(start).Milliseconds()}, nil
 
 	case "db.meta.truncateTable":
@@ -444,15 +539,16 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 		if !p.Confirmed {
 			return nil, rpc.Error("DB_CONFIRM_REQUIRED", "清空数据表（TRUNCATE）将永久删除全表数据，请显式确认")
 		}
-		intro, _, readOnly, _, err := s.resolveMetaTarget(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema)
+		target, err := s.resolveMetaTargetWithContext(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema, true)
 		if err != nil {
 			return nil, err
 		}
-		if readOnly {
+		defer target.release()
+		if target.readOnly {
 			return nil, rpc.Error("DB_READ_ONLY", "当前连接或会话处于只读模式，已拦截清空表操作")
 		}
 		start := time.Now()
-		ddl, err := intro.TruncateTable(ctx, p.Database, p.Schema, p.Name, p.Cascade, p.RestartIdentity)
+		ddl, err := target.intro.TruncateTable(ctx, target.database, target.schema, p.Name, p.Cascade, p.RestartIdentity)
 		if err != nil {
 			return nil, err
 		}
@@ -469,20 +565,38 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 		if err := rpc.Decode(raw, &p); err != nil {
 			return nil, err
 		}
-		cacheKey := completionCacheKey{connID: p.ConnectionID, db: p.Database, schema: p.Schema}
+		effConnID, effDB, effSchema := p.ConnectionID, p.Database, p.Schema
+		if p.SessionID != "" {
+			sess, sErr := s.sessions.Get(p.SessionID)
+			if sErr != nil {
+				return nil, sErr
+			}
+			if effConnID == "" {
+				effConnID = sess.ConnectionID
+			}
+			if strings.TrimSpace(effDB) == "" {
+				effDB = sess.Conn.DatabaseName()
+			}
+			if strings.TrimSpace(effSchema) == "" {
+				effSchema = sess.Conn.SchemaName()
+			}
+		}
+		cacheKey := completionCacheKey{connID: effConnID, db: effDB, schema: effSchema}
 		if !p.ForceRefresh {
 			if cached, ok := s.getCompletionCache(cacheKey); ok {
 				return cached, nil
 			}
 		}
-		intro, _, _, _, err := s.resolveMetaTarget(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema)
+		target, err := s.resolveMetaTargetWithContext(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema, true)
 		if err != nil {
 			return nil, err
 		}
-		idx, err := intro.BuildCompletionIndex(ctx, p.ConnectionID, p.Database, p.Schema)
+		defer target.release()
+		idx, err := target.intro.BuildCompletionIndex(ctx, target.connID, target.database, target.schema)
 		if err != nil {
 			return nil, err
 		}
+		cacheKey = completionCacheKey{connID: target.connID, db: target.database, schema: target.schema}
 		s.putCompletionCache(cacheKey, idx)
 		return idx, nil
 
@@ -499,15 +613,16 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 		if err := rpc.Decode(raw, &p); err != nil {
 			return nil, err
 		}
-		intro, _, readOnly, _, err := s.resolveMetaTarget(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema)
+		target, err := s.resolveMetaTargetWithContext(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema, true)
 		if err != nil {
 			return nil, err
 		}
+		defer target.release()
 		act := strings.ToLower(strings.TrimSpace(p.Action))
-		if readOnly && act != "check" {
+		if target.readOnly && act != "check" {
 			return nil, rpc.Error("DB_READ_ONLY", "当前连接或会话处于只读模式，已拦截数据库维护操作")
 		}
-		return intro.MaintainObject(ctx, p.Database, p.Schema, p.ObjectKind, p.ObjectName, act)
+		return target.intro.MaintainObject(ctx, target.database, target.schema, p.ObjectKind, p.ObjectName, act)
 
 	case "db.meta.dependencies":
 		var p struct {
@@ -521,11 +636,12 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 		if err := rpc.Decode(raw, &p); err != nil {
 			return nil, err
 		}
-		intro, _, _, _, err := s.resolveMetaTarget(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema)
+		target, err := s.resolveMetaTargetWithContext(ctx, p.ConnectionID, p.SessionID, p.Database, p.Schema, true)
 		if err != nil {
 			return nil, err
 		}
-		return intro.Dependencies(ctx, p.ConnectionID, p.Database, p.Schema, p.ObjectKind, p.ObjectName)
+		defer target.release()
+		return target.intro.Dependencies(ctx, target.connID, target.database, target.schema, p.ObjectKind, p.ObjectName)
 
 	default:
 		return nil, rpc.Error("UNKNOWN_METHOD", "不受支持的数据库元数据操作")
@@ -548,10 +664,20 @@ func (s *Service) handleData(ctx context.Context, method string, raw json.RawMes
 		if err != nil {
 			return nil, err
 		}
+		release, err := s.acquireSessionOp(ctx, sess, true)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		dbBefore, schemaBefore := sess.Conn.DatabaseName(), sess.Conn.SchemaName()
 		reg := func(data []byte, binary bool, mime string) string {
 			return s.sessions.Cells.Register(sess.ID, data, binary, mime)
 		}
-		return driver.BrowseTable(ctx, sess.Conn, p.DataBrowseSpec, reg)
+		res, err := driver.BrowseTable(ctx, sess.Conn, p.DataBrowseSpec, reg)
+		if sess.Conn.DatabaseName() != dbBefore || sess.Conn.SchemaName() != schemaBefore {
+			s.sessions.EmitState(sess, "")
+		}
+		return res, err
 
 	case "db.data.lookupFk":
 		var p struct {
@@ -565,10 +691,20 @@ func (s *Service) handleData(ctx context.Context, method string, raw json.RawMes
 		if err != nil {
 			return nil, err
 		}
+		release, err := s.acquireSessionOp(ctx, sess, true)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		dbBefore, schemaBefore := sess.Conn.DatabaseName(), sess.Conn.SchemaName()
 		reg := func(data []byte, binary bool, mime string) string {
 			return s.sessions.Cells.Register(sess.ID, data, binary, mime)
 		}
-		return driver.LookupFK(ctx, sess.Conn, p.LookupFKSpec, reg)
+		res, err := driver.LookupFK(ctx, sess.Conn, p.LookupFKSpec, reg)
+		if sess.Conn.DatabaseName() != dbBefore || sess.Conn.SchemaName() != schemaBefore {
+			s.sessions.EmitState(sess, "")
+		}
+		return res, err
 
 	case "db.data.applyChanges":
 		var p struct {
@@ -582,6 +718,11 @@ func (s *Service) handleData(ctx context.Context, method string, raw json.RawMes
 		if err != nil {
 			return nil, err
 		}
+		release, err := s.acquireSessionOp(ctx, sess, true)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		res, err := driver.ApplyChanges(ctx, sess.Conn, p.DataApplySpec)
 		if err != nil {
 			return nil, err
@@ -872,7 +1013,7 @@ func (s *Service) resolveRedisExecutorByConn(ctx context.Context, connID string)
 	if !strings.EqualFold(conn.Engine, "redis") {
 		return nil, conn, rpc.Error("DB_ENGINE_UNSUPPORTED", "所选连接不是 Redis 连接")
 	}
-	if pool, ok := s.sessions.Pools.Peek(conn.ID, conn.UpdatedAt); ok {
+	if pool, ok := s.sessions.Pools.PeekForDB(conn.ID, conn.DatabaseName, conn.UpdatedAt); ok {
 		if pool.KV() == nil {
 			return nil, conn, rpc.Error("DB_ENGINE_UNSUPPORTED", "该连接不支持 Redis 操作")
 		}

@@ -443,13 +443,17 @@ func (s *Service) resolveMongoExecutorByConn(ctx context.Context, connID, databa
 	if !strings.EqualFold(conn.Engine, "mongodb") {
 		return nil, conn, rpc.Error("DB_ENGINE_UNSUPPORTED", "所选连接不是 MongoDB 连接")
 	}
-	if pool, ok := s.sessions.Pools.Peek(conn.ID, conn.UpdatedAt); ok {
+	effectiveDB := strings.TrimSpace(database)
+	if effectiveDB == "" {
+		effectiveDB = strings.TrimSpace(conn.DatabaseName)
+	}
+	if pool, ok := s.sessions.Pools.PeekForDB(conn.ID, effectiveDB, conn.UpdatedAt); ok {
 		if pool.Document() == nil {
 			return nil, conn, rpc.Error("DB_ENGINE_UNSUPPORTED", "该连接不支持 MongoDB 文档操作")
 		}
 		return pool.Document(), conn, nil
 	}
-	cfg, err := s.resolveConfigFromModel(ctx, conn, nil, database, "", false)
+	cfg, err := s.resolveConfigFromModel(ctx, conn, nil, effectiveDB, "", false)
 	if err != nil {
 		return nil, conn, err
 	}

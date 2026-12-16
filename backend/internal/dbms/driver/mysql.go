@@ -793,6 +793,17 @@ func (i *mysqlIntrospector) resolveDB(database string) string {
 	return i.defaultDB
 }
 
+func (i *mysqlIntrospector) resolveDBCtx(ctx context.Context, database string) string {
+	if db := i.resolveDB(database); db != "" {
+		return db
+	}
+	var curDB string
+	if err := i.q.QueryRowContext(ctx, `SELECT COALESCE(DATABASE(), '')`).Scan(&curDB); err == nil {
+		return strings.TrimSpace(curDB)
+	}
+	return ""
+}
+
 func (i *mysqlIntrospector) ListObjects(ctx context.Context, database, _, kind, filter string, limit, offset int) ([]ObjectSummary, int, bool, error) {
 	if limit <= 0 {
 		limit = 500
@@ -801,7 +812,10 @@ func (i *mysqlIntrospector) ListObjects(ctx context.Context, database, _, kind, 
 		offset = 0
 	}
 	filterLower := strings.ToLower(strings.TrimSpace(filter))
-	dbName := i.resolveDB(database)
+	var dbName string
+	if kind != "database" {
+		dbName = i.resolveDBCtx(ctx, database)
+	}
 	var all []ObjectSummary
 
 	switch kind {
@@ -936,7 +950,7 @@ func (i *mysqlIntrospector) ListObjects(ctx context.Context, database, _, kind, 
 }
 
 func (i *mysqlIntrospector) InspectObject(ctx context.Context, database, _, kind, name string) (TableInspect, error) {
-	dbName := i.resolveDB(database)
+	dbName := i.resolveDBCtx(ctx, database)
 	inspect := TableInspect{
 		Database:    dbName,
 		Name:        name,
@@ -1122,7 +1136,7 @@ func (i *mysqlIntrospector) InspectObject(ctx context.Context, database, _, kind
 	var tType, eng, col, cmt, rowFmt, createOpts string
 	var rowEst, dataLen, idxLen sql.NullInt64
 	var autoInc sql.NullInt64
-	err := i.q.QueryRowContext(ctx, `SELECT TABLE_TYPE, COALESCE(ENGINE,''), COALESCE(TABLE_COLLATION,''), COALESCE(TABLE_COMMENT,''),
+	err := i.q.QueryRowContext(ctx, `SELECT COALESCE(TABLE_TYPE, 'BASE TABLE'), COALESCE(ENGINE,''), COALESCE(TABLE_COLLATION,''), COALESCE(TABLE_COMMENT,''),
 			TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, AUTO_INCREMENT, COALESCE(ROW_FORMAT,''), COALESCE(CREATE_OPTIONS,'')
 		FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`, dbName, name).
 		Scan(&tType, &eng, &col, &cmt, &rowEst, &dataLen, &idxLen, &autoInc, &rowFmt, &createOpts)
@@ -1166,18 +1180,20 @@ func (i *mysqlIntrospector) InspectObject(ctx context.Context, database, _, kind
 	}
 
 	// Columns
-	colRows, err := i.q.QueryContext(ctx, `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COALESCE(CHARACTER_SET_NAME,''), COALESCE(COLLATION_NAME,''), COALESCE(COLUMN_COMMENT,''), ORDINAL_POSITION
+	colRows, err := i.q.QueryContext(ctx, `SELECT COALESCE(COLUMN_NAME,''), COALESCE(COLUMN_TYPE,''), COALESCE(IS_NULLABLE,''), COLUMN_DEFAULT,
+			COALESCE(COLUMN_KEY,''), COALESCE(EXTRA,''), COALESCE(CHARACTER_SET_NAME,''), COALESCE(COLLATION_NAME,''),
+			COALESCE(COLUMN_COMMENT,''), COALESCE(ORDINAL_POSITION, 0)
 		FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION`, dbName, name)
 	if err != nil {
 		return TableInspect{}, classifyMySQLErr(err)
 	}
-	defer colRows.Close()
 	for colRows.Next() {
 		var cname, ctype, isNull, ckey, extra, cs, coll, ccmt string
 		var dflt sql.NullString
 		var ord int
 		if err := colRows.Scan(&cname, &ctype, &isNull, &dflt, &ckey, &extra, &cs, &coll, &ccmt, &ord); err != nil {
-			return TableInspect{}, err
+			_ = colRows.Close()
+			return TableInspect{}, classifyMySQLErr(err)
 		}
 		c := ColumnDef{
 			Name:            cname,
@@ -1201,8 +1217,10 @@ func (i *mysqlIntrospector) InspectObject(ctx context.Context, database, _, kind
 		}
 		inspect.Columns = append(inspect.Columns, c)
 	}
-	if err := colRows.Err(); err != nil {
-		return TableInspect{}, err
+	colErr := colRows.Err()
+	_ = colRows.Close()
+	if colErr != nil {
+		return TableInspect{}, classifyMySQLErr(colErr)
 	}
 
 	// Indexes
@@ -1369,7 +1387,7 @@ func (i *mysqlIntrospector) InspectObject(ctx context.Context, database, _, kind
 }
 
 func (i *mysqlIntrospector) GetDDL(ctx context.Context, database, _, kind, name string) (string, error) {
-	dbName := i.resolveDB(database)
+	dbName := i.resolveDBCtx(ctx, database)
 	target := i.dialect.QuoteTable(dbName, "", name)
 	var query string
 	var ddlCol int
@@ -1416,7 +1434,7 @@ func (i *mysqlIntrospector) GetDDL(ctx context.Context, database, _, kind, name 
 		ptrs[idx] = &vals[idx]
 	}
 	if err := rows.Scan(ptrs...); err != nil {
-		return "", err
+		return "", classifyMySQLErr(err)
 	}
 	for idx, cName := range cols {
 		lc := strings.ToLower(strings.TrimSpace(cName))
@@ -1433,7 +1451,7 @@ func (i *mysqlIntrospector) GetDDL(ctx context.Context, database, _, kind, name 
 }
 
 func (i *mysqlIntrospector) DropObject(ctx context.Context, database, _, kind, name string, _, ifExists bool) (string, error) {
-	dbName := i.resolveDB(database)
+	dbName := i.resolveDBCtx(ctx, database)
 	kw := strings.ToUpper(kind)
 	switch kw {
 	case "DATABASE", "TABLE", "VIEW", "FUNCTION", "PROCEDURE", "TRIGGER", "EVENT":
@@ -1459,7 +1477,7 @@ func (i *mysqlIntrospector) RenameObject(ctx context.Context, database, _, kind,
 	if kind != "table" && kind != "view" {
 		return "", rpc.Error("DB_ENGINE_UNSUPPORTED", "MySQL 仅支持重命名表或视图")
 	}
-	dbName := i.resolveDB(database)
+	dbName := i.resolveDBCtx(ctx, database)
 	ddl := fmt.Sprintf("RENAME TABLE %s TO %s", i.dialect.QuoteTable(dbName, "", name), i.dialect.QuoteTable(dbName, "", newName))
 	if _, err := i.q.ExecContext(ctx, ddl); err != nil {
 		return "", classifyMySQLErr(err)
@@ -1468,7 +1486,7 @@ func (i *mysqlIntrospector) RenameObject(ctx context.Context, database, _, kind,
 }
 
 func (i *mysqlIntrospector) TruncateTable(ctx context.Context, database, _, name string, _, _ bool) (string, error) {
-	dbName := i.resolveDB(database)
+	dbName := i.resolveDBCtx(ctx, database)
 	ddl := "TRUNCATE TABLE " + i.dialect.QuoteTable(dbName, "", name)
 	if _, err := i.q.ExecContext(ctx, ddl); err != nil {
 		return "", classifyMySQLErr(err)
@@ -1477,7 +1495,7 @@ func (i *mysqlIntrospector) TruncateTable(ctx context.Context, database, _, name
 }
 
 func (i *mysqlIntrospector) BuildCompletionIndex(ctx context.Context, connID, database, _ string) (CompletionIndex, error) {
-	dbName := i.resolveDB(database)
+	dbName := i.resolveDBCtx(ctx, database)
 	idx := CompletionIndex{
 		ConnectionID: connID,
 		Database:     dbName,
@@ -1573,5 +1591,9 @@ func classifyMySQLErr(err error) error {
 	if strings.Contains(msg, "connection refused") || strings.Contains(msg, "no such host") || strings.Contains(msg, "i/o timeout") {
 		return rpc.Retry("DB_CONNECT_FAILED", "无法连接到 MySQL/MariaDB 服务器")
 	}
-	return rpc.Error("DB_QUERY_FAILED", sqlutil.RedactSQL(err.Error()))
+	safe := sqlutil.RedactSQL(err.Error())
+	if !strings.HasPrefix(safe, "MySQL") {
+		safe = "MySQL 查询失败：" + safe
+	}
+	return rpc.Error("DB_QUERY_FAILED", safe)
 }

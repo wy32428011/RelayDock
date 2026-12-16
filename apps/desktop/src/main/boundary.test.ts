@@ -6704,5 +6704,222 @@ test('preload buffers up to 4 early window.detachedInit events and flushes via q
   }
 });
 
+test('coreFault surfaces allowlisted redacted DB diagnostics for DB_QUERY_FAILED and DB_NOT_FOUND while scrubbing secrets, paths, and Go stack traces', () => {
+  // 1. Safe allowlisted DB_QUERY_FAILED diagnostics across engines are preserved with consistent prefix.
+  const queryCases: readonly [string, string][] = [
+    [
+      "MySQL 错误 1142: SELECT command denied to user 'readonly'@'%' for table 'orders'",
+      "SQL 或数据库命令执行失败：MySQL 错误 1142: SELECT command denied to user 'readonly'@'%' for table 'orders'",
+    ],
+    [
+      'PostgreSQL [42P01]: relation "public.users" does not exist',
+      'SQL 或数据库命令执行失败：PostgreSQL [42P01]: relation "public.users" does not exist',
+    ],
+    [
+      "SQL Server 错误 208: Invalid object name 'dbo.orders'",
+      "SQL 或数据库命令执行失败：SQL Server 错误 208: Invalid object name 'dbo.orders'",
+    ],
+    [
+      'ORA-00942: table or view does not exist',
+      'SQL 或数据库命令执行失败：ORA-00942: table or view does not exist',
+    ],
+    [
+      'SQLite 错误: no such table: orders',
+      'SQL 或数据库命令执行失败：SQLite 错误: no such table: orders',
+    ],
+    [
+      'ClickHouse 执行失败：Code: 60. Table default.events does not exist',
+      'SQL 或数据库命令执行失败：ClickHouse 执行失败：Code: 60. Table default.events does not exist',
+    ],
+    [
+      'MongoDB command failed: not authorized on analytics to execute command',
+      'SQL 或数据库命令执行失败：MongoDB command failed: not authorized on analytics to execute command',
+    ],
+    [
+      "Redis ERR wrong number of arguments for 'get' command",
+      "SQL 或数据库命令执行失败：Redis ERR wrong number of arguments for 'get' command",
+    ],
+    [
+      "Error 1054 (42S22): Unknown column 'bad_col' in 'field list'",
+      "SQL 或数据库命令执行失败：Error 1054 (42S22): Unknown column 'bad_col' in 'field list'",
+    ],
+    [
+      'ERROR: permission denied for table invoices',
+      'SQL 或数据库命令执行失败：ERROR: permission denied for table invoices',
+    ],
+    [
+      'SQL logic error: no such column: missing_col (1)',
+      'SQL 或数据库命令执行失败：SQL logic error: no such column: missing_col (1)',
+    ],
+    [
+      '表 orders 缺少主键，无法执行行级更新',
+      'SQL 或数据库命令执行失败：表 orders 缺少主键，无法执行行级更新',
+    ],
+  ];
+  for (const [raw, expected] of queryCases) {
+    const mapped = coreFault({ code: 'DB_QUERY_FAILED', message: raw, retryable: false }).fault;
+    assert.equal(mapped.code, 'DB_QUERY_FAILED');
+    assert.equal(mapped.retryable, false);
+    assert.equal(mapped.message, expected);
+  }
+
+  // 2. Safe allowlisted DB_NOT_FOUND diagnostics are preserved with consistent prefix.
+  const notFoundCases: readonly [string, string][] = [
+    [
+      'PostgreSQL 中不存在 table public.missing_orders',
+      '找不到指定的数据库连接或对象：PostgreSQL 中不存在 table public.missing_orders',
+    ],
+    [
+      'MySQL 中不存在对象 app.missing_tbl',
+      '找不到指定的数据库连接或对象：MySQL 中不存在对象 app.missing_tbl',
+    ],
+    [
+      'MySQL/MariaDB 中不存在序列 app.seq_order',
+      '找不到指定的数据库连接或对象：MySQL/MariaDB 中不存在序列 app.seq_order',
+    ],
+    [
+      '找不到对象 dbo.missing_tbl',
+      '找不到指定的数据库连接或对象：找不到对象 dbo.missing_tbl',
+    ],
+    [
+      '找不到 Oracle 对象 SCOTT.EMP',
+      '找不到指定的数据库连接或对象：找不到 Oracle 对象 SCOTT.EMP',
+    ],
+    [
+      'SQLite 中不存在 table missing_orders',
+      '找不到指定的数据库连接或对象：SQLite 中不存在 table missing_orders',
+    ],
+    [
+      'ClickHouse 中未找到对象 default.missing_events',
+      '找不到指定的数据库连接或对象：ClickHouse 中未找到对象 default.missing_events',
+    ],
+    [
+      'Redis 键 session:404 不存在或已过期',
+      '找不到指定的数据库连接或对象：Redis 键 session:404 不存在或已过期',
+    ],
+    [
+      '未在 PostgreSQL Schema public 中找到触发器 tr_missing',
+      '找不到指定的数据库连接或对象：未在 PostgreSQL Schema public 中找到触发器 tr_missing',
+    ],
+    [
+      '未获取到对象 DDL',
+      '找不到指定的数据库连接或对象：未获取到对象 DDL',
+    ],
+  ];
+  for (const [raw, expected] of notFoundCases) {
+    const mapped = coreFault({ code: 'DB_NOT_FOUND', message: raw, retryable: false }).fault;
+    assert.equal(mapped.code, 'DB_NOT_FOUND');
+    assert.equal(mapped.message, expected);
+  }
+
+  // 3. Embedded secrets (key=value, URI credentials, bearer tokens, control-char smuggling) are ALWAYS redacted.
+  const secretDiag = coreFault({
+    code: 'DB_QUERY_FAILED',
+    message: 'PostgreSQL [08006]: failed on postgres://admin:pw@db/app with password=s3cr3t and pas\x00sword=smuggled and Authorization: Bearer tok_live_999',
+    retryable: false,
+  }).fault;
+  assert.ok(secretDiag.message.startsWith('SQL 或数据库命令执行失败：PostgreSQL [08006]:'));
+  assert.ok(secretDiag.message.includes('postgres://[已脱敏]@db/app'));
+  assert.ok(secretDiag.message.includes('password=[已脱敏]'));
+  assert.ok(secretDiag.message.includes('Authorization: Bearer [已脱敏]'));
+  assert.ok(!secretDiag.message.includes('admin:pw'));
+  assert.ok(!secretDiag.message.includes('s3cr3t'));
+  assert.ok(!secretDiag.message.includes('smuggled'));
+  assert.ok(!secretDiag.message.includes('tok_live_999'));
+
+  // 4. Embedded POSIX and Windows local/UNC paths are ALWAYS scrubbed even inside allowlisted diagnostics.
+  const pathCases: readonly [string, readonly string[]][] = [
+    [
+      'SQLite 错误: unable to open database file /home/alice/app.db',
+      ['/home/alice', 'app.db'],
+    ],
+    [
+      "SQLite 错误: cannot read 'C:\\Users\\alice\\prod.db' or '\\\\fileserver\\share\\backup.sqlite'",
+      ['C:\\Users', 'alice', 'prod.db', 'fileserver', 'backup.sqlite'],
+    ],
+    [
+      'PostgreSQL [58P01]: could not open "/var/lib/postgresql/data/dump.csv" or D:/secret/export.sql',
+      ['/var/lib', 'dump.csv', 'D:/secret', 'export.sql'],
+    ],
+    [
+      'SQLite 错误: file:///Users/alice/private.db and /tmp/stage.db and /etc/passwd and /secret/key.db and /opt/app/x.db and /root/.my.cnf',
+      ['/Users/alice', '/tmp/stage.db', '/etc/passwd', '/secret/key.db', '/opt/app', '/root/.my.cnf'],
+    ],
+    [
+      'MySQL 错误 1290: blocked /private/var/a.sql /srv/db/b.sql /mnt/disk/c.sql /usr/local/d.sql',
+      ['/private/var', '/srv/db', '/mnt/disk', '/usr/local'],
+    ],
+  ];
+  for (const [raw, forbidden] of pathCases) {
+    const mapped = coreFault({ code: 'DB_QUERY_FAILED', message: raw, retryable: false }).fault;
+    assert.ok(mapped.message.startsWith('SQL 或数据库命令执行失败：'));
+    assert.ok(mapped.message.includes('[路径已脱敏]'), `expected path placeholder in: ${mapped.message}`);
+    for (const token of forbidden) {
+      assert.ok(!mapped.message.includes(token), `path token "${token}" leaked in: ${mapped.message}`);
+    }
+  }
+
+  // 5. Go stack traces and runtime internal markers are ALWAYS rejected and fall back to static message.
+  const stackTraceCases: readonly string[] = [
+    'SQLite 错误: goroutine 1 [running]: main.go:10',
+    'MySQL 错误 1064: unexpected failure at /home/dev/backend/driver.go:42',
+    'PostgreSQL [XX000]: panic: nil pointer dereference',
+    'SQL Server 错误 0: runtime error: index out of range [3] with length 0',
+    'ORA-00600: internal\ngoroutine 42 [running]:\nruntime/debug.Stack()',
+  ];
+  for (const raw of stackTraceCases) {
+    const mapped = coreFault({ code: 'DB_QUERY_FAILED', message: raw, retryable: false }).fault;
+    assert.equal(mapped.message, 'SQL 或数据库命令执行失败，请检查语法、对象名称及访问权限。');
+    assert.ok(!mapped.message.includes('goroutine'));
+    assert.ok(!mapped.message.includes('.go:'));
+    assert.ok(!mapped.message.includes('panic:'));
+    assert.ok(!mapped.message.includes('runtime error:'));
+  }
+
+  // 6. Non-allowlisted raw strings, empty strings, and other DB fault codes still fall back strictly to static messages.
+  for (const raw of [
+    '',
+    '   \n\t\x00  ',
+    'raw upstream /secret/path password=topsecret',
+    'open /etc/passwd: permission denied',
+    'dial tcp 10.0.0.5:3306: i/o timeout',
+    'Error: arbitrary non-numeric error',
+    'SQL 或数据库命令执行失败，请检查语法、对象名称及访问权限。',
+  ]) {
+    assert.equal(
+      coreFault({ code: 'DB_QUERY_FAILED', message: raw, retryable: false }).fault.message,
+      'SQL 或数据库命令执行失败，请检查语法、对象名称及访问权限。',
+    );
+  }
+  assert.equal(
+    coreFault({ code: 'DB_NOT_FOUND', message: '找不到指定的数据库连接或对象，请刷新列表后重试。', retryable: false }).fault.message,
+    '找不到指定的数据库连接或对象，请刷新列表后重试。',
+  );
+  assert.equal(
+    coreFault({ code: 'DB_AUTH_FAILED', message: 'MySQL 错误 1045: Access denied for user', retryable: false }).fault.message,
+    '数据库身份验证失败，请检查用户名、密码或认证方式。',
+  );
+
+  // 7. Multiline diagnostics collapse whitespace cleanly and truncate at 240 chars with ellipsis.
+  const multiline = coreFault({
+    code: 'DB_QUERY_FAILED',
+    message: 'PostgreSQL [42601]: syntax error at or near "FROM"\r\n\tLINE 1:   SELECT * FROM\x07',
+    retryable: false,
+  }).fault;
+  assert.equal(
+    multiline.message,
+    'SQL 或数据库命令执行失败：PostgreSQL [42601]: syntax error at or near "FROM" LINE 1: SELECT * FROM',
+  );
+
+  const longDetail = `MySQL 错误 1064: ${'x'.repeat(300)}`;
+  const truncated = coreFault({ code: 'DB_QUERY_FAILED', message: longDetail, retryable: false }).fault;
+  const prefix = 'SQL 或数据库命令执行失败：';
+  assert.ok(truncated.message.startsWith(prefix));
+  const detailPart = truncated.message.slice(prefix.length);
+  assert.ok(detailPart.length <= 240, `expected truncated detail <= 240 chars, got ${detailPart.length}`);
+  assert.ok(detailPart.endsWith('…'));
+});
+
+
 
 

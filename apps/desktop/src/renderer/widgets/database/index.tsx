@@ -750,7 +750,7 @@ function OverviewTabView({
   viewMode: DbOverviewViewMode;
   selectedObjectName?: string;
   onViewModeChange: (mode: DbOverviewViewMode) => void;
-  onSelectObject: (obj: DbObjectSummary) => void;
+  onSelectObject: (obj: DbObjectSummary, shouldInspect?: boolean) => void;
   onRefresh: () => void;
   onOpenTable: (name: string, kind: 'table' | 'view' | 'materialized_view') => void;
   onOpenMongo: (collection: string) => void;
@@ -977,7 +977,7 @@ function OverviewTabView({
                   role="listitem"
                   className={`db-overview-icon-card${selected ? ' is-selected' : ''}${checked ? ' is-checked' : ''}`}
                   title={obj.comment || obj.name}
-                  onClick={() => onSelectObject(obj)}
+                  onClick={(e) => onSelectObject(obj, e.detail <= 1)}
                   onDoubleClick={() => handleDoubleClickObject(obj)}
                 >
                   <label className="db-overview-card-check" onClick={(e) => e.stopPropagation()}>
@@ -1009,7 +1009,7 @@ function OverviewTabView({
                   role="listitem"
                   className={`db-overview-list-item${selected ? ' is-selected' : ''}${checked ? ' is-checked' : ''}`}
                   title={obj.comment || obj.name}
-                  onClick={() => onSelectObject(obj)}
+                  onClick={(e) => onSelectObject(obj, e.detail <= 1)}
                   onDoubleClick={() => handleDoubleClickObject(obj)}
                 >
                   <input
@@ -1059,7 +1059,7 @@ function OverviewTabView({
                   <tr
                     key={obj.name}
                     className={selected || checked ? 'is-selected' : undefined}
-                    onClick={() => onSelectObject(obj)}
+                    onClick={(e) => onSelectObject(obj, e.detail <= 1)}
                     onDoubleClick={() => handleDoubleClickObject(obj)}
                   >
                     <td className="db-overview-check-col" onClick={(e) => e.stopPropagation()}>
@@ -1139,6 +1139,38 @@ function OverviewTabView({
         <span>总空间占用：<strong>{bytesLabel(totalBytes)}</strong></span>
       </footer>
     </div>
+  );
+}
+
+function isLiveDbSession(sess: DbSessionSummary | undefined): sess is DbSessionSummary {
+  return Boolean(sess && sess.state !== 'closed' && sess.state !== 'disconnected');
+}
+
+function dbSessionMatchesDatabase(sess: DbSessionSummary, database: string | undefined): boolean {
+  const targetDb = database?.trim();
+  if (!targetDb) return true;
+  if (sess.databaseName === targetDb) return true;
+  if (sess.engine === 'sqlite' && targetDb === 'main' && !sess.databaseName) return true;
+  return false;
+}
+
+function findLiveSessionForDatabase(
+  sessions: Record<string, DbSessionSummary>,
+  connSessionMap: Record<string, string>,
+  connectionId: string,
+  database?: string,
+): DbSessionSummary | undefined {
+  const primarySid = connSessionMap[connectionId];
+  const primary = primarySid ? sessions[primarySid] : undefined;
+  if (isLiveDbSession(primary) && dbSessionMatchesDatabase(primary, database)) {
+    return primary;
+  }
+  const targetDb = database?.trim();
+  if (!targetDb) {
+    return undefined;
+  }
+  return Object.values(sessions).find(
+    (s) => s.connectionId === connectionId && isLiveDbSession(s) && dbSessionMatchesDatabase(s, targetDb),
   );
 }
 
@@ -1537,10 +1569,8 @@ export function DatabaseWorkspace({
     const key = makeNodeKey(conn.id, database, schema, kind);
     st.setTreeLoading(key, true);
     try {
-      const sid = st.connSessionMap[conn.id];
       const res = await api.call('db.meta.listObjects', {
         connectionId: conn.id,
-        ...(sid ? { sessionId: sid } : {}),
         ...(database ? { database } : {}),
         ...(schema ? { schema } : {}),
         kind,
@@ -1630,12 +1660,29 @@ export function DatabaseWorkspace({
   const ensureSession = useCallback(async (connectionId: string, database?: string, purpose: 'workspace' | 'query' | 'data' | 'console' = 'workspace'): Promise<DbSessionSummary> => {
     const st = useDbStore.getState();
     const existingSid = st.connSessionMap[connectionId];
-    if (existingSid && st.sessions[existingSid] && st.sessions[existingSid].state !== 'closed' && st.sessions[existingSid].state !== 'disconnected') {
-      return st.sessions[existingSid];
+    const existingPrimary = existingSid ? st.sessions[existingSid] : undefined;
+    const hasLivePrimary = isLiveDbSession(existingPrimary);
+    const targetDb = database?.trim() || undefined;
+
+    if (targetDb) {
+      const matched = findLiveSessionForDatabase(st.sessions, st.connSessionMap, connectionId, targetDb);
+      if (matched) {
+        return matched;
+      }
+      const opened = await api.call('db.session.open', {
+        connectionId,
+        databaseName: targetDb,
+        purpose,
+      });
+      useDbStore.getState().upsertSession(opened, !hasLivePrimary || purpose === 'workspace');
+      return opened;
+    }
+
+    if (hasLivePrimary) {
+      return existingPrimary;
     }
     const opened = await api.call('db.session.open', {
       connectionId,
-      ...(database ? { databaseName: database } : {}),
       purpose,
     });
     useDbStore.getState().upsertSession(opened, true);
@@ -1819,6 +1866,14 @@ export function DatabaseWorkspace({
     const tabId = `table:${conn.id}:${database ?? ''}:${schema ?? ''}:${name}`;
     const existing = st.tabs.some((t) => t.id === tabId);
     const filterNonce = initialFilters !== undefined ? jumpNonce.current++ : undefined;
+    const targetDb = database?.trim() || undefined;
+    const primarySid = st.connSessionMap[conn.id];
+    const primarySess = primarySid ? st.sessions[primarySid] : undefined;
+    const matchedSession = targetDb
+      ? (conn.engine === 'sqlite' && targetDb === 'main' && isLiveDbSession(primarySess)
+        ? primarySess
+        : findLiveSessionForDatabase(st.sessions, st.connSessionMap, conn.id, targetDb))
+      : (isLiveDbSession(primarySess) ? primarySess : undefined);
     st.openTab({
       id: tabId,
       kind: 'table',
@@ -1828,7 +1883,7 @@ export function DatabaseWorkspace({
       schema,
       table: name,
       objectKind,
-      sessionId: st.connSessionMap[conn.id],
+      sessionId: matchedSession?.sessionId,
       ...(initialFilters !== undefined ? { initialFilters, filterNonce } : {}),
     });
     if (existing && initialFilters !== undefined) {
@@ -2426,7 +2481,6 @@ export function DatabaseWorkspace({
         const tabId = tab.id;
         void api.call('db.meta.getDDL', {
           connectionId: tab.connectionId,
-          ...(sid ? { sessionId: sid } : {}),
           ...(tab.database ? { database: tab.database } : {}),
           ...(tab.schema ? { schema: tab.schema } : {}),
           kind: tab.objectKind,
@@ -2556,10 +2610,8 @@ export function DatabaseWorkspace({
 
   async function handleInspectTable(conn: DbConnection, database: string | undefined, schema: string | undefined, kind: DbObjectKind, name: string) {
     try {
-      const sid = useDbStore.getState().connSessionMap[conn.id];
       const info = await api.call('db.meta.inspectObject', {
         connectionId: conn.id,
-        ...(sid ? { sessionId: sid } : {}),
         ...(database ? { database } : {}),
         ...(schema ? { schema } : {}),
         kind,
@@ -3188,7 +3240,7 @@ export function DatabaseWorkspace({
           viewMode={store.overviewViewMode}
           selectedObjectName={selectedObjName}
           onViewModeChange={store.setOverviewViewMode}
-          onSelectObject={(obj) => {
+          onSelectObject={(obj, shouldInspect = true) => {
             store.setSelectedNode({
               nodeType: 'object',
               connectionId: conn.id,
@@ -3197,7 +3249,7 @@ export function DatabaseWorkspace({
               kind: obj.kind,
               name: obj.name,
             });
-            if (obj.kind === 'table' || obj.kind === 'view' || obj.kind === 'materialized_view') {
+            if (shouldInspect && (obj.kind === 'table' || obj.kind === 'view' || obj.kind === 'materialized_view')) {
               void handleInspectTable(conn, tab.database, tab.schema, obj.kind, obj.name);
             }
           }}
@@ -3309,12 +3361,16 @@ export function DatabaseWorkspace({
     }
 
     if (tab.kind === 'table') {
+      const explicitTableSess = tab.sessionId ? store.sessions[tab.sessionId] : undefined;
+      const tableSess = isLiveDbSession(explicitTableSess) && dbSessionMatchesDatabase(explicitTableSess, tab.database)
+        ? explicitTableSess
+        : findLiveSessionForDatabase(store.sessions, store.connSessionMap, conn.id, tab.database);
       return (
         <DbDataGrid
           key={tab.id}
           api={api}
           connection={conn}
-          session={sess}
+          session={tableSess}
           database={tab.database}
           schema={tab.schema}
           table={tab.table}
@@ -3322,7 +3378,7 @@ export function DatabaseWorkspace({
           initialFilters={tab.initialFilters}
           filterNonce={tab.filterNonce}
           onEnsureSession={async () => {
-            const opened = await ensureSession(conn.id, tab.database, 'data');
+            const opened = await ensureSession(tab.connectionId, tab.database, 'data');
             useDbStore.getState().updateTab(tab.id, { sessionId: opened.sessionId });
             return opened;
           }}
@@ -3331,7 +3387,7 @@ export function DatabaseWorkspace({
           onViewDdl={() => setObjectModal({
             kind: 'ddl',
             connectionId: conn.id,
-            sessionId: sid,
+            sessionId: tableSess?.sessionId,
             database: tab.database,
             schema: tab.schema,
             objectKind: tab.objectKind,
@@ -3546,8 +3602,9 @@ export function DatabaseWorkspace({
   const inspectorConn = store.selectedNode?.connectionId
     ? store.connections.find((c) => c.id === store.selectedNode?.connectionId)
     : activeConn;
-  const inspectorSessionId = inspectorConn ? store.connSessionMap[inspectorConn.id] : undefined;
-  const inspectorSession = inspectorSessionId ? store.sessions[inspectorSessionId] : undefined;
+  const inspectorSession = inspectorConn
+    ? findLiveSessionForDatabase(store.sessions, store.connSessionMap, inspectorConn.id, store.selectedNode?.database)
+    : undefined;
   const inspectorLinkedHost = inspectorConn
     ? hosts.find((h) => h.id === (inspectorConn.sshHostId ?? inspectorConn.sourceHostId))
     : undefined;

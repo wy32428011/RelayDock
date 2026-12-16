@@ -98,6 +98,11 @@ func (s *Service) execConsole(ctx context.Context, raw json.RawMessage) (any, er
 	if err != nil {
 		return nil, err
 	}
+	release, err := s.acquireSessionOp(ctx, sess, true)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	switch strings.ToLower(strings.TrimSpace(sess.Engine)) {
 	case "redis":

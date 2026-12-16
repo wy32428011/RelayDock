@@ -164,6 +164,56 @@ function safeHostInUseMessage(raw: string): string {
   return `该主机正被 ${count} 个数据库连接作为 SSH 隧道引用，请先在数据库工作台中解除绑定或删除相关连接后再试。`;
 }
 
+const dbDiagnosticBasePrefix: Readonly<Record<string, string>> = {
+  DB_QUERY_FAILED: 'SQL 或数据库命令执行失败',
+  DB_NOT_FOUND: '找不到指定的数据库连接或对象',
+};
+
+const DB_DIAGNOSTIC_MAX_CHARS = 240;
+
+const goRuntimeInternalPattern = /goroutine\s|\.go:|panic:|runtime error:/iu;
+
+const allowedDbDiagnosticPrefixPattern =
+  /^(?:MySQL(?:\/MariaDB)? |PostgreSQL(?: \[| )|SQL Server |ORA-|Oracle |ClickHouse|SQLite|MongoDB|Redis|Error \d+|ERROR:|表 |对象 |找不到|未在 |未获取到|查询|执行|当前|不支持|无法|参数|SQL )/u;
+
+const windowsDrivePathPattern = /\b[A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>|;,)\]}，。；：）]+/gu;
+const windowsUncPathPattern = /\\\\[^\s"'`<>|;,)\]}，。；：）]+/gu;
+const posixAbsolutePathPattern =
+  /(^|[^A-Za-z0-9._/-]|file:\/\/)(\/(?:home|Users|tmp|var|opt|etc|root|secret|private|srv|mnt|usr|proc|sys|dev|run|Library|Volumes)(?:\/[^\s"'`<>|;,)\]}，。；：）]*|(?=[\s"'`<>|;,)\]}，。；：）]|$)))/giu;
+
+function scrubLocalPaths(text: string): string {
+  return text
+    .replace(windowsDrivePathPattern, '[路径已脱敏]')
+    .replace(windowsUncPathPattern, '[路径已脱敏]')
+    .replace(posixAbsolutePathPattern, '$1[路径已脱敏]');
+}
+
+function truncateDiagnostic(text: string, maxLen = DB_DIAGNOSTIC_MAX_CHARS): string {
+  if (text.length <= maxLen) return text;
+  let end = maxLen - 1;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return `${text.slice(0, end).trimEnd()}…`;
+}
+
+// Surface strictly allowlisted, redacted DBMS diagnostics for query/not-found failures
+// while rejecting Go stack traces, arbitrary upstream strings, secrets, and local paths.
+function safeDbDiagnosticMessage(code: string, raw: string): string {
+  const fallback = safeMessage(code);
+  const basePrefix = Object.hasOwn(dbDiagnosticBasePrefix, code) ? dbDiagnosticBasePrefix[code] : '';
+  if (!basePrefix || typeof raw !== 'string' || raw.trim().length === 0) return fallback;
+
+  const cleaned = redactSensitive(stripControlChars(redactSensitive(raw).replace(/[\r\n\t]+/gu, ' ')))
+    .replace(/\s+/gu, ' ')
+    .trim();
+  if (!cleaned || cleaned === fallback || cleaned === basePrefix) return fallback;
+  if (goRuntimeInternalPattern.test(cleaned)) return fallback;
+  if (!allowedDbDiagnosticPrefixPattern.test(cleaned)) return fallback;
+
+  const detail = truncateDiagnostic(scrubLocalPaths(cleaned));
+  return `${basePrefix}：${detail}`;
+}
+
 function safeMessage(code: string): string {
   if (Object.hasOwn(messages, code)) return messages[code];
   if (code.startsWith('DB_')) return '数据库操作未完成，请检查连接配置、语法、权限或任务日志。';
@@ -188,7 +238,9 @@ export class DesktopFault extends BridgeError {
 export function coreFault(fault: Fault): DesktopFault {
   const message = fault.code === 'HOST_IN_USE_BY_DB'
     ? safeHostInUseMessage(fault.message)
-    : safeMessage(fault.code);
+    : (fault.code === 'DB_QUERY_FAILED' || fault.code === 'DB_NOT_FOUND')
+      ? safeDbDiagnosticMessage(fault.code, fault.message)
+      : safeMessage(fault.code);
   return new DesktopFault(fault.code, fault.retryable, message);
 }
 

@@ -1189,21 +1189,25 @@ func (i *pgIntrospector) InspectObject(ctx context.Context, database, schema, ki
 
 	var relOID uint32
 	var relKind, relPersist, tsName, relOptsStr, cmt string
-	var est, dataB, idxB int64
+	var est int64
 	err := i.q.QueryRow(ctx, `SELECT c.oid, c.relkind::text, COALESCE(c.relpersistence::text, 'p'),
 		COALESCE(ts.spcname, ''), COALESCE(array_to_string(c.reloptions, ','), ''),
-		COALESCE(c.reltuples::bigint, 0), COALESCE(pg_relation_size(c.oid), 0),
-		COALESCE(pg_indexes_size(c.oid), 0), COALESCE(obj_description(c.oid, 'pg_class'), '')
+		COALESCE(c.reltuples::bigint, 0), COALESCE(obj_description(c.oid, 'pg_class'), '')
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace
 		WHERE n.nspname = $1 AND c.relname = $2`, sc, name).
-		Scan(&relOID, &relKind, &relPersist, &tsName, &relOptsStr, &est, &dataB, &idxB, &cmt)
+		Scan(&relOID, &relKind, &relPersist, &tsName, &relOptsStr, &est, &cmt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TableInspect{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("PostgreSQL 中不存在对象 %s.%s", sc, name))
 	}
 	if err != nil {
 		return TableInspect{}, classifyPGErr(err)
+	}
+	var dataB, idxB int64
+	if relKind == "r" || relKind == "m" || relKind == "t" {
+		_ = i.q.QueryRow(ctx, `SELECT COALESCE(pg_relation_size(c.oid), 0), COALESCE(pg_indexes_size(c.oid), 0) FROM pg_class c WHERE c.oid = $1`, relOID).
+			Scan(&dataB, &idxB)
 	}
 	switch relKind {
 	case "v":
@@ -1284,9 +1288,10 @@ func (i *pgIntrospector) InspectObject(ctx context.Context, database, schema, ki
 	pkRows, err := i.q.Query(ctx, `SELECT a.attname FROM pg_index ix
 		JOIN pg_class c ON c.oid = ix.indrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
-		JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(ix.indkey)
+		JOIN pg_attribute a ON a.attrelid = c.oid
+		JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON k.attnum = a.attnum
 		WHERE ix.indisprimary AND n.nspname = $1 AND c.relname = $2
-		ORDER BY array_position(ix.indkey, a.attnum)`, sc, name)
+		ORDER BY k.ord`, sc, name)
 	if err == nil {
 		for pkRows.Next() {
 			var pkCol string
@@ -1310,14 +1315,14 @@ func (i *pgIntrospector) InspectObject(ctx context.Context, database, schema, ki
 	if err != nil {
 		return TableInspect{}, classifyPGErr(err)
 	}
-	defer colRows.Close()
 	for colRows.Next() {
 		var cname, ctype, ccmt string
 		var nullable bool
 		var dflt *string
 		var attnum int
 		if err := colRows.Scan(&cname, &ctype, &nullable, &dflt, &ccmt, &attnum); err != nil {
-			return TableInspect{}, err
+			colRows.Close()
+			return TableInspect{}, classifyPGErr(err)
 		}
 		autoInc := dflt != nil && strings.Contains(strings.ToLower(*dflt), "nextval(")
 		inspect.Columns = append(inspect.Columns, ColumnDef{
@@ -1331,6 +1336,11 @@ func (i *pgIntrospector) InspectObject(ctx context.Context, database, schema, ki
 			Comment:         ccmt,
 			OrdinalPosition: attnum,
 		})
+	}
+	colErr := colRows.Err()
+	colRows.Close()
+	if colErr != nil {
+		return TableInspect{}, classifyPGErr(colErr)
 	}
 
 	// Indexes
@@ -1654,5 +1664,9 @@ func classifyPGErr(err error) error {
 	if strings.Contains(msg, "connection refused") || strings.Contains(msg, "no such host") || strings.Contains(msg, "i/o timeout") {
 		return rpc.Retry("DB_CONNECT_FAILED", "无法连接到 PostgreSQL 服务器")
 	}
-	return rpc.Error("DB_QUERY_FAILED", sqlutil.RedactSQL(err.Error()))
+	safe := sqlutil.RedactSQL(err.Error())
+	if !strings.HasPrefix(safe, "PostgreSQL") {
+		safe = "PostgreSQL 查询失败：" + safe
+	}
+	return rpc.Error("DB_QUERY_FAILED", safe)
 }

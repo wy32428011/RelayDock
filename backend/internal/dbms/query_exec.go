@@ -120,6 +120,11 @@ func (s *Service) runQueryAsync(
 	}()
 
 	start := time.Now()
+	if err := sess.LockOp(ctx); err != nil {
+		s.finishQuery(sess, execID, params.SQL, start, len(stmts), 0, 0, "cancelled", "DB_QUERY_CANCELLED", "查询执行已取消", nil, nil, nil)
+		return
+	}
+	defer sess.UnlockOp()
 	// Close any prior unclosed cursor on this pinned connection before reusing it.
 	s.sessions.Cursors.CloseSession(sess.ID)
 	var (
@@ -616,6 +621,12 @@ func (s *Service) profileQuery(ctx context.Context, raw json.RawMessage) (any, e
 	if isDDLStatement(stmtText) || sqlutil.IsWriteStatement(sess.Engine, stmtText) || len(sqlutil.DetectDangerous(sess.Engine, stmts)) > 0 {
 		return nil, rpc.Error("DB_PROFILE_WRITE_FORBIDDEN", "性能剖析禁止直接执行写或 DDL 语句，请仅对查询语句进行剖析")
 	}
+
+	release, err := s.acquireSessionOp(ctx, sess, true)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	switch driver.BaseSQLFamily(sess.Engine) {
 	case "mysql", "mariadb":

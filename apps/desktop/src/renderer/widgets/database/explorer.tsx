@@ -289,9 +289,9 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                     type="button"
                     className={`db-tree-row${objSelected ? ' is-selected' : ''}`}
                     style={{ paddingInlineStart: `${8 + (depth + 1) * 14}px` }}
-                    onClick={() => {
+                    onClick={(e) => {
                       props.onSelectNode({ nodeType: 'object', connectionId: conn.id, database, schema, kind, name: obj.name });
-                      if (isInspectable) void props.onInspectTable(conn, database, schema, kind, obj.name);
+                      if (isInspectable && e.detail <= 1) void props.onInspectTable(conn, database, schema, kind, obj.name);
                     }}
                     onDoubleClick={() => {
                       if (conn.engine === 'mongodb' && (kind === 'collection' || kind === 'view')) {

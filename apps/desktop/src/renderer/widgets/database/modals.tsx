@@ -553,7 +553,6 @@ export function ObjectActionModal({
     setLoadingDdl(true);
     api.call('db.meta.getDDL', {
       connectionId: action.connectionId,
-      ...(action.sessionId ? { sessionId: action.sessionId } : {}),
       ...(action.database ? { database: action.database } : {}),
       ...(action.schema ? { schema: action.schema } : {}),
       kind: action.objectKind,

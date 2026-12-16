@@ -249,6 +249,19 @@ function FkLookupModal({
   );
 }
 
+function isUsableSessionForDatabase(
+  session: DbSessionSummary | undefined,
+  database?: string,
+): session is DbSessionSummary {
+  if (!session || session.state === 'closed' || session.state === 'disconnected') return false;
+  const targetDb = database?.trim();
+  if (!targetDb) return true;
+  if (session.databaseName) {
+    return session.databaseName === targetDb;
+  }
+  return session.engine === 'sqlite' && targetDb === 'main';
+}
+
 export interface DbDataGridProps {
   api: Bridge;
   connection: DbConnection;
@@ -521,7 +534,7 @@ export function DbDataGrid({
     setLoading(true);
     setError('');
     try {
-      const activeSession = session ?? await onEnsureSession();
+      const activeSession = isUsableSessionForDatabase(session, database) ? session : await onEnsureSession();
       const effectiveOffset = opts?.nextOffset ?? offset;
       const effectiveLimit = opts?.nextLimit ?? limit;
       const effectiveSorts = opts?.nextSorts ?? sorts;
@@ -575,7 +588,6 @@ export function DbDataGrid({
     void loadData({ nextFilters: initialFilters });
     api.call('db.meta.inspectObject', {
       connectionId: connection.id,
-      ...(session?.sessionId ? { sessionId: session.sessionId } : {}),
       ...(database ? { database } : {}),
       ...(schema ? { schema } : {}),
       kind: objectKind,
@@ -1305,7 +1317,7 @@ export function DbDataGrid({
     setError('');
     setNotice('');
     try {
-      const activeSession = session ?? await onEnsureSession();
+      const activeSession = isUsableSessionForDatabase(session, database) ? session : await onEnsureSession();
       const changes = buildChanges();
       const res = await api.call('db.data.applyChanges', {
         sessionId: activeSession.sessionId,
@@ -1340,7 +1352,7 @@ export function DbDataGrid({
     setTxBusy(true);
     setError('');
     try {
-      const activeSession = session ?? await onEnsureSession();
+      const activeSession = isUsableSessionForDatabase(session, database) ? session : await onEnsureSession();
       const updated = kind === 'begin'
         ? await api.call('db.session.txBegin', { sessionId: activeSession.sessionId })
         : kind === 'commit'

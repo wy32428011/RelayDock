@@ -154,6 +154,10 @@ func (s *Service) executeRoutine(ctx context.Context, raw json.RawMessage) (any,
 		sess.EndExecution(execID)
 		s.sessions.EmitState(sess, "")
 	}()
+	if err := sess.LockOp(execCtx); err != nil {
+		return nil, err
+	}
+	defer sess.UnlockOp()
 	s.sessions.EmitState(sess, "")
 	s.sessions.Cursors.CloseSession(sess.ID)
 
