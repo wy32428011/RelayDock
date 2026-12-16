@@ -80,10 +80,90 @@ const messages: Readonly<Record<string, string>> = {
   IMAGE_PROFILE_NOT_FOUND: '找不到该镜像构建方案，请刷新列表。',
   IMAGE_TASK_NOT_FOUND: '找不到该镜像任务记录，请刷新列表。',
   REQUEST_CONFLICT: '请求标识冲突或已用于另一项任务，请重新提交。',
+  HOST_IN_USE_BY_DB: '该主机仍被数据库连接作为 SSH 隧道引用，请先在数据库工作台中解除绑定或删除相关连接后再试。',
+  STATE_MIGRATION_FAILED: '本地状态数据库升级失败，原数据已保留未改动，请检查本机数据目录权限或备份后重试。',
+  DB_NOT_FOUND: '找不到指定的数据库连接或对象，请刷新列表后重试。',
+  DB_ENGINE_UNSUPPORTED: '当前版本暂不支持所选数据库引擎或该引擎的此项功能。',
+  DB_CONNECT_FAILED: '无法连接到数据库服务器，请检查地址、端口、网络连通性及防火墙配置。',
+  DB_AUTH_FAILED: '数据库身份验证失败，请检查用户名、密码或认证方式。',
+  DB_TLS_FAILED: '数据库 TLS/SSL 握手或证书校验失败，请检查 TLS 模式、CA 证书及客户端证书配置。',
+  DB_SSH_TUNNEL_FAILED: '数据库 SSH 隧道建立失败，请检查跳板机连通性、凭据及主机指纹状态。',
+  DB_SSH_TUNNEL_IN_USE: '该独立 SSH 隧道仍被数据库连接引用，请先修改或删除相关连接后再试。',
+  DB_SESSION_NOT_FOUND: '数据库会话不存在或已关闭，请重新连接。',
+  DB_SESSION_LIMIT: '已达到同时打开的数据库会话数量上限，请关闭部分会话后再试。',
+  DB_SESSION_BUSY: '当前数据库会话正在执行其他查询，请等待完成或取消后再试。',
+  DB_CURSOR_NOT_FOUND: '查询结果游标已失效或已关闭，请重新执行查询。',
+  DB_CELL_NOT_FOUND: '找不到指定的单元格大对象缓存，请重新查询后再查看。',
+  DB_READ_ONLY: '当前连接或会话处于只读模式，已拦截写入操作。',
+  DB_DANGEROUS_SQL: '检测到高危 SQL 语句（如无条件更新/删除或破坏性 DDL），请核对语句影响范围并显式确认。',
+  DB_CONFIRM_REQUIRED: '该数据库操作存在数据或结构变更风险，请核对影响范围并确认后再执行。',
+  DB_CONFIRMATION_REQUIRED: '该数据库操作存在数据或结构变更风险，请核对影响范围并确认后再执行。',
+  DB_QUERY_FAILED: 'SQL 或数据库命令执行失败，请检查语法、对象名称及访问权限。',
+  DB_QUERY_CANCELLED: '查询执行已取消。',
+  DB_TX_REQUIRED: '当前没有活动中的事务，请先开启事务后再执行提交或回滚。',
+  DB_TX_ACTIVE: '当前会话已处于事务中，请先提交或回滚后再开启新事务。',
+  DB_ROW_CONFLICT: '目标数据行已被其他操作修改或删除，请刷新数据后重新编辑。',
+  DB_SQLITE_FORBIDDEN_PATH: '不允许将 RelayDock 内部数据目录或应用状态库作为用户 SQLite 连接打开，请选择其他数据库文件。',
+  DB_UNSAFE_PATH: '不允许访问 RelayDock 内部数据目录或受限路径作为用户数据库文件，请选择其他位置。',
+  DB_URI_INVALID: '数据库连接 URI 格式无效，请检查协议头、主机端口及参数格式。',
+  DB_JOB_NOT_FOUND: '找不到指定的数据库后台任务记录，请刷新任务列表。',
+  DB_JOB_CONFLICT: '数据库后台任务请求冲突或存在互斥任务正在运行，请稍后重试。',
+  DB_JOB_TERMINAL: '该数据库后台任务已结束，不能再执行取消或变更操作。',
+  DB_REDIS_COMMAND_BLOCKED: '该 Redis 高危命令已被安全护栏拦截，请核对风险并显式确认后再执行。',
+  DB_REMOTE_FILE_CONFLICT: '远端 SQLite 文件自上次同步后已发生变化，请先拉取最新快照或确认后再强制覆盖。',
+  DB_IMPORT_FAILED: '数据导入未完成，请检查源文件格式、编码、列映射及目标表约束后查看任务日志。',
+  DB_EXPORT_FAILED: '数据导出未完成，请检查查询范围、导出格式及目标路径权限后查看任务日志。',
+  DB_MONGO_INVALID_QUERY: 'MongoDB 查询、聚合管道或校验规则 JSON 格式无效，请检查语法后重试。',
+  DB_PROFILE_CONFLICT: '同类型下已存在同名的配置方案，请更换方案名称。',
+  DB_DIFF_CANCELLED: '结构或数据比对规划已取消。',
+  DB_SEARCH_CANCELLED: '全局搜索已取消。',
+  DB_MONITOR_UNSUPPORTED: '当前数据库引擎或版本不支持此项服务器监控功能。',
+  DB_ADMIN_UNSUPPORTED: '当前数据库引擎不支持用户、角色与权限管理。',
+  DB_MODEL_CONFLICT: 'ER 模型已被其他操作更新，请刷新最新版本后重试。',
+  DB_BI_QUERY_FORBIDDEN: 'BI 数据源仅允许执行只读查询，已拦截写入或结构变更语句。',
+  DB_CRON_INVALID: 'Cron 定时表达式无效，请检查字段数量与取值范围。',
+  DB_AUTOMATION_FAILED: '自动化批处理执行失败，请查看步骤结果与任务日志排查原因。',
+  TASK_ACTIVE: '任务仍在等待或运行中，请等待任务结束后再清空日志。',
+  PROXY_AUTH_FAILED: '代理服务器认证失败，请检查设置中的代理用户名与密码配置。',
+  PROXY_UNSUPPORTED: '不支持的代理协议，仅支持 http、https、socks5 或 socks5h 代理。',
+  PROXY_CONNECTION: '无法通过代理服务器建立连接，请检查代理地址、网络连通性及目标访问权限。',
 };
+
+export function redactSensitive(text: string): string {
+  return text
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gu, '[私钥已脱敏]')
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s@<>"']+@/giu, '$1[已脱敏]@')
+    .replace(/(\bauthorization["']?\s*[:=]\s*["']?(?:basic|bearer)[ \t]+)[^\s,"';]+/giu, '$1[已脱敏]')
+    .replace(/(\b(?:[\w-]*(?:password|passwd|passphrase|token|secret)|api[-_ ]?key)["']?\s*[:=]\s*)(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\s,;&]+)/giu, '$1[已脱敏]');
+}
+
+function stripControlChars(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) out += text[i];
+  }
+  return out;
+}
+
+function safeHostInUseMessage(raw: string): string {
+  if (typeof raw !== 'string' || raw.length === 0) return messages.HOST_IN_USE_BY_DB;
+  const cleaned = stripControlChars(redactSensitive(raw)).trim();
+  const match = /^该主机(?:正|仍)被\s*([1-9][0-9]{0,5})\s*个数据库连接作为\s*SSH\s*隧道引用(?:（([^）]{1,300})）)?/u.exec(cleaned);
+  if (!match) return messages.HOST_IN_USE_BY_DB;
+  const count = match[1];
+  const detail = match[2]?.trim();
+  if (detail) {
+    return `该主机正被 ${count} 个数据库连接作为 SSH 隧道引用（${detail}），请先在数据库工作台中解除绑定或删除相关连接后再试。`;
+  }
+  return `该主机正被 ${count} 个数据库连接作为 SSH 隧道引用，请先在数据库工作台中解除绑定或删除相关连接后再试。`;
+}
 
 function safeMessage(code: string): string {
   if (Object.hasOwn(messages, code)) return messages[code];
+  if (code.startsWith('DB_')) return '数据库操作未完成，请检查连接配置、语法、权限或任务日志。';
+  if (code.startsWith('STATE_')) return '本地状态数据操作未完成，请检查本机数据目录权限与磁盘空间。';
+  if (code.startsWith('PROXY_')) return '代理连接未完成，请检查设置中的代理地址、协议与凭据。';
   if (code.startsWith('IMAGE_')) return '镜像打包或分发操作未完成，请检查输入参数、构建环境与任务日志。';
   if (code.startsWith('DOCKER_')) return 'Docker 引擎操作未完成，请检查本机或远端 Docker 状态与权限。';
   if (code.startsWith('RESOURCE_')) return '无法使用选定的离线资源，请检查格式、完整性和适用平台。';
@@ -95,13 +175,16 @@ function safeMessage(code: string): string {
 }
 
 export class DesktopFault extends BridgeError {
-  constructor(code: string, retryable = false) {
-    super(code, safeMessage(code), retryable);
+  constructor(code: string, retryable = false, message = safeMessage(code)) {
+    super(code, message, retryable);
   }
 }
 
 export function coreFault(fault: Fault): DesktopFault {
-  return new DesktopFault(fault.code, fault.retryable);
+  const message = fault.code === 'HOST_IN_USE_BY_DB'
+    ? safeHostInUseMessage(fault.message)
+    : safeMessage(fault.code);
+  return new DesktopFault(fault.code, fault.retryable, message);
 }
 
 export function publicFault(error: unknown): Fault {

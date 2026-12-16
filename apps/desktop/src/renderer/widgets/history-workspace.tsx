@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Download, FileClock, ListFilter, RefreshCw, Trash2, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Database, Download, FileClock, ListFilter, RefreshCw, Square, Trash2, X } from 'lucide-react';
 import { activeStates } from '@relaydock/protocol';
-import type { AppEntry, Bridge, Host, Kind, Methods, Task, TaskLog, TaskState } from '@relaydock/protocol';
+import type { AppEntry, Bridge, DbJobKind, DbJobLogEntry, DbJobSummary, Host, Kind, Methods, Task, TaskLog, TaskState } from '@relaydock/protocol';
 import { Button, Card, DetailList, Empty, Field, Notice, PaneHeading, exportText, faultText, formatDate, requireOk, useAction, useConfirmation, useLocalQuery } from './ui';
-import { kindLabel as kindLabels, taskStageLabel } from '../core';
+import { dbJobKindLabels, kindLabel as kindLabels, taskStageLabel } from '../core';
 import { redactExport } from './text';
 
 const PAGE = 20;
@@ -33,6 +33,10 @@ function Pager({ page, next, busy, move }: { page: number; next: boolean; busy: 
 
 function taskText(task: Task) {
   return [task.createdAt, task.hostId, task.appId, task.version || '—', kindLabels[task.kind], stateLabels[task.state], task.id, task.message || '—'].join(' | ');
+}
+
+function dbJobText(job: DbJobSummary) {
+  return [job.createdAt, dbJobKindLabels[job.kind] ?? job.kind, stateLabels[job.state], `${job.percent}%`, job.id, job.message || '—'].join(' | ');
 }
 
 function OperationHistory({ api, host, tasks, catalog }: { api: Bridge; host?: Host | undefined; tasks: Task[]; catalog: AppEntry[] }) {
@@ -199,6 +203,210 @@ function TaskDetail({ api, row, appName, close }: { api: Bridge; row: Task; appN
   </Card>;
 }
 
+type DbJobLogView = { job: DbJobSummary; logs: DbJobLogEntry[]; incomplete: boolean };
+
+function DbJobDetail({ api, row, close }: { api: Bridge; row: DbJobSummary; close: () => void }) {
+  const jobId = row.id;
+  const [snapshot, setSnapshot] = useState<DbJobLogView>();
+  const [failure, setFailure] = useState<string>();
+  const [revision, setRevision] = useState(0);
+  const [following, setFollowing] = useState(true);
+  const [pending, setPending] = useState(true);
+  const logRef = useRef<HTMLPreElement>(null);
+  const action = useAction();
+  const { confirm, dialog } = useConfirmation();
+
+  useEffect(() => {
+    let current = true;
+    let inFlight = false;
+    let queued = false;
+    let timeout: number | undefined;
+    let last: DbJobLogView | undefined;
+    setPending(true);
+
+    function schedule() {
+      if (inFlight) { queued = true; return; }
+      if (timeout !== undefined || !current) return;
+      timeout = window.setTimeout(() => { timeout = undefined; void refresh(); }, 180);
+    }
+    async function refresh() {
+      if (!current) return;
+      inFlight = true;
+      try {
+        const afterSeq = last?.logs.at(-1)?.seq;
+        const data = await api.call('db.job.get', { jobId, ...(afterSeq === undefined ? {} : { afterSeq }) });
+        if (!current) return;
+        if (last && data.job.seq < last.job.seq) return;
+        const logs = [...(last?.logs ?? []), ...data.logs.filter(log => afterSeq === undefined || log.seq > afterSeq)].sort((a, b) => a.seq - b.seq);
+        last = { job: data.job, logs: logs.slice(-MAX_LOCAL_LOGS), incomplete: Boolean(last?.incomplete || data.truncated || logs.length > MAX_LOCAL_LOGS) };
+        setSnapshot(last);
+        setFailure(undefined);
+      } catch (error) {
+        if (current) setFailure(faultText(error));
+      } finally {
+        inFlight = false;
+        if (current) setPending(false);
+        if (queued) { queued = false; schedule(); }
+      }
+    }
+    const off = api.subscribe(event => {
+      if (event.topic.startsWith('db.job.') && (event.taskId === jobId || (event.data && typeof event.data === 'object' && 'id' in event.data && (event.data as { id?: string }).id === jobId))) {
+        schedule();
+      }
+    });
+    void refresh();
+    return () => { current = false; off(); window.clearTimeout(timeout); };
+  }, [api, jobId, revision]);
+
+  useLayoutEffect(() => {
+    const element = logRef.current;
+    if (following && element) element.scrollTop = element.scrollHeight;
+  }, [following, snapshot]);
+
+  const currentJob = snapshot?.job ?? row;
+  const logs = snapshot?.logs ?? [];
+  const active = activeStates.includes(currentJob.state);
+
+  function exportDetail() {
+    if (!snapshot) return;
+    const content = redactExport(`RelayDock · 数据库任务详情\n${dbJobText(currentJob)}\n\n${logs.map(log => `${log.at} [${log.level}] ${log.text}`).join('\n')}\n`);
+    void action.run(async current => {
+      if (await exportText(api, content, current) && current()) action.setNotice({ tone: 'success', text: '已导出数据库任务与日志。' });
+    });
+  }
+
+  function clear() {
+    if (!snapshot || active) return;
+    confirm({
+      title: '清空该数据库任务的本地日志？',
+      description: '不会删除任务摘要，也不会修改远端数据库或已导出文件。',
+      info: [['任务 ID', <code>{jobId}</code>]],
+      acceptLabel: '清空日志',
+      danger: true,
+      perform: () => {
+        void action.run(async current => {
+          requireOk(await api.call('db.job.clearLogs', { jobId }), '核心未确认日志已清除。');
+          if (!current()) return;
+          setSnapshot(undefined);
+          setRevision(old => old + 1);
+          action.setNotice({ tone: 'success', text: '已清空该数据库任务的本地日志。' });
+        });
+      },
+    });
+  }
+
+  function stopJob() {
+    if (!active) return;
+    confirm({
+      title: '停止运行中的数据库任务？',
+      description: '已提交的部分语句或文件不会自动回退。',
+      info: [['任务 ID', <code>{jobId}</code>]],
+      acceptLabel: '确认停止',
+      danger: true,
+      perform: () => {
+        void action.run(async current => {
+          requireOk(await api.call('db.job.cancel', { jobId }), '核心未接受取消请求。');
+          if (!current()) return;
+          setRevision(old => old + 1);
+          action.setNotice({ tone: 'info', text: '已提交停止请求。' });
+        });
+      },
+    });
+  }
+
+  return <Card title={`数据库任务 · ${dbJobKindLabels[currentJob.kind] ?? currentJob.kind}`} subtitle="读取并导出持久化数据库后台任务与脱敏日志。" actions={<>
+    {active && <Button variant="danger" disabled={action.busy} onClick={stopJob}><Square aria-hidden="true" size={14} />停止任务</Button>}
+    <Button disabled={pending} onClick={() => setRevision(old => old + 1)}><RefreshCw aria-hidden="true" size={16} />刷新详情</Button>
+    <Button disabled={pending || !snapshot || action.busy} onClick={exportDetail}><Download aria-hidden="true" size={16} />导出详情</Button>
+    <Button aria-label="关闭数据库任务详情" onClick={close}><X aria-hidden="true" size={16} /></Button>
+  </>}>
+    <DetailList items={[
+      ['任务 ID', <code>{jobId}</code>],
+      ['阶段', <><StateChip state={currentJob.state} />{currentJob.stage && currentJob.stage !== currentJob.state ? ` ${currentJob.stage}` : ''} · {currentJob.percent}%</>],
+      ['更新时间', formatDate(currentJob.updatedAt)],
+      ['核心说明', currentJob.message || '—'],
+    ]} />
+    <Notice value={action.notice} />
+    <Notice value={failure ? { tone: 'error', text: failure } : undefined} />
+    {pending && <p className="rd-w-subtle" role="status">正在读取数据库任务日志…</p>}
+    <div className="rd-w-toolbar"><strong>任务日志</strong><div className="rd-w-actions">
+      <label className="rd-w-check"><input type="checkbox" checked={following} onChange={event => setFollowing(event.target.checked)} />跟随新日志</label>
+      <Button variant="danger" disabled={pending || !logs.length || active || action.busy} onClick={clear}><Trash2 aria-hidden="true" size={16} />清空日志</Button>
+    </div></div>
+    <pre ref={logRef} className="rd-w-log" tabIndex={0} aria-label="数据库任务日志文本" aria-live="off">{logs.length ? logs.map(log => `${formatDate(log.at)} [${log.level}] ${log.text}`).join('\n') : '暂无日志'}</pre>
+    {dialog}
+  </Card>;
+}
+
+function DbJobHistory({ api, dbJobs = [] }: { api: Bridge; dbJobs?: DbJobSummary[] }) {
+  const [page, setPage] = useState(0);
+  const [kind, setKind] = useState<DbJobKind | ''>('');
+  const [state, setState] = useState<TaskState | ''>('');
+  const [focused, setFocused] = useState<DbJobSummary>();
+  const load = useCallback(() => api.call('db.job.list', {
+    limit: PAGE + 1,
+    offset: page * PAGE,
+    ...(kind ? { kind } : {}),
+    ...(state ? { state } : {}),
+  }), [api, page, kind, state]);
+  const query = useLocalQuery(load);
+  const action = useAction();
+  const live = new Map(dbJobs.map(j => [j.id, j]));
+  const rows = (query.data ?? []).slice(0, PAGE).map(job => {
+    const fresh = live.get(job.id);
+    return fresh && fresh.seq > job.seq ? fresh : job;
+  }).filter(job => !state || job.state === state);
+
+  function go(pageNumber: number) { setPage(pageNumber); setFocused(undefined); }
+  function exportPage() {
+    const header = 'RelayDock · 数据库任务历史\n时间 | 类型 | 状态 | 进度 | 任务 ID | 说明';
+    const text = redactExport(`${header}\n${rows.map(dbJobText).join('\n')}\n`);
+    void action.run(async current => {
+      if (await exportText(api, text, current) && current()) action.setNotice({ tone: 'success', text: '已导出本页数据库任务摘要。' });
+    });
+  }
+
+  return <>
+    <Card title="数据库后台任务记录" subtitle="涵盖转储 SQL、运行 SQL 文件、导入导出与同步等持久化任务。" actions={<>
+      <Button disabled={query.pending} onClick={query.refresh}><RefreshCw aria-hidden="true" size={16} />刷新</Button>
+      <Button disabled={!rows.length || action.busy || query.pending} onClick={exportPage}><Download aria-hidden="true" size={16} />导出本页</Button>
+    </>}>
+      <div className="rd-w-form-grid" aria-label="筛选数据库任务">
+        <Field label="任务类型">
+          <select value={kind} onChange={event => { setKind(event.target.value as DbJobKind | ''); go(0); }}>
+            <option value="">所有类型</option>
+            {Object.entries(dbJobKindLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </Field>
+        <Field label="任务状态">
+          <select value={state} onChange={event => { setState(event.target.value as TaskState | ''); go(0); }}>
+            <option value="">所有状态</option>
+            {Object.entries(stateLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </Field>
+      </div>
+      <Notice value={action.notice} />
+      <Notice value={query.error ? { tone: 'error', text: query.error } : undefined} />
+      {query.pending ? <p className="rd-w-subtle" role="status">正在读取数据库任务记录…</p> : query.data && (
+        rows.length ? <div className="rd-w-table-wrap"><table className="rd-w-table">
+          <caption className="rd-w-sr">数据库任务历史</caption>
+          <thead><tr><th scope="col">任务类型</th><th scope="col">状态</th><th scope="col">进度</th><th scope="col">摘要说明</th><th scope="col">提交时间</th><th scope="col">明细</th></tr></thead>
+          <tbody>{rows.map(job => <tr key={job.id} className={focused?.id === job.id ? 'rd-w-row-selected' : undefined}>
+            <th scope="row">{dbJobKindLabels[job.kind] ?? job.kind}</th>
+            <td><StateChip state={job.state} /></td>
+            <td>{job.percent}%</td>
+            <td>{job.message || job.stage || '—'}</td>
+            <td>{formatDate(job.createdAt)}</td>
+            <td><Button variant="text" aria-label={`查看数据库任务 ${job.id}`} aria-pressed={focused?.id === job.id} onClick={() => setFocused(job)}>查看</Button></td>
+          </tr>)}</tbody>
+        </table></div> : <Empty icon={<Database size={21} />} title="本页没有数据库任务记录" description="在数据库工作台中执行转储 SQL 或运行 SQL 文件后将在此留存记录。" />
+      )}
+      <Pager page={page} next={(query.data?.length ?? 0) > PAGE} busy={query.pending} move={go} />
+    </Card>
+    {focused && <DbJobDetail key={focused.id} api={api} row={focused} close={() => setFocused(undefined)} />}
+  </>;
+}
+
 function LegacyHistory({ api }: { api: Bridge }) {
   const [page, setPage] = useState(0);
   const load = useCallback(() => api.call('migration.history', { limit: PAGE + 1, offset: page * PAGE }), [api, page]);
@@ -229,14 +437,19 @@ function LegacyHistory({ api }: { api: Bridge }) {
   </Card>;
 }
 
-export function HistoryWorkspace({ api, host, tasks, catalog }: { api: Bridge; host?: Host | undefined; tasks: Task[]; catalog: AppEntry[] }) {
-  const [mode, setMode] = useState<'operations' | 'legacy'>('operations');
+export function HistoryWorkspace({ api, host, tasks, dbJobs = [], catalog }: { api: Bridge; host?: Host | undefined; tasks: Task[]; dbJobs?: DbJobSummary[]; catalog: AppEntry[] }) {
+  const [mode, setMode] = useState<'operations' | 'db' | 'legacy'>('operations');
   return <>
-    <PaneHeading title="任务历史" description="按主机、应用或状态查找任务，并按需查看或导出本地记录。" icon={<FileClock size={25} />} />
+    <PaneHeading title="任务历史" description="按主机、应用、数据库任务或状态查找记录，并按需查看或导出脱敏日志。" icon={<FileClock size={25} />} />
     <div className="rd-w-actions" role="group" aria-label="记录来源">
       <Button aria-pressed={mode === 'operations'} onClick={() => setMode('operations')}>新版任务</Button>
+      <Button aria-pressed={mode === 'db'} onClick={() => setMode('db')}>数据库任务</Button>
       <Button aria-pressed={mode === 'legacy'} onClick={() => setMode('legacy')}>导入的旧版历史</Button>
     </div>
-    {mode === 'operations' ? <OperationHistory key={host?.id ?? 'all'} api={api} host={host} tasks={tasks} catalog={catalog} /> : <LegacyHistory api={api} />}
+    {mode === 'operations'
+      ? <OperationHistory key={host?.id ?? 'all'} api={api} host={host} tasks={tasks} catalog={catalog} />
+      : mode === 'db'
+        ? <DbJobHistory api={api} dbJobs={dbJobs} />
+        : <LegacyHistory api={api} />}
   </>;
 }

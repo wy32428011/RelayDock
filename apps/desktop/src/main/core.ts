@@ -8,7 +8,31 @@ export type CoreStatus = ElectronMethods['core.status'][1];
 const handshakeTimeout = 15000;
 const defaultTimeout = 120000;
 const transferTimeout = 30 * 60 * 1000;
-const transferMethods = new Set<keyof CoreMethods>(['files.upload', 'files.download', 'files.transfer', 'files.archive', 'files.extract', 'files.chmod', 'custom.run', 'resource.inspect', 'resource.import', 'migration.preview', 'migration.apply']);
+const transferMethods = new Set<keyof CoreMethods>([
+  'files.upload',
+  'files.download',
+  'files.transfer',
+  'files.archive',
+  'files.extract',
+  'files.chmod',
+  'custom.run',
+  'resource.inspect',
+  'resource.import',
+  'migration.preview',
+  'migration.apply',
+  'db.query.readCell',
+  'db.mongo.gridfs.upload',
+  'db.mongo.gridfs.download',
+  'db.sqlite.remoteSync',
+  'db.model.exportDictionary',
+  'db.model.reverseEngineer',
+  'db.bi.exportReport',
+  'db.automation.remoteDeployApply',
+]);
+
+export function isTransferMethod(method: keyof CoreMethods): boolean {
+  return transferMethods.has(method);
+}
 
 type Pending = { resolve: (result: unknown) => void; reject: (error: DesktopFault) => void; timer: NodeJS.Timeout };
 

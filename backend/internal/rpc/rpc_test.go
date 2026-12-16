@@ -23,6 +23,7 @@ func TestSharedProtocolFixture(t *testing.T) {
 			V     int    `json:"v"`
 			Type  string `json:"type"`
 			Topic string `json:"topic"`
+			Seq   *int64 `json:"seq"`
 		}
 		if err := json.Unmarshal(scanner.Bytes(), &envelope); err != nil || envelope.V != Version {
 			t.Fatal(string(scanner.Bytes()), err)
@@ -43,7 +44,15 @@ func TestSharedProtocolFixture(t *testing.T) {
 					t.Fatalf("invalid ok response %+v", r)
 				}
 				switch r.ID {
-				case "term-open-1", "term-list-1":
+				case "term-open-1", "term-list-1",
+					"db-conn-probe-1", "db-conn-probe-ssh", "db-conn-discover-1",
+					"db-sess-open-1", "db-query-exec-1", "db-redis-scan-1", "db-job-start-1",
+					"db-meta-maintain-1", "db-meta-deps-1", "db-import-inspect-1", "db-profile-save-1",
+					"db-mongo-find-1", "db-mongo-agg-1", "db-redis-sub-1", "db-sqlite-sync-1",
+					"db-diff-schema-1", "db-datagen-preview-1", "db-monitor-sub-1",
+					"db-admin-users-1", "db-search-start-1",
+					"db-model-reverse-1", "db-model-ddl-1", "db-bi-query-1",
+					"db-auto-run-1", "db-auto-remote-preview-1":
 				default:
 					t.Fatalf("unexpected ok response id %q", r.ID)
 				}
@@ -52,7 +61,10 @@ func TestSharedProtocolFixture(t *testing.T) {
 					t.Fatalf("invalid error response %+v", r)
 				}
 				switch r.Error.Code {
-				case "BAD_PARAMS", "TERMINAL_LIMIT":
+				case "BAD_PARAMS", "TERMINAL_LIMIT", "HOST_IN_USE_BY_DB", "DB_READ_ONLY",
+					"DB_PROFILE_CONFLICT", "DB_REMOTE_FILE_CONFLICT",
+					"DB_DIFF_CANCELLED", "DB_MONITOR_UNSUPPORTED", "DB_ADMIN_UNSUPPORTED", "DB_SEARCH_CANCELLED",
+					"DB_MODEL_CONFLICT", "DB_BI_QUERY_FORBIDDEN", "DB_CRON_INVALID", "DB_AUTOMATION_FAILED":
 				default:
 					t.Fatalf("unexpected error response code %q", r.Error.Code)
 				}
@@ -61,12 +73,15 @@ func TestSharedProtocolFixture(t *testing.T) {
 			if envelope.Topic == "" {
 				t.Fatal("missing topic")
 			}
+			if envelope.Seq != nil && *envelope.Seq < 1 {
+				t.Fatalf("invalid event seq %d for topic %q", *envelope.Seq, envelope.Topic)
+			}
 		default:
 			t.Fatal("unknown type")
 		}
 		count++
 	}
-	if scanner.Err() != nil || count != 23 {
+	if scanner.Err() != nil || count != 105 {
 		t.Fatal(count, scanner.Err())
 	}
 }

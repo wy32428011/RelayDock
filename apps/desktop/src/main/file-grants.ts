@@ -2,8 +2,10 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
 import { lstat, open, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import type { CoreMethods } from '@relaydock/protocol';
-import { BridgeError } from './faults';
+import { dialogDirectoryPurposes, dialogWritePurposes } from '@relaydock/protocol';
+import type { CoreMethods, DbJobKind, DialogBinaryFormat } from '@relaydock/protocol';
+import { decodeAndValidatePng, validateAndEncodeSvg } from './diagram-export';
+import { BridgeError, redactSensitive } from './faults';
 import { isRecord } from './protocol';
 import { isFileToken, isUploadAction } from './validation';
 import type { Purpose } from './validation';
@@ -22,12 +24,44 @@ interface Grant extends Selection {
   purpose: Purpose;
   scope: GrantScope;
   expiresAt: number;
+  reserved?: boolean;
 }
 
-const writes = (purpose: Purpose) => purpose === 'export' || purpose === 'download' || purpose === 'imageExport';
-const directory = (purpose: Purpose) => purpose === 'uploadDirectory' || purpose === 'resource' || purpose === 'imageSourceDirectory';
+const writePurposeSet = new Set<string>(dialogWritePurposes);
+const directoryPurposeSet = new Set<string>(dialogDirectoryPurposes);
+const writes = (purpose: Purpose) => writePurposeSet.has(purpose);
+const directory = (purpose: Purpose) => directoryPurposeSet.has(purpose);
 const tokenFault = () => new BridgeError('DIALOG_TOKEN_INVALID', '文件授权已失效或不适用于此操作，请重新选择。');
 const fileChanged = () => new BridgeError('LOCAL_PATH_CHANGED', '所选文件或目录已变化，请重新选择。');
+
+const dbJobSourcePurposes: Readonly<Partial<Record<DbJobKind, readonly Purpose[]>>> = {
+  import: ['dbDataImport'],
+  run_sql_file: ['dbSqlOpen'],
+  restore: ['dbRestoreFile', 'dbBackupDir'],
+  data_gen: ['dbDataImport'],
+  batch_run: ['dbDataImport', 'dbSqlOpen', 'dbRestoreFile', 'dbBackupDir'],
+};
+
+const dbJobOutputPurposes: Readonly<Partial<Record<DbJobKind, readonly Purpose[]>>> = {
+  export: ['dbDataExport', 'dbExportDir'],
+  dump_sql: ['dbSqlSave', 'dbExportDir'],
+  backup: ['dbBackupSave', 'dbBackupDir'],
+  restore: ['dbSqlSave', 'dbExportDir'],
+  transfer: ['dbSqlSave'],
+  schema_sync: ['dbSqlSave'],
+  data_sync: ['dbSqlSave'],
+  data_gen: ['dbSqlSave'],
+  batch_run: ['dbDataExport', 'dbExportDir', 'dbSqlSave', 'dbBackupSave', 'dbBackupDir'],
+};
+
+const dbJobToSqlOptionKey: Readonly<
+  Partial<Record<DbJobKind, 'transferOptions' | 'schemaSyncOptions' | 'dataSyncOptions' | 'dataGenOptions'>>
+> = {
+  transfer: 'transferOptions',
+  schema_sync: 'schemaSyncOptions',
+  data_sync: 'dataSyncOptions',
+  data_gen: 'dataGenOptions',
+};
 
 function sameObject(a: BigIntStats, b: BigIntStats): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.mode === b.mode;
@@ -92,15 +126,179 @@ export class FileGrants {
     for (const [token, grant] of this.grants) if (grant.scope === scope) this.grants.delete(token);
   }
 
-  private async take(token: unknown, scope: GrantScope, purposes: readonly Purpose[], consume: boolean): Promise<Grant> {
+  private async take(
+    token: unknown,
+    scope: GrantScope,
+    purposes: readonly Purpose[],
+    consume: boolean,
+    options?: { reserve?: boolean; requireReserved?: boolean },
+  ): Promise<Grant> {
     if (!isFileToken(token)) throw tokenFault();
     this.prune();
     const grant = this.grants.get(token);
     if (!grant || grant.scope !== scope || !purposes.includes(grant.purpose)) throw tokenFault();
+    const requireReserved = options?.requireReserved === true;
+    if (requireReserved ? !grant.reserved : grant.reserved) throw tokenFault();
     await checkSelection(grant);
     if (this.grants.get(token) !== grant || this.now() >= grant.expiresAt) throw tokenFault();
-    if (consume) this.grants.delete(token);
+    if (requireReserved ? !grant.reserved : grant.reserved) throw tokenFault();
+    if (consume) {
+      grant.reserved = false;
+      this.grants.delete(token);
+    } else if (options?.reserve === true) {
+      grant.reserved = true;
+    }
     return grant;
+  }
+
+  private async translateDbConnection(
+    connection: Record<string, unknown>,
+    scope: GrantScope,
+    consume: boolean,
+  ): Promise<Record<string, unknown>> {
+    const toConsume = new Set<string>();
+    const next: Record<string, unknown> = { ...connection };
+    let changed = false;
+
+    if (connection.fileToken !== undefined) {
+      if (connection.engine !== 'sqlite') throw tokenFault();
+      const sqliteFile = await this.take(connection.fileToken, scope, ['dbSqliteOpen', 'dbSqliteCreate'], false);
+      next.fileToken = sqliteFile.file;
+      toConsume.add(connection.fileToken as string);
+      changed = true;
+    }
+
+    const sshTunnel = connection.sshTunnel;
+    if (isRecord(sshTunnel) && sshTunnel.keyToken !== undefined) {
+      if (sshTunnel.auth !== 'key') throw tokenFault();
+      const sshKey = await this.take(sshTunnel.keyToken, scope, ['key'], false);
+      next.sshTunnel = { ...sshTunnel, keyToken: sshKey.file };
+      toConsume.add(sshTunnel.keyToken as string);
+      changed = true;
+    }
+
+    const tls = connection.tls;
+    if (isRecord(tls)) {
+      const nextTls: Record<string, unknown> = { ...tls };
+      let tlsChanged = false;
+      if (tls.caToken !== undefined) {
+        const ca = await this.take(tls.caToken, scope, ['dbTlsCa'], false);
+        nextTls.caToken = ca.file;
+        toConsume.add(tls.caToken as string);
+        tlsChanged = true;
+      }
+      if (tls.certToken !== undefined) {
+        const cert = await this.take(tls.certToken, scope, ['dbTlsCert'], false);
+        nextTls.certToken = cert.file;
+        toConsume.add(tls.certToken as string);
+        tlsChanged = true;
+      }
+      if (tls.keyToken !== undefined) {
+        const tlsKey = await this.take(tls.keyToken, scope, ['dbTlsKey'], false);
+        nextTls.keyToken = tlsKey.file;
+        toConsume.add(tls.keyToken as string);
+        tlsChanged = true;
+      }
+      if (tlsChanged) {
+        next.tls = nextTls;
+        changed = true;
+      }
+    }
+
+    if (consume) {
+      for (const token of toConsume) this.grants.delete(token);
+    }
+    return changed ? next : connection;
+  }
+
+  private async translateDbDataApplyChanges(
+    params: Record<string, unknown>,
+    scope: GrantScope,
+  ): Promise<Record<string, unknown>> {
+    const changes = params.changes;
+    if (!Array.isArray(changes)) return params;
+    const consume = params.previewOnly !== true;
+    const toConsume = new Set<string>();
+    const nextChanges: unknown[] = [];
+    let changed = false;
+
+    for (const entry of changes) {
+      if (!isRecord(entry) || entry.blobTokens === undefined) {
+        nextChanges.push(entry);
+        continue;
+      }
+      if (!isRecord(entry.blobTokens)) throw tokenFault();
+      const entries = Object.entries(entry.blobTokens);
+      if (entry.op === 'delete' && entries.length > 0) throw tokenFault();
+      if (entries.length === 0) {
+        nextChanges.push(entry);
+        continue;
+      }
+      const nextBlobs: Record<string, string> = {};
+      for (const [column, rawToken] of entries) {
+        const blob = await this.take(rawToken, scope, ['dbBlobImport'], false);
+        nextBlobs[column] = blob.file;
+        toConsume.add(rawToken as string);
+      }
+      nextChanges.push({ ...entry, blobTokens: nextBlobs });
+      changed = true;
+    }
+
+    if (consume) {
+      for (const token of toConsume) this.grants.delete(token);
+    }
+    return changed ? { ...params, changes: nextChanges } : params;
+  }
+
+  private async translateDbJob(
+    params: Record<string, unknown>,
+    scope: GrantScope,
+    consume: boolean,
+  ): Promise<Record<string, unknown>> {
+    const kind = params.kind as DbJobKind;
+    const toConsume = new Set<string>();
+    const next: Record<string, unknown> = { ...params };
+    let changed = false;
+
+    if (params.sourceToken !== undefined) {
+      const allowedPurposes = dbJobSourcePurposes[kind];
+      if (!allowedPurposes) throw tokenFault();
+      const source = await this.take(params.sourceToken, scope, allowedPurposes, false);
+      next.sourceToken = source.file;
+      toConsume.add(params.sourceToken as string);
+      changed = true;
+    }
+
+    if (params.outputToken !== undefined) {
+      if (kind === 'restore') {
+        const restoreOpts = isRecord(params.restoreOptions) ? params.restoreOptions : undefined;
+        const topMode = params.mode;
+        const optMode = restoreOpts?.mode;
+        if (topMode !== undefined && optMode !== undefined && topMode !== optMode) throw tokenFault();
+        const effectiveMode = topMode ?? optMode;
+        if (effectiveMode !== 'extract_sql') throw tokenFault();
+      }
+      const toSqlKey = dbJobToSqlOptionKey[kind];
+      if (toSqlKey) {
+        const typedOpts = isRecord(params[toSqlKey]) ? params[toSqlKey] : undefined;
+        const genericOpts = isRecord(params.options) ? params.options : undefined;
+        const typedToSql = typedOpts?.toSqlFile;
+        const genericToSql = genericOpts?.toSqlFile;
+        if (typedToSql !== undefined && genericToSql !== undefined && typedToSql !== genericToSql) throw tokenFault();
+        if ((typedToSql ?? genericToSql) !== true) throw tokenFault();
+      }
+      const allowedPurposes = dbJobOutputPurposes[kind];
+      if (!allowedPurposes) throw tokenFault();
+      const output = await this.take(params.outputToken, scope, allowedPurposes, false);
+      next.outputToken = output.file;
+      toConsume.add(params.outputToken as string);
+      changed = true;
+    }
+
+    if (consume) {
+      for (const token of toConsume) this.grants.delete(token);
+    }
+    return changed ? next : params;
   }
 
   /** Resolve local authorities only where the protocol calls for them. */
@@ -156,42 +354,179 @@ export class FileGrants {
         }
         break;
       }
+      case 'db.connection.probe': {
+        if (isRecord(params.connection)) {
+          // Trust confirmation or subsequent save may reuse the same connection tokens.
+          const connection = await this.translateDbConnection(params.connection, scope, false);
+          return connection === params.connection ? params : { ...params, connection };
+        }
+        break;
+      }
+      case 'db.connection.save': {
+        if (isRecord(params.connection)) {
+          const connection = await this.translateDbConnection(params.connection, scope, true);
+          return connection === params.connection ? params : { ...params, connection };
+        }
+        break;
+      }
+      case 'db.query.readCell': {
+        if (params.exportToken !== undefined) {
+          const destination = await this.take(params.exportToken, scope, ['dbBlobExport'], true);
+          return { ...params, exportToken: destination.file };
+        }
+        break;
+      }
+      case 'db.data.applyChanges': {
+        return this.translateDbDataApplyChanges(params, scope);
+      }
+      case 'db.import.inspectFile': {
+        // Keep grant alive so the import wizard can immediately follow up with db.job.validate/start(import).
+        const source = await this.take(params.fileToken, scope, ['dbDataImport'], false);
+        return { ...params, fileToken: source.file };
+      }
+      case 'db.mongo.gridfs.upload': {
+        const source = await this.take(params.fileToken, scope, ['dbBlobImport', 'dbDataImport'], true);
+        return { ...params, fileToken: source.file };
+      }
+      case 'db.mongo.gridfs.download': {
+        const destination = await this.take(params.outputToken, scope, ['dbBlobExport', 'dbDataExport'], true);
+        return { ...params, outputToken: destination.file };
+      }
+      case 'db.job.validate': {
+        return this.translateDbJob(params, scope, false);
+      }
+      case 'db.job.start': {
+        return this.translateDbJob(params, scope, true);
+      }
+      case 'db.model.reverseFromSql': {
+        if (params.fileToken !== undefined) {
+          const source = await this.take(params.fileToken, scope, ['dbModelImport', 'dbSqlOpen'], true);
+          return { ...params, fileToken: source.file };
+        }
+        break;
+      }
+      case 'db.model.forwardDDL': {
+        if (params.outputToken !== undefined) {
+          const destination = await this.take(params.outputToken, scope, ['dbSqlSave'], true);
+          return { ...params, outputToken: destination.file };
+        }
+        break;
+      }
+      case 'db.model.exportDictionary': {
+        const destination = await this.take(
+          params.outputToken,
+          scope,
+          ['dbModelExport', 'dbDataExport', 'dbDiagramExport'],
+          true,
+        );
+        return { ...params, outputToken: destination.file };
+      }
+      case 'db.bi.datasource.query': {
+        if (params.fileToken !== undefined) {
+          if (params.sourceType !== 'local_file') throw tokenFault();
+          // Keep grant alive so BI charts can refresh queries against the same local data file.
+          const source = await this.take(params.fileToken, scope, ['dbDataImport'], false);
+          return { ...params, fileToken: source.file };
+        }
+        break;
+      }
+      case 'db.bi.exportReport': {
+        const destination = await this.take(params.outputToken, scope, ['dbDiagramExport', 'dbDataExport'], true);
+        return { ...params, outputToken: destination.file };
+      }
     }
     return params;
   }
 
-  async export(scope: GrantScope, token: unknown, text: string, stillAllowed: () => boolean): Promise<void> {
-    const grant = await this.take(token, scope, ['export'], true);
+  async reserve(token: unknown, scope: GrantScope, purposes: readonly Purpose[]): Promise<() => void> {
+    const grant = await this.take(token, scope, purposes, false, { reserve: true });
+    return () => {
+      grant.reserved = false;
+    };
+  }
+
+  private async writeGrantBytes(
+    grant: Grant,
+    bytes: Buffer,
+    stillAllowed: () => boolean,
+  ): Promise<{ bytesWritten: number }> {
     if (!stillAllowed()) throw tokenFault();
-    const clean = redactExport(text);
     if (!grant.target) {
       // Exclusive creation protects a name that did not exist when picked.
-      await writeFile(grant.file, clean, { flag: 'wx', mode: 0o600 });
-      return;
+      try {
+        await writeFile(grant.file, bytes, { flag: 'wx', mode: 0o600 });
+      } catch (error) {
+        if (error && typeof error === 'object' && 'code' in error && error.code === 'EEXIST') throw fileChanged();
+        throw error;
+      }
+      return { bytesWritten: bytes.length };
     }
     const temporary = join(dirname(grant.file), `.relaydock-${randomUUID()}.tmp`);
     const handle = await open(temporary, 'wx', 0o600);
     try {
       try {
-        await handle.writeFile(clean, 'utf8');
+        await handle.writeFile(bytes);
       } finally {
         await handle.close();
       }
       await checkSelection(grant);
       if (!stillAllowed()) throw tokenFault();
       await rename(temporary, grant.file);
+      return { bytesWritten: bytes.length };
     } finally {
       await unlink(temporary).catch(() => undefined);
     }
+  }
+
+  async writeAuthorizedBytes(
+    token: unknown,
+    scope: GrantScope,
+    purposes: readonly Purpose[],
+    bytes: Buffer,
+    stillAllowed: () => boolean = () => true,
+    options?: { fromReserved?: boolean },
+  ): Promise<{ bytesWritten: number }> {
+    if (!Buffer.isBuffer(bytes)) throw new BridgeError('BAD_PARAMS', '导出内容必须是有效的二进制数据。');
+    if (!stillAllowed()) throw tokenFault();
+    const grant = await this.take(
+      token,
+      scope,
+      purposes,
+      true,
+      options?.fromReserved === true ? { requireReserved: true } : undefined,
+    );
+    return this.writeGrantBytes(grant, bytes, stillAllowed);
+  }
+
+  async exportBinary(
+    token: unknown,
+    scope: GrantScope,
+    format: DialogBinaryFormat,
+    data: string,
+    stillAllowed: () => boolean = () => true,
+  ): Promise<{ bytesWritten: number }> {
+    let bytes: Buffer;
+    if (format === 'png') {
+      bytes = decodeAndValidatePng(data);
+    } else if (format === 'svg') {
+      bytes = validateAndEncodeSvg(data);
+    } else {
+      throw new BridgeError('BAD_PARAMS', '不支持的图像导出格式，仅支持 png 或 svg。');
+    }
+    return this.writeAuthorizedBytes(token, scope, ['dbDiagramExport'], bytes, stillAllowed);
+  }
+
+  async export(scope: GrantScope, token: unknown, text: string, stillAllowed: () => boolean): Promise<void> {
+    const grant = await this.take(token, scope, ['export', 'dbSqlSave'], true);
+    if (!stillAllowed()) throw tokenFault();
+    // Preserve user-authored SQL verbatim when saving via dbSqlSave; keep log redaction for 'export'.
+    const content = grant.purpose === 'dbSqlSave' ? text : redactExport(text);
+    await this.writeGrantBytes(grant, Buffer.from(content, 'utf8'), stillAllowed);
   }
 }
 
 // Core logs are already redacted. Filter common credential formats as a
 // fallback for text assembled by the renderer, without logging its contents.
 export function redactExport(text: string): string {
-  return text
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gu, '[私钥已脱敏]')
-    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s@<>"']+@/giu, '$1[已脱敏]@')
-    .replace(/(\bauthorization["']?\s*[:=]\s*["']?(?:basic|bearer)[ \t]+)[^\s,"';]+/giu, '$1[已脱敏]')
-    .replace(/(\b(?:[\w-]*(?:password|passwd|passphrase|token|secret)|api[-_ ]?key)["']?\s*[:=]\s*)(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\s,;&]+)/giu, '$1[已脱敏]');
+  return redactSensitive(text);
 }

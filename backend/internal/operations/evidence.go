@@ -18,6 +18,7 @@ var statusFields = map[string]string{
 	"SERVICE_ONLY_STALE": "serviceOnlyStale", "SERVICE_ONLY_RESIDUE": "serviceOnlyResidue",
 	"CONFIG_FOUND": "configFound", "CONFIG_ONLY_RESIDUE": "configOnlyResidue", "RESIDUE": "residue",
 	"DATA_PRESERVED": "dataPreserved", "NON_TARGETS_UNCHANGED": "nonTargetsUnchanged",
+	"BIND_ADDRESS": "bindAddress", "CONFIG_PATH": "configPath", "ALLOW_REMOTE_EFFECTIVE": "allowRemoteEffective",
 }
 
 type evidence struct {
@@ -185,7 +186,28 @@ func (e evidence) status() AppStatus {
 	}
 	residue := onlyResidue || yes(parseBool(e.fields["RESIDUE"])) ||
 		no(installed) && (yes(parseBool(e.fields["SERVICE_FOUND"])) || yes(parseBool(e.fields["CONFIG_FOUND"])))
-	return AppStatus{Installed: installed, Running: running, Version: version, Port: port, Residue: residue}
+	bindAddress := parseStatusText(e.fields["BIND_ADDRESS"], 256)
+	configPath := parseStatusText(e.fields["CONFIG_PATH"], 512)
+	allowRemoteEffective := parseBool(e.fields["ALLOW_REMOTE_EFFECTIVE"])
+	return AppStatus{
+		Installed:            installed,
+		Running:              running,
+		Version:              version,
+		Port:                 port,
+		Residue:              residue,
+		BindAddress:          bindAddress,
+		ConfigPath:           configPath,
+		AllowRemoteEffective: allowRemoteEffective,
+	}
+}
+
+func parseStatusText(raw string, limit int) string {
+	v := strings.TrimSpace(raw)
+	switch strings.ToLower(v) {
+	case "", "unknown", "未知", "none", "n/a":
+		return ""
+	}
+	return safeText(v, limit)
 }
 
 func installDecision(script evidence, scriptFailed bool, checked *AppStatus) completion {

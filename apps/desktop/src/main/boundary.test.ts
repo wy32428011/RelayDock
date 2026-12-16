@@ -5,12 +5,50 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'vitest';
-import { MAX_FRAME, VERSION } from '@relaydock/protocol';
+import {
+  DB_MAX_CHUNK_BYTES,
+  MAX_FRAME,
+  VERSION,
+  coreMethods,
+  dbErrorCodes,
+  dialogDirectoryPurposes,
+  dialogPurposes,
+  dialogReadPurposes,
+  dialogWritePurposes,
+  electronMethods,
+  eventTopics,
+  mainProcessEventTopics,
+  menuActionIds,
+} from '@relaydock/protocol';
+import type { CoreMethods, MenuActionId } from '@relaydock/protocol';
+import { allowedEventTopics, allowedMethods, desktopMethods } from '../preload/channels';
+import { isTransferMethod } from './core';
+import {
+  MAX_PDF_HTML_BYTES,
+  MAX_PNG_BYTES,
+  MAX_SVG_BYTES,
+  PRINT_PDF_CSP,
+  buildPrintHtmlDocument,
+  decodeAndValidatePng,
+  isPrintRequestAllowed,
+  sanitizePrintHtml,
+  validateAndEncodeSvg,
+} from './diagram-export';
+import { buildSaveDialogOptions, isWritePurpose, openDialogOptions, saveDialogPresets } from './dialogs';
 import { BridgeError, coreFault } from './faults';
 import { parseMacPlistFilenames, parseUriList, parseUtf16PathBuffer } from './clipboard-files';
 import { FileGrants, redactExport } from './file-grants';
+import {
+  DbWindowActivityTracker,
+  cleanupOrphanDbActivities,
+  closeOrphanDbSessions,
+  computeQuitWarning,
+  hasOrphanDbActivities,
+} from './lifecycle';
+import type { CoreLifecycleClient } from './lifecycle';
+import { buildMenuTemplate } from './menu';
 import { corePaths, rendererRequestAllowed, userDataPath } from './paths';
-import { FrameReader, encodeRequest } from './protocol';
+import { FrameReader, decodeFrame, encodeRequest } from './protocol';
 import type { CoreFrame } from './protocol';
 import { isMethod, isSessionPermissionAllowed, validate } from './validation';
 
@@ -650,3 +688,2648 @@ test('fault mappings provide clear Simplified Chinese messages for terminal and 
   assert.ok(!unknownTerminal.message.includes('raw upstream stderr'));
   assert.notEqual(unknownTerminal.message, '操作未完成，请检查输入、连接和访问权限。');
 });
+
+test('preload whitelists cover all 189 coreMethods (129 db.*), 14 electronMethods, 28 eventTopics, and transferMethods', () => {
+  assert.equal(coreMethods.length, 189);
+  assert.equal(coreMethods.filter(method => method.startsWith('db.')).length, 129);
+  assert.equal(electronMethods.length, 14);
+  assert.equal(desktopMethods.length, 14);
+  assert.equal(allowedMethods.length, 203);
+  assert.equal(eventTopics.length, 28);
+  assert.equal(allowedEventTopics.length, 28);
+  assert.deepEqual([...desktopMethods], [...electronMethods]);
+  assert.deepEqual([...allowedEventTopics], [...eventTopics]);
+  assert.ok(desktopMethods.includes('notify.show'));
+  assert.ok(desktopMethods.includes('dialog.exportBinary'));
+  assert.ok(desktopMethods.includes('dialog.printPdf'));
+  assert.ok(allowedEventTopics.includes('menu.action'));
+  assert.ok(allowedEventTopics.includes('db.query.chunk'));
+  assert.ok(allowedEventTopics.includes('db.session.state'));
+  assert.ok(allowedEventTopics.includes('db.job.log'));
+  assert.ok(allowedEventTopics.includes('db.redis.pubsub.message'));
+  for (const phaseTopic of [
+    'db.diff.progress',
+    'db.diff.done',
+    'db.monitor.metrics',
+    'db.search.hit',
+    'db.search.done',
+    'db.automation.run',
+  ] as const) {
+    assert.ok(allowedEventTopics.includes(phaseTopic), `expected ${phaseTopic} in allowedEventTopics`);
+    assert.equal(
+      (mainProcessEventTopics as readonly string[]).includes(phaseTopic),
+      false,
+      `${phaseTopic} must not be in mainProcessEventTopics`,
+    );
+  }
+  for (const method of [...coreMethods, ...electronMethods]) {
+    assert.equal(isMethod(method), true, `expected ${method} to be whitelisted`);
+  }
+  assert.equal(isMethod('db.internal.raw'), false);
+
+  assert.equal(isTransferMethod('db.query.readCell'), true);
+  assert.equal(isTransferMethod('db.mongo.gridfs.upload'), true);
+  assert.equal(isTransferMethod('db.mongo.gridfs.download'), true);
+  assert.equal(isTransferMethod('db.sqlite.remoteSync'), true);
+  assert.equal(isTransferMethod('db.model.exportDictionary'), true);
+  assert.equal(isTransferMethod('db.model.reverseEngineer'), true);
+  assert.equal(isTransferMethod('db.bi.exportReport'), true);
+  assert.equal(isTransferMethod('db.automation.remoteDeployApply'), true);
+  assert.equal(isTransferMethod('db.mongo.find'), false);
+  assert.equal(isTransferMethod('db.model.list'), false);
+});
+
+test('protocol decodeFrame blocks Go core from spoofing mainProcessEventTopics and enforces seq >= 1', () => {
+  for (const topic of mainProcessEventTopics) {
+    const forged = Buffer.from(JSON.stringify({ v: VERSION, type: 'event', topic, data: { action: 'mode_database' } }));
+    assert.throws(() => decodeFrame(forged), code('BAD_FRAME'), `expected Go event topic ${topic} to be blocked`);
+  }
+  const zeroSeq = Buffer.from(JSON.stringify({ v: VERSION, type: 'event', topic: 'db.job.state', taskId: 'j1', seq: 0, data: {} }));
+  assert.throws(() => decodeFrame(zeroSeq), code('BAD_FRAME'));
+  const validDbEvents = [
+    { v: VERSION, type: 'event', topic: 'db.query.meta', sessionId: 's1', seq: 1, data: { executionId: 'e1' } },
+    { v: VERSION, type: 'event', topic: 'db.query.chunk', sessionId: 's1', seq: 2, data: { executionId: 'e1', rows: [] } },
+    { v: VERSION, type: 'event', topic: 'db.query.notice', sessionId: 's1', seq: 3, data: { message: 'ok' } },
+    { v: VERSION, type: 'event', topic: 'db.query.done', sessionId: 's1', seq: 4, data: { status: 'succeeded' } },
+    { v: VERSION, type: 'event', topic: 'db.session.state', sessionId: 's1', seq: 5, data: { state: 'connected' } },
+    { v: VERSION, type: 'event', topic: 'db.job.state', taskId: 'j1', seq: 1, data: { state: 'running' } },
+    { v: VERSION, type: 'event', topic: 'db.job.progress', taskId: 'j1', seq: 2, data: { percent: 50 } },
+    { v: VERSION, type: 'event', topic: 'db.job.log', taskId: 'j1', seq: 3, data: { text: 'done' } },
+    {
+      v: VERSION,
+      type: 'event',
+      topic: 'db.redis.pubsub.message',
+      sessionId: 's-redis',
+      seq: 1,
+      data: { subscriptionId: 'sub-1', channel: 'orders.events', payload: '{"ok":true}', receivedAt: '2026-12-15T10:02:00Z' },
+    },
+    {
+      v: VERSION,
+      type: 'event',
+      topic: 'db.diff.progress',
+      seq: 1,
+      data: { planId: 'diff-1', kind: 'schema', stage: 'comparing', percent: 50, message: 'comparing orders' },
+    },
+    {
+      v: VERSION,
+      type: 'event',
+      topic: 'db.diff.done',
+      seq: 2,
+      data: { planId: 'diff-1', kind: 'schema', status: 'succeeded', elapsedMs: 120 },
+    },
+    {
+      v: VERSION,
+      type: 'event',
+      topic: 'db.monitor.metrics',
+      sessionId: 'mon-sess-1',
+      seq: 1,
+      data: { subscriptionId: 'mon-sub-1', connectionId: 'conn-1', engine: 'mysql', collectedAt: '2026-12-16T01:00:00Z', connectionsActive: 8 },
+    },
+    {
+      v: VERSION,
+      type: 'event',
+      topic: 'db.search.hit',
+      seq: 1,
+      data: { searchId: 'search-1', connectionId: 'conn-1', connectionName: 'dev', engine: 'mysql', hitKind: 'object', objectName: 'orders', snippet: 'orders' },
+    },
+    {
+      v: VERSION,
+      type: 'event',
+      topic: 'db.search.done',
+      seq: 2,
+      data: { searchId: 'search-1', status: 'succeeded', totalHits: 1, scannedConnections: 1, scannedObjects: 10, elapsedMs: 42 },
+    },
+    {
+      v: VERSION,
+      type: 'event',
+      topic: 'db.automation.run',
+      taskId: 'auto-run-1',
+      seq: 1,
+      data: {
+        runId: 'auto-run-1',
+        batchId: 'auto-batch-1',
+        triggerType: 'manual',
+        state: 'succeeded',
+        currentStepIndex: 1,
+        totalSteps: 1,
+        stepResults: [{ stepId: 'step-1', kind: 'profile', state: 'succeeded', elapsedMs: 1200 }],
+        startedAt: '2026-12-16T02:10:00Z',
+        endedAt: '2026-12-16T02:10:02Z',
+      },
+    },
+  ];
+  for (const frame of validDbEvents) {
+    assert.deepEqual(decodeFrame(Buffer.from(JSON.stringify(frame))), frame);
+  }
+});
+
+test('all 35 dialog.pick purposes separate read, write, and directory semantics with Chinese presets', () => fixture(async root => {
+  assert.equal(dialogPurposes.length, 35);
+  assert.equal(dialogReadPurposes.length, 17);
+  assert.equal(dialogWritePurposes.length, 12);
+  assert.equal(dialogDirectoryPurposes.length, 6);
+
+  for (const purpose of dialogPurposes) {
+    assert.doesNotThrow(() => validate('dialog.pick', { purpose }), `expected dialog.pick purpose ${purpose} to pass`);
+  }
+  for (const purpose of dialogReadPurposes) {
+    assert.equal(isWritePurpose(purpose), false);
+    assert.ok(openDialogOptions[purpose].properties?.includes('openFile'), `expected openFile for ${purpose}`);
+    assert.ok(openDialogOptions[purpose].title && openDialogOptions[purpose].buttonLabel);
+  }
+  for (const purpose of dialogDirectoryPurposes) {
+    assert.equal(isWritePurpose(purpose), false);
+    assert.ok(openDialogOptions[purpose].properties?.includes('openDirectory'), `expected openDirectory for ${purpose}`);
+    assert.ok(openDialogOptions[purpose].title && openDialogOptions[purpose].buttonLabel);
+  }
+  for (const purpose of dialogWritePurposes) {
+    assert.equal(isWritePurpose(purpose), true);
+    const saveOpts = buildSaveDialogOptions(purpose);
+    assert.ok(saveOpts.title && saveOpts.buttonLabel && saveOpts.defaultPath);
+    const customOpts = buildSaveDialogOptions(purpose, 'custom-name.dat');
+    assert.equal(customOpts.defaultPath, 'custom-name.dat');
+  }
+
+  // dbModelExport covers ER models (.rdmodel/.json) and ER data dictionaries (.md/.html/.xlsx).
+  const modelExts = (saveDialogPresets.dbModelExport.filters ?? []).flatMap(filter => filter.extensions);
+  for (const ext of ['rdmodel', 'json', 'md', 'html', 'xlsx', '*']) {
+    assert.ok(modelExts.includes(ext), `expected dbModelExport filters to include .${ext}`);
+  }
+  // dbDiagramExport covers image/vector/PDF exports and BI offline HTML reports (.html).
+  const diagramExts = (saveDialogPresets.dbDiagramExport.filters ?? []).flatMap(filter => filter.extensions);
+  for (const ext of ['png', 'svg', 'pdf', 'html', '*']) {
+    assert.ok(diagramExts.includes(ext), `expected dbDiagramExport filters to include .${ext}`);
+  }
+
+  // Matching defaultName extensions promote the matching filter to index 0 (Windows Save Dialog safety).
+  assert.deepEqual(buildSaveDialogOptions('dbDiagramExport', 'report.html').filters?.[0]?.extensions, ['html']);
+  assert.deepEqual(buildSaveDialogOptions('dbDiagramExport', 'REPORT.HTML').filters?.[0]?.extensions, ['html']);
+  assert.deepEqual(buildSaveDialogOptions('dbDiagramExport', 'er.pdf').filters?.[0]?.extensions, ['pdf']);
+  assert.deepEqual(buildSaveDialogOptions('dbDiagramExport', 'er.svg').filters?.[0]?.extensions, ['svg']);
+  assert.deepEqual(buildSaveDialogOptions('dbDiagramExport', 'chart.png').filters?.[0]?.extensions, ['png']);
+  assert.deepEqual(buildSaveDialogOptions('dbDiagramExport', 'custom-name.dat').filters?.[0]?.extensions, ['png']);
+  assert.deepEqual(buildSaveDialogOptions('dbDiagramExport', 'noext').filters?.[0]?.extensions, ['png']);
+  assert.deepEqual(buildSaveDialogOptions('dbDiagramExport').filters?.[0]?.extensions, ['png']);
+
+  assert.deepEqual(buildSaveDialogOptions('dbModelExport', 'dict.md').filters?.[0]?.extensions, ['md']);
+  assert.deepEqual(buildSaveDialogOptions('dbModelExport', 'dict.html').filters?.[0]?.extensions, ['html']);
+  assert.deepEqual(buildSaveDialogOptions('dbModelExport', 'dict.xlsx').filters?.[0]?.extensions, ['xlsx']);
+  assert.deepEqual(buildSaveDialogOptions('dbModelExport', 'model.json').filters?.[0]?.extensions, ['json', 'rdmodel']);
+  assert.deepEqual(buildSaveDialogOptions('dbModelExport').filters?.[0]?.extensions, ['rdmodel', 'json']);
+  // Presets must remain unmutated after prioritization.
+  assert.deepEqual(saveDialogPresets.dbModelExport.filters?.[0]?.extensions, ['rdmodel', 'json']);
+  assert.deepEqual(saveDialogPresets.dbDiagramExport.filters?.[0]?.extensions, ['png']);
+  // Multi-segment & multi-filter presets also prioritize exact extensions accurately.
+  assert.deepEqual(buildSaveDialogOptions('dbDataExport', 'export.xlsx').filters?.[0]?.extensions, ['xlsx']);
+  assert.equal(buildSaveDialogOptions('imageExport', 'app-1.0.tar').filters?.[0]?.extensions[0], 'tar');
+  assert.equal(buildSaveDialogOptions('imageExport', 'app-1.0.tar.gz').filters?.[0]?.extensions[0], 'tar.gz');
+
+  const existingFile = join(root, 'sample.sqlite');
+  const newFile = join(root, 'new-db.sqlite');
+  const dir = join(root, 'backups');
+  await writeFile(existingFile, 'sqlite-placeholder');
+  await mkdir(dir);
+
+  const scope = {};
+  const grants = new FileGrants(() => 0);
+  // Read purpose requires existing regular file.
+  await grants.issue(scope, 'dbSqliteOpen', existingFile);
+  await assert.rejects(grants.issue(scope, 'dbSqliteOpen', newFile), code('LOCAL_PATH_CHANGED'));
+  await assert.rejects(grants.issue(scope, 'dbSqliteOpen', dir), code('LOCAL_PATH_CHANGED'));
+  // Write purpose permits non-existent file but rejects existing directory.
+  await grants.issue(scope, 'dbSqliteCreate', newFile);
+  await grants.issue(scope, 'dbSqliteCreate', existingFile);
+  await assert.rejects(grants.issue(scope, 'dbSqliteCreate', dir), code('LOCAL_PATH_CHANGED'));
+  // Directory purpose requires existing directory and rejects regular file.
+  await grants.issue(scope, 'dbBackupDir', dir);
+  await assert.rejects(grants.issue(scope, 'dbBackupDir', existingFile), code('LOCAL_PATH_CHANGED'));
+}));
+
+test('FileGrants translates all DB file token fields with strict purpose checks and atomic consumption', () => fixture(async root => {
+  const sqliteFile = join(root, 'app.sqlite');
+  const sshKeyFile = join(root, 'jump.pem');
+  const caFile = join(root, 'ca.pem');
+  const certFile = join(root, 'client.crt');
+  const tlsKeyFile = join(root, 'client.key');
+  const blobInFile = join(root, 'photo.png');
+  const blobOutFile = join(root, 'exported.bin');
+  const sqlInFile = join(root, 'init.sql');
+  const sqlOutFile = join(root, 'dump.sql');
+  const dataInFile = join(root, 'rows.csv');
+  const dataOutFile = join(root, 'rows-out.csv');
+  const backupOutFile = join(root, 'backup.rdbak');
+  const restoreInFile = join(root, 'restore.rdbak');
+  const backupDir = join(root, 'backup-dir');
+
+  await Promise.all([
+    writeFile(sqliteFile, 'sqlite'),
+    writeFile(sshKeyFile, 'ssh-key'),
+    writeFile(caFile, 'ca'),
+    writeFile(certFile, 'cert'),
+    writeFile(tlsKeyFile, 'tls-key'),
+    writeFile(blobInFile, 'png-bytes'),
+    writeFile(sqlInFile, 'SELECT 1;'),
+    writeFile(dataInFile, 'a,b\n1,2\n'),
+    writeFile(restoreInFile, 'backup-bytes'),
+    mkdir(backupDir),
+  ]);
+
+  const scope = {};
+  const grants = new FileGrants(() => 0);
+  const gSqlite = await grants.issue(scope, 'dbSqliteOpen', sqliteFile);
+  const gSshKey = await grants.issue(scope, 'key', sshKeyFile);
+  const gCa = await grants.issue(scope, 'dbTlsCa', caFile);
+  const gCert = await grants.issue(scope, 'dbTlsCert', certFile);
+  const gTlsKey = await grants.issue(scope, 'dbTlsKey', tlsKeyFile);
+  const gBlobIn = await grants.issue(scope, 'dbBlobImport', blobInFile);
+  const gBlobOut = await grants.issue(scope, 'dbBlobExport', blobOutFile);
+  const gSqlIn = await grants.issue(scope, 'dbSqlOpen', sqlInFile);
+  const gSqlOut = await grants.issue(scope, 'dbSqlSave', sqlOutFile);
+  const gDataIn = await grants.issue(scope, 'dbDataImport', dataInFile);
+  const gDataOut = await grants.issue(scope, 'dbDataExport', dataOutFile);
+  const gBackupOut = await grants.issue(scope, 'dbBackupSave', backupOutFile);
+  const gRestoreIn = await grants.issue(scope, 'dbRestoreFile', restoreInFile);
+  const gBackupDir = await grants.issue(scope, 'dbBackupDir', backupDir);
+
+  // 1. db.connection.probe does not consume tokens; db.connection.save consumes atomically.
+  const connPayload = {
+    connection: {
+      name: 'SQLite + TLS + SSH',
+      engine: 'sqlite',
+      transportMode: 'standalone_ssh',
+      fileToken: gSqlite.token,
+      sshTunnel: { address: 'jump.local', port: 22, username: 'ops', auth: 'key', keyToken: gSshKey.token },
+      tlsMode: 'verify-full',
+      tls: { mode: 'verify-full', caToken: gCa.token, certToken: gCert.token, keyToken: gTlsKey.token },
+    },
+  };
+  const probed = await grants.translate('db.connection.probe', connPayload, scope);
+  assert.deepEqual(probed, {
+    connection: {
+      name: 'SQLite + TLS + SSH',
+      engine: 'sqlite',
+      transportMode: 'standalone_ssh',
+      fileToken: sqliteFile,
+      sshTunnel: { address: 'jump.local', port: 22, username: 'ops', auth: 'key', keyToken: sshKeyFile },
+      tlsMode: 'verify-full',
+      tls: { mode: 'verify-full', caToken: caFile, certToken: certFile, keyToken: tlsKeyFile },
+    },
+  });
+  // Wrong purpose on one nested TLS token must reject without consuming valid earlier tokens.
+  await assert.rejects(
+    grants.translate('db.connection.save', {
+      connection: {
+        ...connPayload.connection,
+        tls: { mode: 'verify-full', caToken: gCa.token, certToken: gCert.token, keyToken: gCa.token },
+      },
+    }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  // Reject fileToken for non-sqlite engine and sshTunnel.keyToken for password auth.
+  await assert.rejects(
+    grants.translate('db.connection.probe', {
+      connection: { name: 'Bad', engine: 'mysql', transportMode: 'direct', fileToken: gSqlite.token },
+    }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  await assert.rejects(
+    grants.translate('db.connection.probe', {
+      connection: {
+        name: 'BadSSH',
+        engine: 'mysql',
+        transportMode: 'standalone_ssh',
+        sshTunnel: { address: 'jump.local', port: 22, username: 'ops', auth: 'password', keyToken: gSshKey.token },
+      },
+    }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  // Valid save consumes all 5 tokens cleanly.
+  const saved = await grants.translate('db.connection.save', connPayload, scope);
+  assert.deepEqual(saved, probed);
+  await assert.rejects(grants.translate('db.connection.save', connPayload, scope), code('DIALOG_TOKEN_INVALID'));
+
+  // 2. db.query.readCell exportToken
+  await assert.rejects(
+    grants.translate('db.query.readCell', { cellId: 'c1', exportToken: gBlobIn.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.query.readCell', { cellId: 'c1', exportToken: gBlobOut.token }, scope),
+    { cellId: 'c1', exportToken: blobOutFile },
+  );
+  await assert.rejects(
+    grants.translate('db.query.readCell', { cellId: 'c1', exportToken: gBlobOut.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 3. db.data.applyChanges blobTokens (previewOnly=true keeps token; commit consumes atomically)
+  const changeParams = {
+    sessionId: 's1',
+    table: 'files',
+    changes: [
+      { op: 'insert', values: { name: 'a' }, blobTokens: { content: gBlobIn.token } },
+      { op: 'update', key: { id: 2 }, blobTokens: { content: gBlobIn.token } },
+    ],
+    previewOnly: true,
+  };
+  assert.deepEqual(await grants.translate('db.data.applyChanges', changeParams, scope), {
+    ...changeParams,
+    changes: [
+      { op: 'insert', values: { name: 'a' }, blobTokens: { content: blobInFile } },
+      { op: 'update', key: { id: 2 }, blobTokens: { content: blobInFile } },
+    ],
+  });
+  const committedChanges = await grants.translate('db.data.applyChanges', { ...changeParams, previewOnly: false }, scope);
+  assert.equal((committedChanges.changes as { blobTokens: Record<string, string> }[])[0].blobTokens.content, blobInFile);
+  await assert.rejects(
+    grants.translate('db.data.applyChanges', { ...changeParams, previewOnly: false }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 4. db.job.validate (non-consuming) and db.job.start (consuming)
+  assert.deepEqual(
+    await grants.translate('db.job.validate', { kind: 'import', requestKey: 'k1', sourceToken: gDataIn.token }, scope),
+    { kind: 'import', requestKey: 'k1', sourceToken: dataInFile },
+  );
+  assert.deepEqual(
+    await grants.translate('db.job.start', { kind: 'import', requestKey: 'k1', sourceToken: gDataIn.token }, scope),
+    { kind: 'import', requestKey: 'k1', sourceToken: dataInFile },
+  );
+  await assert.rejects(
+    grants.translate('db.job.start', { kind: 'import', requestKey: 'k2', sourceToken: gDataIn.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  // Disallowed token slots per job kind
+  await assert.rejects(
+    grants.translate('db.job.validate', { kind: 'export', requestKey: 'k3', sourceToken: gSqlIn.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  await assert.rejects(
+    grants.translate('db.job.validate', { kind: 'restore', requestKey: 'k4', sourceToken: gRestoreIn.token, outputToken: gSqlOut.token, mode: 'execute' }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  // Restore with mode='extract_sql' allows both sourceToken and outputToken and consumes both on start.
+  assert.deepEqual(
+    await grants.translate('db.job.validate', { kind: 'restore', requestKey: 'k5', sourceToken: gRestoreIn.token, outputToken: gSqlOut.token, mode: 'extract_sql' }, scope),
+    { kind: 'restore', requestKey: 'k5', sourceToken: restoreInFile, outputToken: sqlOutFile, mode: 'extract_sql' },
+  );
+  assert.deepEqual(
+    await grants.translate('db.job.start', { kind: 'restore', requestKey: 'k5', sourceToken: gRestoreIn.token, outputToken: gSqlOut.token, mode: 'extract_sql' }, scope),
+    { kind: 'restore', requestKey: 'k5', sourceToken: restoreInFile, outputToken: sqlOutFile, mode: 'extract_sql' },
+  );
+  await assert.rejects(
+    grants.translate('db.job.start', { kind: 'restore', requestKey: 'k6', sourceToken: gRestoreIn.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.job.start', { kind: 'export', requestKey: 'k7', outputToken: gDataOut.token }, scope),
+    { kind: 'export', requestKey: 'k7', outputToken: dataOutFile },
+  );
+  assert.deepEqual(
+    await grants.translate('db.job.start', { kind: 'run_sql_file', requestKey: 'k8', sourceToken: gSqlIn.token }, scope),
+    { kind: 'run_sql_file', requestKey: 'k8', sourceToken: sqlInFile },
+  );
+  assert.deepEqual(
+    await grants.translate('db.job.start', { kind: 'backup', requestKey: 'k9', outputToken: gBackupOut.token }, scope),
+    { kind: 'backup', requestKey: 'k9', outputToken: backupOutFile },
+  );
+  assert.deepEqual(
+    await grants.translate('db.job.validate', { kind: 'backup', requestKey: 'k10', outputToken: gBackupDir.token }, scope),
+    { kind: 'backup', requestKey: 'k10', outputToken: backupDir },
+  );
+
+  // Restore with restoreOptions.mode='extract_sql' (without top-level mode) allows outputToken; conflicting modes reject.
+  const gRestoreIn2 = await grants.issue(scope, 'dbRestoreFile', restoreInFile);
+  const gSqlOut2 = await grants.issue(scope, 'dbSqlSave', join(root, 'extracted.sql'));
+  await assert.rejects(
+    grants.translate('db.job.validate', {
+      kind: 'restore',
+      requestKey: 'k11-conflict',
+      sourceToken: gRestoreIn2.token,
+      outputToken: gSqlOut2.token,
+      mode: 'execute',
+      restoreOptions: { mode: 'extract_sql' },
+    }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.job.validate', {
+      kind: 'restore',
+      requestKey: 'k11-ok',
+      sourceToken: gRestoreIn2.token,
+      outputToken: gSqlOut2.token,
+      restoreOptions: { mode: 'extract_sql' },
+    }, scope),
+    {
+      kind: 'restore',
+      requestKey: 'k11-ok',
+      sourceToken: restoreInFile,
+      outputToken: join(root, 'extracted.sql'),
+      restoreOptions: { mode: 'extract_sql' },
+    },
+  );
+
+  // 5. Phase 2: db.import.inspectFile does NOT consume dbDataImport token so db.job.validate/start(import) can reuse it.
+  const gImportInspect = await grants.issue(scope, 'dbDataImport', dataInFile);
+  const gWrongInspect = await grants.issue(scope, 'dbBlobImport', blobInFile);
+  await assert.rejects(
+    grants.translate('db.import.inspectFile', { fileToken: gWrongInspect.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.import.inspectFile', { fileToken: gImportInspect.token, format: 'csv', hasHeader: true }, scope),
+    { fileToken: dataInFile, format: 'csv', hasHeader: true },
+  );
+  // Second inspect call + db.job.validate + db.job.start(import) all succeed; start consumes token.
+  assert.deepEqual(
+    await grants.translate('db.import.inspectFile', { fileToken: gImportInspect.token, format: 'csv', maxPreviewRows: 50 }, scope),
+    { fileToken: dataInFile, format: 'csv', maxPreviewRows: 50 },
+  );
+  assert.deepEqual(
+    await grants.translate('db.job.validate', { kind: 'import', requestKey: 'imp-1', sourceToken: gImportInspect.token }, scope),
+    { kind: 'import', requestKey: 'imp-1', sourceToken: dataInFile },
+  );
+  assert.deepEqual(
+    await grants.translate('db.job.start', { kind: 'import', requestKey: 'imp-1', sourceToken: gImportInspect.token }, scope),
+    { kind: 'import', requestKey: 'imp-1', sourceToken: dataInFile },
+  );
+  await assert.rejects(
+    grants.translate('db.import.inspectFile', { fileToken: gImportInspect.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 6. Phase 2: db.mongo.gridfs.upload consumes dbBlobImport or dbDataImport single-use; rejects unrelated purposes.
+  const gGridUploadBlob = await grants.issue(scope, 'dbBlobImport', blobInFile);
+  const gGridUploadData = await grants.issue(scope, 'dbDataImport', dataInFile);
+  const gGridWrongIn = await grants.issue(scope, 'dbSqlOpen', sqlInFile);
+  await assert.rejects(
+    grants.translate('db.mongo.gridfs.upload', {
+      sessionId: 's-m', database: 'app', filename: 'bad.sql', fileToken: gGridWrongIn.token,
+    }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.mongo.gridfs.upload', {
+      sessionId: 's-m', database: 'app', filename: 'photo.png', fileToken: gGridUploadBlob.token,
+    }, scope),
+    { sessionId: 's-m', database: 'app', filename: 'photo.png', fileToken: blobInFile },
+  );
+  await assert.rejects(
+    grants.translate('db.mongo.gridfs.upload', {
+      sessionId: 's-m', database: 'app', filename: 'photo.png', fileToken: gGridUploadBlob.token,
+    }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.mongo.gridfs.upload', {
+      sessionId: 's-m', database: 'app', filename: 'rows.csv', fileToken: gGridUploadData.token,
+    }, scope),
+    { sessionId: 's-m', database: 'app', filename: 'rows.csv', fileToken: dataInFile },
+  );
+  await assert.rejects(
+    grants.translate('db.mongo.gridfs.upload', {
+      sessionId: 's-m', database: 'app', filename: 'rows.csv', fileToken: gGridUploadData.token,
+    }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 7. Phase 2: db.mongo.gridfs.download consumes dbBlobExport or dbDataExport single-use; rejects unrelated purposes.
+  const gridOutBlob = join(root, 'gridfs-blob.bin');
+  const gridOutData = join(root, 'gridfs-data.json');
+  const gGridDownBlob = await grants.issue(scope, 'dbBlobExport', gridOutBlob);
+  const gGridDownData = await grants.issue(scope, 'dbDataExport', gridOutData);
+  const gGridWrongOut = await grants.issue(scope, 'dbSqlSave', join(root, 'wrong.sql'));
+  await assert.rejects(
+    grants.translate('db.mongo.gridfs.download', {
+      sessionId: 's-m', database: 'app', fileId: 'f1', outputToken: gGridWrongOut.token,
+    }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.mongo.gridfs.download', {
+      sessionId: 's-m', database: 'app', fileId: 'f1', outputToken: gGridDownBlob.token,
+    }, scope),
+    { sessionId: 's-m', database: 'app', fileId: 'f1', outputToken: gridOutBlob },
+  );
+  await assert.rejects(
+    grants.translate('db.mongo.gridfs.download', {
+      sessionId: 's-m', database: 'app', fileId: 'f1', outputToken: gGridDownBlob.token,
+    }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.mongo.gridfs.download', {
+      sessionId: 's-m', database: 'app', fileId: 'f2', outputToken: gGridDownData.token,
+    }, scope),
+    { sessionId: 's-m', database: 'app', fileId: 'f2', outputToken: gridOutData },
+  );
+  await assert.rejects(
+    grants.translate('db.mongo.gridfs.download', {
+      sessionId: 's-m', database: 'app', fileId: 'f2', outputToken: gGridDownData.token,
+    }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 8. Phase 3: transfer / schema_sync / data_sync / data_gen require toSqlFile===true for outputToken (dbSqlSave),
+  //    and data_gen optionally accepts sourceToken (dbDataImport) with atomic validate/start consumption.
+  const phase3ToSqlJobs = [
+    ['transfer', 'transferOptions', { tables: ['orders'], includeStructure: true, includeData: true }],
+    ['schema_sync', 'schemaSyncOptions', { planId: 'plan-s1', itemIds: ['item-1'] }],
+    ['data_sync', 'dataSyncOptions', { planId: 'plan-d1', tables: [{ table: 'orders', applyInserts: true, applyUpdates: true, applyDeletes: false }] }],
+  ] as const;
+  for (const [jobKind, optKey, baseOpts] of phase3ToSqlJobs) {
+    const outFile = join(root, `${jobKind}.sql`);
+    const gOutSql = await grants.issue(scope, 'dbSqlSave', outFile);
+    const gWrongOut = await grants.issue(scope, 'dbDataExport', join(root, `${jobKind}.csv`));
+    const gDisallowedSrc = await grants.issue(scope, 'dbDataImport', dataInFile);
+
+    // Reject outputToken when toSqlFile is missing or false, or conflicts with generic options.toSqlFile.
+    await assert.rejects(
+      grants.translate('db.job.validate', { kind: jobKind, requestKey: `p3-${jobKind}-no-flag`, outputToken: gOutSql.token, [optKey]: baseOpts }, scope),
+      code('DIALOG_TOKEN_INVALID'),
+    );
+    await assert.rejects(
+      grants.translate('db.job.validate', { kind: jobKind, requestKey: `p3-${jobKind}-false`, outputToken: gOutSql.token, [optKey]: { ...baseOpts, toSqlFile: false } }, scope),
+      code('DIALOG_TOKEN_INVALID'),
+    );
+    await assert.rejects(
+      grants.translate('db.job.validate', { kind: jobKind, requestKey: `p3-${jobKind}-conflict`, outputToken: gOutSql.token, [optKey]: { ...baseOpts, toSqlFile: true }, options: { toSqlFile: false } }, scope),
+      code('DIALOG_TOKEN_INVALID'),
+    );
+    // Reject wrong output purpose and disallowed sourceToken.
+    await assert.rejects(
+      grants.translate('db.job.validate', { kind: jobKind, requestKey: `p3-${jobKind}-bad-purpose`, outputToken: gWrongOut.token, [optKey]: { ...baseOpts, toSqlFile: true } }, scope),
+      code('DIALOG_TOKEN_INVALID'),
+    );
+    await assert.rejects(
+      grants.translate('db.job.validate', { kind: jobKind, requestKey: `p3-${jobKind}-bad-src`, sourceToken: gDisallowedSrc.token, [optKey]: baseOpts }, scope),
+      code('DIALOG_TOKEN_INVALID'),
+    );
+    // Valid validate preserves token; start consumes atomically.
+    const validPayload = { kind: jobKind, requestKey: `p3-${jobKind}-ok`, outputToken: gOutSql.token, [optKey]: { ...baseOpts, toSqlFile: true } };
+    assert.deepEqual(
+      await grants.translate('db.job.validate', validPayload, scope),
+      { ...validPayload, outputToken: outFile },
+    );
+    assert.deepEqual(
+      await grants.translate('db.job.start', validPayload, scope),
+      { ...validPayload, outputToken: outFile },
+    );
+    await assert.rejects(
+      grants.translate('db.job.start', validPayload, scope),
+      code('DIALOG_TOKEN_INVALID'),
+    );
+  }
+
+  // data_gen: supports optional sourceToken (dbDataImport) + outputToken (dbSqlSave when toSqlFile===true) with atomic consumption.
+  const dataGenSqlFile = join(root, 'datagen.sql');
+  const gGenSrc = await grants.issue(scope, 'dbDataImport', dataInFile);
+  const gGenOut = await grants.issue(scope, 'dbSqlSave', dataGenSqlFile);
+  const gGenWrongSrc = await grants.issue(scope, 'dbSqlOpen', sqlInFile);
+  const genBase = { tables: [{ table: 'customers', rowCount: 10, columns: [{ column: 'id', generator: 'sequence' }] }] };
+
+  await assert.rejects(
+    grants.translate('db.job.validate', { kind: 'data_gen', requestKey: 'p3-gen-bad-src', sourceToken: gGenWrongSrc.token, dataGenOptions: genBase }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  // Failing outputToken (toSqlFile missing) must NOT consume the valid sourceToken.
+  await assert.rejects(
+    grants.translate('db.job.start', { kind: 'data_gen', requestKey: 'p3-gen-no-tosql', sourceToken: gGenSrc.token, outputToken: gGenOut.token, dataGenOptions: genBase }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  const genBothPayload = {
+    kind: 'data_gen',
+    requestKey: 'p3-gen-both',
+    sourceToken: gGenSrc.token,
+    outputToken: gGenOut.token,
+    dataGenOptions: { ...genBase, toSqlFile: true },
+  };
+  assert.deepEqual(
+    await grants.translate('db.job.validate', genBothPayload, scope),
+    { ...genBothPayload, sourceToken: dataInFile, outputToken: dataGenSqlFile },
+  );
+  assert.deepEqual(
+    await grants.translate('db.job.start', genBothPayload, scope),
+    { ...genBothPayload, sourceToken: dataInFile, outputToken: dataGenSqlFile },
+  );
+  // Both tokens consumed on start.
+  await assert.rejects(
+    grants.translate('db.job.validate', { kind: 'data_gen', requestKey: 'p3-gen-reused-src', sourceToken: gGenSrc.token, dataGenOptions: genBase }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  await assert.rejects(
+    grants.translate('db.job.validate', { kind: 'data_gen', requestKey: 'p3-gen-reused-out', outputToken: gGenOut.token, dataGenOptions: { ...genBase, toSqlFile: true } }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 9. Phase 4: db.model.reverseFromSql, db.model.forwardDDL, db.model.exportDictionary,
+  //    db.bi.datasource.query (non-consuming local_file only), db.bi.exportReport.
+  const modelSqlFile = join(root, 'schema.rdmodel');
+  const modelDdlOut = join(root, 'forward.sql');
+  const dictModelOut = join(root, 'dict-model.md');
+  const dictDataOut = join(root, 'dict-data.xlsx');
+  const dictDiagramOut = join(root, 'dict-diagram.html');
+  const reportDiagramOut = join(root, 'report-diagram.html');
+  const reportDataOut = join(root, 'report-data.html');
+  await writeFile(modelSqlFile, 'CREATE TABLE orders (id BIGINT PRIMARY KEY);');
+
+  // 9a. db.model.reverseFromSql: optional fileToken accepts dbModelImport or dbSqlOpen (single-use)
+  assert.deepEqual(
+    await grants.translate('db.model.reverseFromSql', { name: 'Inline', targetEngine: 'mysql', sqlText: 'CREATE TABLE t (id INT);' }, scope),
+    { name: 'Inline', targetEngine: 'mysql', sqlText: 'CREATE TABLE t (id INT);' },
+  );
+  const gModelIn = await grants.issue(scope, 'dbModelImport', modelSqlFile);
+  const gModelSqlIn = await grants.issue(scope, 'dbSqlOpen', sqlInFile);
+  const gWrongModelIn = await grants.issue(scope, 'dbDataImport', dataInFile);
+  await assert.rejects(
+    grants.translate('db.model.reverseFromSql', { name: 'Bad', targetEngine: 'mysql', fileToken: gWrongModelIn.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.model.reverseFromSql', { name: 'FromModel', targetEngine: 'mysql', fileToken: gModelIn.token }, scope),
+    { name: 'FromModel', targetEngine: 'mysql', fileToken: modelSqlFile },
+  );
+  await assert.rejects(
+    grants.translate('db.model.reverseFromSql', { name: 'Reused', targetEngine: 'mysql', fileToken: gModelIn.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.model.reverseFromSql', { name: 'FromSql', targetEngine: 'postgresql', fileToken: gModelSqlIn.token }, scope),
+    { name: 'FromSql', targetEngine: 'postgresql', fileToken: sqlInFile },
+  );
+  await assert.rejects(
+    grants.translate('db.model.reverseFromSql', { name: 'ReusedSql', targetEngine: 'postgresql', fileToken: gModelSqlIn.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 9b. db.model.forwardDDL: optional outputToken accepts dbSqlSave (single-use)
+  assert.deepEqual(
+    await grants.translate('db.model.forwardDDL', { modelId: 'm-1', targetEngine: 'mysql' }, scope),
+    { modelId: 'm-1', targetEngine: 'mysql' },
+  );
+  const gFwdSql = await grants.issue(scope, 'dbSqlSave', modelDdlOut);
+  const gFwdWrong = await grants.issue(scope, 'dbDataExport', join(root, 'wrong-ddl.csv'));
+  await assert.rejects(
+    grants.translate('db.model.forwardDDL', { modelId: 'm-1', outputToken: gFwdWrong.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.model.forwardDDL', { modelId: 'm-1', outputToken: gFwdSql.token }, scope),
+    { modelId: 'm-1', outputToken: modelDdlOut },
+  );
+  await assert.rejects(
+    grants.translate('db.model.forwardDDL', { modelId: 'm-1', outputToken: gFwdSql.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 9c. db.model.exportDictionary: outputToken accepts dbModelExport / dbDataExport / dbDiagramExport (single-use)
+  const gDictModel = await grants.issue(scope, 'dbModelExport', dictModelOut);
+  const gDictData = await grants.issue(scope, 'dbDataExport', dictDataOut);
+  const gDictDiagram = await grants.issue(scope, 'dbDiagramExport', dictDiagramOut);
+  const gDictWrong = await grants.issue(scope, 'dbSqlSave', join(root, 'dict-wrong.sql'));
+  await assert.rejects(
+    grants.translate('db.model.exportDictionary', { modelId: 'm-1', format: 'markdown', outputToken: gDictWrong.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  for (const [grantItem, expectedPath, fmt] of [
+    [gDictModel, dictModelOut, 'markdown'],
+    [gDictData, dictDataOut, 'xlsx'],
+    [gDictDiagram, dictDiagramOut, 'html'],
+  ] as const) {
+    assert.deepEqual(
+      await grants.translate('db.model.exportDictionary', { modelId: 'm-1', format: fmt, outputToken: grantItem.token }, scope),
+      { modelId: 'm-1', format: fmt, outputToken: expectedPath },
+    );
+    await assert.rejects(
+      grants.translate('db.model.exportDictionary', { modelId: 'm-1', format: fmt, outputToken: grantItem.token }, scope),
+      code('DIALOG_TOKEN_INVALID'),
+    );
+  }
+
+  // 9d. db.bi.datasource.query: fileToken ONLY when sourceType === 'local_file', accepts dbDataImport WITHOUT consuming (reusable for chart refresh)
+  const gBiFile = await grants.issue(scope, 'dbDataImport', dataInFile);
+  const gBiWrong = await grants.issue(scope, 'dbSqlOpen', sqlInFile);
+  await assert.rejects(
+    grants.translate('db.bi.datasource.query', { sourceType: 'db_query', connectionId: 'c1', sql: 'SELECT 1', fileToken: gBiFile.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  await assert.rejects(
+    grants.translate('db.bi.datasource.query', { sourceType: 'db_table', connectionId: 'c1', table: 'orders', fileToken: gBiFile.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  await assert.rejects(
+    grants.translate('db.bi.datasource.query', { sourceType: 'local_file', fileToken: gBiWrong.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  // Repeated BI refreshes keep working without consuming the dbDataImport grant.
+  for (let refresh = 0; refresh < 3; refresh++) {
+    assert.deepEqual(
+      await grants.translate('db.bi.datasource.query', { sourceType: 'local_file', fileToken: gBiFile.token, limit: 100 }, scope),
+      { sourceType: 'local_file', fileToken: dataInFile, limit: 100 },
+    );
+  }
+  assert.deepEqual(
+    await grants.translate('db.bi.datasource.query', { sourceType: 'db_query', connectionId: 'c1', sql: 'SELECT 1' }, scope),
+    { sourceType: 'db_query', connectionId: 'c1', sql: 'SELECT 1' },
+  );
+
+  // 9e. db.bi.exportReport: outputToken accepts dbDiagramExport or dbDataExport (single-use)
+  const gReportDiagram = await grants.issue(scope, 'dbDiagramExport', reportDiagramOut);
+  const gReportData = await grants.issue(scope, 'dbDataExport', reportDataOut);
+  const gReportWrong = await grants.issue(scope, 'dbModelExport', join(root, 'wrong-report.rdmodel'));
+  await assert.rejects(
+    grants.translate('db.bi.exportReport', {
+      title: '销售周报', format: 'html', sections: [{ title: '总览' }], outputToken: gReportWrong.token,
+    }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  for (const [grantItem, expectedPath] of [
+    [gReportDiagram, reportDiagramOut],
+    [gReportData, reportDataOut],
+  ] as const) {
+    assert.deepEqual(
+      await grants.translate('db.bi.exportReport', {
+        title: '销售周报', format: 'html', sections: [{ title: '总览' }], outputToken: grantItem.token,
+      }, scope),
+      { title: '销售周报', format: 'html', sections: [{ title: '总览' }], outputToken: expectedPath },
+    );
+    await assert.rejects(
+      grants.translate('db.bi.exportReport', {
+        title: '销售周报', format: 'html', sections: [{ title: '总览' }], outputToken: grantItem.token,
+      }, scope),
+      code('DIALOG_TOKEN_INVALID'),
+    );
+  }
+}));
+
+test('notify.show, dialog binary/PDF exports, and all 129 db.* methods enforce strict runtime parameter validation', () => {
+  const validToken = 'a'.repeat(43);
+
+  // notify.show
+  assert.doesNotThrow(() => validate('notify.show', { title: '数据库备份完成', body: '已导出 12 张表\n耗时 3.2s' }));
+  assert.doesNotThrow(() => validate('notify.show', { title: '任务完成', body: '' }));
+  assert.throws(() => validate('notify.show', { title: '   ', body: 'ok' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('notify.show', { title: 'a'.repeat(201), body: 'ok' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('notify.show', { title: 'bad\ntitle', body: 'ok' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('notify.show', { title: 'ok', body: 'b'.repeat(1001) }), code('BAD_PARAMS'));
+  assert.throws(() => validate('notify.show', { title: 'ok', body: 'bad\x1b[31m' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('notify.show', { title: 'ok', body: 'ok', icon: '/etc/passwd' }), code('BAD_PARAMS'));
+
+  // Positive coverage of all 129 db.* methods (59 Phase 1 + 21 Phase 2 + 17 Phase 3 + 32 Phase 4)
+  const validDbCalls: { [K in Extract<keyof CoreMethods, `db.${string}`>]: CoreMethods[K][0] } = {
+    'db.group.list': {},
+    'db.group.save': { name: '生产环境', color: '#e5484d', sortOrder: 1 },
+    'db.group.delete': { id: 'grp-1' },
+    'db.connection.list': { groupId: 'grp-1', engine: 'mysql', sshHostId: 'host-1' },
+    'db.connection.probe': {
+      connection: {
+        name: '生产 MySQL',
+        engine: 'mysql',
+        transportMode: 'relaydock_host',
+        host: '127.0.0.1',
+        port: 3306,
+        sshHostId: 'host-1',
+        tlsMode: 'preferred',
+        options: {
+          mysql: { charset: 'utf8mb4', connectTimeoutSeconds: 10 },
+          sqlite: { remoteSyncMode: 'auto_pull', syncRemoteWal: true },
+          mssql: { schema: 'dbo', packetSize: 4096, multiSubnetFailover: true },
+          oracle: { schema: 'HR', prefetchRows: 500 },
+          mongodb: { readPreference: 'secondaryPreferred', maxPoolSize: 32, retryWrites: true },
+          useGlobalProxy: false,
+        },
+      },
+    },
+    'db.connection.save': { probeId: 'probe-1' },
+    'db.connection.delete': { id: 'conn-1' },
+    'db.connection.parseUri': { uri: 'mysql://root@127.0.0.1:3306/app', engineHint: 'mysql' },
+    'db.connection.fromHostApp': { hostId: 'host-1', appId: 'mysql', port: 3306 },
+    'db.connection.discoverHost': { hostId: 'host-1', includeDocker: true },
+    'db.session.open': { connectionId: 'conn-1', databaseName: 'app', readOnly: true, purpose: 'query' },
+    'db.session.close': { sessionId: 'sess-1', forceRollback: true },
+    'db.session.list': { connectionId: 'conn-1', inTransactionOnly: true },
+    'db.session.useDatabase': { sessionId: 'sess-1', databaseName: 'app', schemaName: 'public' },
+    'db.session.txBegin': { sessionId: 'sess-1', readOnly: false, isolationLevel: 'REPEATABLE READ' },
+    'db.session.txCommit': { sessionId: 'sess-1' },
+    'db.session.txRollback': { sessionId: 'sess-1', savepoint: 'sp1' },
+    'db.session.txSavepoint': { sessionId: 'sess-1', action: 'create', name: 'sp1' },
+    'db.meta.listObjects': { connectionId: 'conn-1', database: 'app', kind: 'table', limit: 100, offset: 0 },
+    'db.meta.inspectObject': { connectionId: 'conn-1', database: 'app', kind: 'table', name: 'orders' },
+    'db.meta.getDDL': { connectionId: 'conn-1', database: 'app', kind: 'table', name: 'orders' },
+    'db.meta.previewDDL': {
+      connectionId: 'conn-1',
+      spec: {
+        action: 'create_table',
+        database: 'app',
+        ifNotExists: true,
+        storageEngine: 'InnoDB',
+        autoIncrement: 1000,
+        comment: '订单表',
+        table: {
+          name: 'orders',
+          kind: 'table',
+          columns: [{
+            name: 'id',
+            previousName: 'order_id',
+            type: 'BIGINT',
+            nullable: false,
+            primaryKey: true,
+            autoIncrement: true,
+            unique: true,
+            unsigned: true,
+            zerofill: false,
+            defaultValue: 'CURRENT_TIMESTAMP',
+            defaultIsExpr: true,
+            onUpdate: 'CURRENT_TIMESTAMP',
+            afterColumn: 'tenant_id',
+          }],
+          primaryKey: ['id'],
+          indexes: [{
+            name: 'idx_id',
+            columns: ['id'],
+            unique: true,
+            descendingColumns: ['id'],
+            tablespace: 'pg_default',
+          }],
+          foreignKeys: [{
+            name: 'fk_orders_user',
+            columns: ['user_id'],
+            refTable: 'users',
+            refColumns: ['id'],
+            matchType: 'SIMPLE',
+            deferrable: true,
+            initiallyDeferred: false,
+          }],
+          checks: [{ name: 'chk_amount', expression: 'amount >= 0', enforced: true }],
+          triggers: [{
+            name: 'trg_orders_audit',
+            tableName: 'orders',
+            timing: 'AFTER',
+            event: 'INSERT',
+            statement: 'BEGIN INSERT INTO audit_log VALUES (NEW.id); END',
+            forEachRow: true,
+            whenCondition: 'NEW.amount > 0',
+            enabled: true,
+            comment: '审计触发器',
+          }],
+        },
+      },
+    },
+    'db.meta.applyDDL': {
+      connectionId: 'conn-1',
+      spec: { action: 'create_index', database: 'app', objectName: 'orders', index: { name: 'idx_c', columns: ['created_at'], unique: false } },
+      confirmed: true,
+      expectedSql: 'CREATE INDEX idx_c ON orders (created_at);',
+    },
+    'db.meta.dropObject': { connectionId: 'conn-1', database: 'app', kind: 'table', name: 'orders', ifExists: true, confirmed: true },
+    'db.meta.renameObject': { connectionId: 'conn-1', database: 'app', kind: 'table', name: 'orders', newName: 'orders_v2', confirmed: true },
+    'db.meta.truncateTable': { connectionId: 'conn-1', database: 'app', name: 'orders', restartIdentity: true, confirmed: true },
+    'db.meta.completionIndex': { connectionId: 'conn-1', database: 'app', forceRefresh: false },
+    'db.meta.maintainObject': { connectionId: 'conn-1', database: 'app', objectKind: 'table', objectName: 'orders', action: 'analyze' },
+    'db.meta.dependencies': { connectionId: 'conn-1', database: 'app', objectKind: 'table', objectName: 'orders' },
+    'db.query.execute': { sessionId: 'sess-1', sql: 'SELECT * FROM orders WHERE id = ?', parameters: [1], maxRows: 200 },
+    'db.query.fetchMore': { cursorId: 'cur-1', maxRows: 200, maxBytes: DB_MAX_CHUNK_BYTES },
+    'db.query.closeCursor': { cursorId: 'cur-1' },
+    'db.query.readCell': { cellId: 'cell-1', offset: 0, length: 4096, encoding: 'hex', exportToken: validToken },
+    'db.query.cancel': { executionId: 'exec-1', sessionId: 'sess-1' },
+    'db.query.format': { engine: 'postgresql', sql: 'select 1', indentSpaces: 2, uppercaseKeywords: true },
+    'db.query.explain': { sessionId: 'sess-1', sql: 'SELECT 1', analyze: false, format: 'json' },
+    'db.query.history.list': { connectionId: 'conn-1', engine: 'mysql', status: 'succeeded', limit: 50, offset: 0 },
+    'db.query.history.delete': { id: 'hist-1' },
+    'db.query.saved.list': { connectionId: 'conn-1', favoritesOnly: true },
+    'db.query.saved.save': { title: '慢查询统计', engine: 'mysql', sqlText: 'SELECT 1', paramsSchema: [{ name: 'days', type: 'int', required: true }] },
+    'db.query.saved.delete': { id: 'sq-1' },
+    'db.query.snippet.list': { engine: 'any', category: '常用' },
+    'db.query.snippet.save': { category: '常用', title: '分页查询', engine: 'mysql', body: 'SELECT * FROM t LIMIT 50' },
+    'db.query.snippet.delete': { id: 'snip-1' },
+    'db.favorites.list': { connectionId: 'conn-1' },
+    'db.favorites.save': { connectionId: 'conn-1', objectType: 'table', databaseName: 'app', objectName: 'orders' },
+    'db.favorites.delete': { id: 'fav-1' },
+    'db.data.browse': {
+      sessionId: 'sess-1',
+      table: 'orders',
+      filters: [{ column: 'id', operator: 'gte', value: 1, logic: 'AND' }],
+      sorts: [{ column: 'id', direction: 'desc' }],
+      limit: 200,
+      offset: 0,
+      countTotal: true,
+    },
+    'db.data.lookupFk': { sessionId: 'sess-1', refTable: 'users', refColumn: 'id', displayColumns: ['name'], limit: 50 },
+    'db.data.applyChanges': {
+      sessionId: 'sess-1',
+      table: 'orders',
+      changes: [{ op: 'update', key: { id: 1 }, original: { title: 'old' }, values: { title: 'new' }, blobTokens: { payload: validToken } }],
+      useTransaction: true,
+      confirmed: true,
+    },
+    'db.import.inspectFile': {
+      fileToken: validToken,
+      format: 'tsv',
+      encoding: 'utf-8',
+      delimiter: '\t',
+      hasHeader: true,
+      maxPreviewRows: 50,
+    },
+    'db.profile.list': { kind: 'import' },
+    'db.profile.save': {
+      profile: {
+        kind: 'import',
+        name: '订单 CSV 每日导入',
+        description: '按主键 upsert 导入脱敏订单样例',
+        sourceConnId: 'conn-1',
+        specJson: '{"format":"csv","writeMode":"upsert","batchSize":500}',
+      },
+    },
+    'db.profile.delete': { id: 'prof-1' },
+    'db.backup.list': { connectionId: 'conn-1', database: 'app' },
+    'db.backup.delete': { id: 'bak-1', deleteFile: false },
+    'db.mongo.find': {
+      sessionId: 'sess-m1',
+      database: 'analytics',
+      collection: 'events',
+      filterJson: '{"level":"info"}',
+      projectionJson: '{"_id":1,"level":1}',
+      sortJson: '{"_id":-1}',
+      skip: 0,
+      limit: 20,
+      explain: false,
+    },
+    'db.mongo.aggregate': {
+      sessionId: 'sess-m1',
+      database: 'analytics',
+      collection: 'events',
+      pipelineJson: '[{"$match":{"level":"info"}}]',
+      maxDocs: 100,
+    },
+    'db.mongo.mutate': {
+      sessionId: 'sess-m1',
+      database: 'analytics',
+      collection: 'events',
+      op: 'updateOne',
+      filterJson: '{"_id":"1"}',
+      updateJson: '{"$set":{"seen":true}}',
+      upsert: false,
+      confirmed: true,
+    },
+    'db.mongo.indexes': {
+      sessionId: 'sess-m1',
+      database: 'analytics',
+      collection: 'events',
+      action: 'create',
+      name: 'idx_created_ttl',
+      keysJson: '{"createdAt":1}',
+      unique: false,
+      sparse: true,
+      ttlSeconds: 86400,
+    },
+    'db.mongo.validation': {
+      sessionId: 'sess-m1',
+      database: 'analytics',
+      collection: 'events',
+      action: 'set',
+      validatorJson: '{"$jsonSchema":{"bsonType":"object"}}',
+      validationLevel: 'moderate',
+      validationAction: 'warn',
+    },
+    'db.mongo.gridfs.list': { sessionId: 'sess-m1', database: 'analytics', bucket: 'fs', limit: 50, skip: 0, filterName: 'report' },
+    'db.mongo.gridfs.upload': { sessionId: 'sess-m1', database: 'analytics', bucket: 'fs', filename: 'report.pdf', contentType: 'application/pdf', fileToken: validToken },
+    'db.mongo.gridfs.download': { sessionId: 'sess-m1', database: 'analytics', bucket: 'fs', fileId: 'file-1', outputToken: validToken },
+    'db.mongo.gridfs.delete': { sessionId: 'sess-m1', database: 'analytics', bucket: 'fs', fileId: 'file-1', confirmed: true },
+    'db.redis.scanKeys': { sessionId: 'sess-r1', db: 0, pattern: 'user:*', keyType: 'hash', cursor: '0', count: 100, includeMeta: true },
+    'db.redis.getKey': { sessionId: 'sess-r1', db: 0, key: 'user:1', start: 0, stop: -1 },
+    'db.redis.mutateKey': { sessionId: 'sess-r1', db: 0, key: 'rank', action: 'zset_add', value: 'u1', score: 99.5, confirmed: true },
+    'db.redis.execCommand': { sessionId: 'sess-r1', db: 0, command: 'GET', args: ['user:1'], confirmedDangerous: false },
+    'db.redis.info': { sessionId: 'sess-r1', section: 'memory' },
+    'db.redis.pubsub.subscribe': { sessionId: 'sess-r1', channels: ['orders.events'], patterns: ['audit.*'] },
+    'db.redis.pubsub.unsubscribe': { sessionId: 'sess-r1', subscriptionId: 'sub-1' },
+    'db.redis.pubsub.publish': { sessionId: 'sess-r1', channel: 'orders.events', message: '{"ok":true}' },
+    'db.sqlite.remoteSync': { connectionId: 'conn-sqlite-remote', action: 'pull', forceOverwrite: false },
+    'db.job.validate': {
+      kind: 'import',
+      requestKey: 'req-1',
+      targetConnectionId: 'conn-1',
+      sourceToken: validToken,
+      executionLocation: 'local',
+      importOptions: {
+        format: 'csv',
+        encoding: 'utf-8',
+        delimiter: ',',
+        quoteChar: '"',
+        hasHeader: true,
+        startRow: 1,
+        createTable: false,
+        targetTable: 'orders',
+        columnMappings: [
+          { sourceIndex: 0, sourceName: 'id', targetColumn: 'id', targetType: 'BIGINT', primaryKey: true, nullValues: ['', 'NULL'] },
+          { sourceIndex: 1, sourceName: 'unused', targetColumn: '', skip: true },
+        ],
+        writeMode: 'upsert',
+        batchSize: 500,
+        continueOnError: false,
+        truncateFirst: false,
+      },
+      options: { includeData: true, batchSize: 1000 },
+    },
+    'db.job.start': {
+      kind: 'backup',
+      requestKey: 'req-2',
+      sourceConnectionId: 'conn-1',
+      outputToken: validToken,
+      executionLocation: 'local',
+      backupOptions: {
+        format: 'sql_gz',
+        includeData: true,
+        compress: true,
+        objects: ['orders'],
+        comment: '夜间全量备份',
+        useNativeTool: true,
+        singleTransaction: true,
+      },
+      confirmed: true,
+    },
+    'db.job.list': { activeOnly: true, limit: 100 },
+    'db.job.get': { jobId: 'job-1', afterSeq: 0 },
+    'db.job.cancel': { jobId: 'job-1' },
+    'db.job.clearLogs': { jobId: 'job-1' },
+    'db.diff.schemaPlan': {
+      sourceConnectionId: 'conn-1',
+      sourceDatabase: 'app_dev',
+      targetConnectionId: 'conn-2',
+      targetDatabase: 'app_prod',
+      tables: ['customers', 'orders'],
+      options: {
+        ignoreComments: true,
+        ignoreAutoIncrement: true,
+        ignoreCollation: false,
+        ignoreForeignKeys: false,
+        ignoreTriggers: false,
+        ignoreViews: false,
+        includeDrops: false,
+      },
+    },
+    'db.diff.dataPlan': {
+      sourceConnectionId: 'conn-1',
+      sourceDatabase: 'app_dev',
+      targetConnectionId: 'conn-2',
+      targetDatabase: 'app_prod',
+      tables: [{
+        table: 'orders',
+        targetTable: 'orders',
+        matchKeys: ['id'],
+        columns: ['id', 'status', 'amount'],
+        whereClause: 'id > 0',
+      }],
+      options: {
+        chunkSize: 1000,
+        maxDiffSamplesPerTable: 50,
+        compareDeletes: true,
+        compareUpdates: true,
+        compareInserts: true,
+        throttleMs: 10,
+      },
+    },
+    'db.diff.cancel': { planId: 'diff-plan-1' },
+    'db.datagen.preview': {
+      connectionId: 'conn-1',
+      database: 'app_dev',
+      tables: [{
+        table: 'customers',
+        rowCount: 100,
+        columns: [
+          { column: 'id', generator: 'sequence', min: 1, step: 1 },
+          { column: 'full_name', generator: 'faker_cn_name', nullRate: 0.05 },
+          { column: 'email', generator: 'faker_email', unique: true },
+          { column: 'tier', generator: 'enum', values: ['gold', 'silver', null], weights: [1, 3, 0.5] },
+          { column: 'score', generator: 'normal', mean: 80, stdDev: 10, min: 0, max: 100 },
+          { column: 'org_id', generator: 'fk_sample', fkTable: 'orgs', fkColumn: 'id' },
+          { column: 'code', generator: 'regex', pattern: '[A-Z]{3}-[0-9]{4}', prefix: 'ORD-' },
+          { column: 'fixed', generator: 'const', constValue: 'active' },
+        ],
+      }],
+      sampleRows: 20,
+      seed: 42,
+    },
+    'db.monitor.subscribe': { connectionId: 'conn-1', intervalMs: 3000 },
+    'db.monitor.unsubscribe': { subscriptionId: 'mon-sub-1', sessionId: 'mon-sess-1' },
+    'db.monitor.processList': { connectionId: 'conn-1', includeIdle: true },
+    'db.monitor.killProcess': { connectionId: 'conn-1', processId: '42', mode: 'query', confirmed: true },
+    'db.monitor.variables': { connectionId: 'conn-1', filter: 'max_connections' },
+    'db.monitor.locks': { connectionId: 'conn-1' },
+    'db.admin.listUsers': { connectionId: 'conn-1' },
+    'db.admin.listRoles': { connectionId: 'conn-1' },
+    'db.admin.inspectGrants': { connectionId: 'conn-1', principalName: 'readonly', host: '%', principalKind: 'user' },
+    'db.admin.previewGrantDDL': {
+      connectionId: 'conn-1',
+      change: {
+        action: 'grant',
+        principalName: 'readonly',
+        host: '%',
+        principalKind: 'user',
+        scope: 'table',
+        database: 'app',
+        objectKind: 'table',
+        objectName: 'orders',
+        columns: ['id', 'status'],
+        privileges: ['SELECT'],
+        withGrantOption: false,
+      },
+    },
+    'db.admin.applyGrantDDL': {
+      connectionId: 'conn-1',
+      change: {
+        action: 'create_user',
+        principalName: 'app_worker',
+        host: '127.0.0.1',
+        principalKind: 'user',
+        authPlugin: 'caching_sha2_password',
+        hasPassword: true,
+        locked: false,
+        canLogin: true,
+        maxConnections: 50,
+        roles: ['r_reader'],
+        ifNotExists: true,
+      },
+      password: 'synthetic-db-password!@#',
+      confirmed: true,
+    },
+    'db.search.start': {
+      connectionIds: ['conn-1', 'conn-2'],
+      scope: 'both',
+      query: 'order_no',
+      matchMode: 'contains',
+      caseSensitive: false,
+      databases: ['app_prod'],
+      objectKinds: ['table', 'view'],
+      maxHits: 100,
+    },
+    'db.search.cancel': { searchId: 'search-1' },
+    'db.model.list': {},
+    'db.model.get': { id: 'db-model-1' },
+    'db.model.save': {
+      model: {
+        id: 'db-model-1',
+        name: '电商订单模型',
+        modelType: 'physical',
+        targetEngine: 'mysql',
+        targetVersion: '8.0',
+        description: '核心订单域 ER 模型',
+        schema: {
+          database: 'app_prod',
+          tables: [
+            {
+              id: 'tbl-customers',
+              name: 'customers',
+              columns: [
+                { id: 'col-1', name: 'id', type: 'BIGINT', canonicalType: 'int', nullable: false, primaryKey: true, autoIncrement: true },
+                { id: 'col-2', name: 'email', type: 'VARCHAR(128)', canonicalType: 'string', nullable: false, unique: true },
+              ],
+              indexes: [{ name: 'idx_email', columns: ['email'], unique: true }],
+              checks: [{ name: 'chk_email', expression: 'LENGTH(email) > 3', enforced: true }],
+            },
+            {
+              id: 'tbl-orders',
+              name: 'orders',
+              columns: [
+                { id: 'col-3', name: 'id', type: 'BIGINT', canonicalType: 'int', nullable: false, primaryKey: true, autoIncrement: true },
+                { id: 'col-4', name: 'customer_id', type: 'BIGINT', canonicalType: 'int', nullable: false },
+              ],
+            },
+          ],
+          relations: [{
+            id: 'rel-1',
+            name: 'fk_orders_customer',
+            sourceTable: 'orders',
+            sourceColumns: ['customer_id'],
+            targetTable: 'customers',
+            targetColumns: ['id'],
+            cardinality: 'N:1',
+            identifying: false,
+            onUpdate: 'CASCADE',
+            onDelete: 'RESTRICT',
+          }],
+        },
+        diagram: {
+          notation: 'crows_foot',
+          nodes: [
+            { tableId: 'tbl-customers', x: 40, y: 60, width: 220, height: 140 },
+            { tableId: 'tbl-orders', x: 360, y: 60, collapsed: false },
+          ],
+          notes: [{ id: 'note-1', text: '订单核心域', x: 40, y: 240, kind: 'note' }],
+          viewport: { x: 0, y: 0, zoom: 1 },
+          showTypes: true,
+          showComments: true,
+          showCardinality: true,
+        },
+        expectedVersionRev: 1,
+      },
+      expectedVersionRev: 1,
+    },
+    'db.model.delete': { id: 'db-model-1' },
+    'db.model.reverseEngineer': {
+      connectionId: 'conn-1',
+      database: 'app_prod',
+      tables: ['customers', 'orders'],
+      name: '电商逆向模型',
+      modelType: 'physical',
+    },
+    'db.model.reverseFromSql': {
+      name: 'SQL 逆向模型',
+      targetEngine: 'postgresql',
+      sqlText: 'CREATE TABLE orders (id BIGINT PRIMARY KEY);',
+      modelType: 'logical',
+    },
+    'db.model.forwardDDL': {
+      modelId: 'db-model-1',
+      targetEngine: 'postgresql',
+      includeDrop: false,
+      includeIndexes: true,
+      includeForeignKeys: true,
+      outputToken: validToken,
+    },
+    'db.model.syncPlan': {
+      modelId: 'db-model-1',
+      connectionId: 'conn-1',
+      database: 'app_prod',
+      direction: 'model_to_db',
+      options: { ignoreComments: true, includeDrops: false },
+    },
+    'db.model.exportDictionary': {
+      modelId: 'db-model-1',
+      title: '订单域数据字典',
+      format: 'markdown',
+      outputToken: validToken,
+    },
+    'db.bi.workspace.list': {},
+    'db.bi.workspace.save': {
+      workspace: { name: '经营分析工作区', description: '日常销售与运维指标' },
+    },
+    'db.bi.workspace.delete': { id: 'bi-ws-1' },
+    'db.bi.datasource.list': { workspaceId: 'bi-ws-1' },
+    'db.bi.datasource.save': {
+      datasource: {
+        workspaceId: 'bi-ws-1',
+        name: '订单汇总查询',
+        sourceType: 'db_query',
+        connectionId: 'conn-1',
+        querySpec: {
+          database: 'app_prod',
+          sql: 'SELECT status, COUNT(*) AS total FROM orders GROUP BY status',
+          filters: [{ field: 'status', operator: 'neq', value: 'cancelled' }],
+          aggregations: [{ field: 'id', op: 'count', alias: 'total' }],
+          groupBy: ['status'],
+          limit: 500,
+        },
+        fields: [
+          { name: 'status', label: '订单状态', dataType: 'string', role: 'dimension' },
+          { name: 'total', label: '订单数', dataType: 'int', role: 'measure' },
+        ],
+      },
+    },
+    'db.bi.datasource.delete': { id: 'bi-ds-1' },
+    'db.bi.datasource.query': {
+      datasourceId: 'bi-ds-1',
+      connectionId: 'conn-1',
+      database: 'app_prod',
+      sourceType: 'db_query',
+      sql: 'SELECT status, COUNT(*) AS total FROM orders GROUP BY status',
+      filters: [{ field: 'status', operator: 'in', values: ['paid', 'pending'] }],
+      aggregations: [{ field: 'id', op: 'count', alias: 'total' }],
+      groupBy: ['status'],
+      limit: 500,
+      timeoutMs: 15_000,
+    },
+    'db.bi.dashboard.list': { workspaceId: 'bi-ws-1' },
+    'db.bi.dashboard.get': { id: 'bi-dash-1' },
+    'db.bi.dashboard.save': {
+      dashboard: {
+        workspaceId: 'bi-ws-1',
+        name: '订单大盘',
+        layout: {
+          columns: 12,
+          rowHeight: 60,
+          items: [{ chartId: 'chart-1', x: 0, y: 0, w: 6, h: 4, minW: 3, minH: 2 }],
+        },
+        charts: [{
+          id: 'chart-1',
+          title: '状态分布',
+          chartType: 'bar',
+          datasourceId: 'bi-ds-1',
+          xField: 'status',
+          yFields: ['total'],
+          sortBy: { field: 'total', direction: 'desc' },
+          limit: 20,
+          colorPalette: ['#2563eb', '#16a34a'],
+          showLegend: true,
+          showLabels: true,
+          options: { stacked: false, radius: 4 },
+        }],
+        filters: [{ id: 'f-1', field: 'status', operator: 'is_not_null' }],
+      },
+    },
+    'db.bi.dashboard.delete': { id: 'bi-dash-1' },
+    'db.bi.exportReport': {
+      dashboardId: 'bi-dash-1',
+      title: '订单经营周报',
+      format: 'html',
+      sections: [{
+        title: '核心指标',
+        subtitle: '近 7 天',
+        chartType: 'kpi',
+        kpiValue: '1,280',
+        kpiDelta: '+12.4%',
+        svgMarkup: '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><rect width="100" height="40"/></svg>',
+        columns: ['status', 'total'],
+        rows: [['paid', 1200], ['pending', 80]],
+      }],
+      outputToken: validToken,
+    },
+    'db.automation.batch.list': {},
+    'db.automation.batch.save': {
+      batch: {
+        name: '每日凌晨备份与统计',
+        description: '先执行逻辑备份，再运行统计查询',
+        steps: [
+          { id: 'step-1', name: '逻辑备份', kind: 'profile', profileId: 'prof-1', enabled: true, timeoutSeconds: 1800 },
+          { id: 'step-2', name: '订单巡检', kind: 'saved_query', savedQueryId: 'sq-1', connectionId: 'conn-1', databaseName: 'app_prod' },
+        ],
+        onError: 'stop',
+        notify: {
+          desktop: true,
+          smtpHost: 'smtp.corp.local',
+          smtpPort: 587,
+          smtpUser: 'ops@corp.local',
+          smtpTo: ['oncall@corp.local'],
+          smtpTls: true,
+          webhookType: 'wecom',
+          webhookUrl: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo',
+          onSuccess: false,
+          onFailure: true,
+          hasNotifySecret: true,
+        },
+      },
+      notifySecret: 'synthetic-webhook-or-smtp-secret',
+      clearNotifySecret: false,
+    },
+    'db.automation.batch.delete': { id: 'auto-batch-1' },
+    'db.automation.batch.runNow': { batchId: 'auto-batch-1', confirmed: true },
+    'db.automation.schedule.list': { batchId: 'auto-batch-1' },
+    'db.automation.schedule.save': {
+      schedule: {
+        batchId: 'auto-batch-1',
+        name: '每天 02:00 执行',
+        cronExpr: '0 2 * * *',
+        timezone: 'Asia/Shanghai',
+        enabled: true,
+      },
+    },
+    'db.automation.schedule.delete': { id: 'auto-sched-1' },
+    'db.automation.schedule.toggle': { id: 'auto-sched-1', enabled: false },
+    'db.automation.schedule.runs': { scheduleId: 'auto-sched-1', batchId: 'auto-batch-1', limit: 50 },
+    'db.automation.remoteDeployPreview': {
+      batchId: 'auto-batch-1',
+      scheduleId: 'auto-sched-1',
+      hostId: 'host-alpha',
+      method: 'systemd_timer',
+      cronExpr: '0 2 * * *',
+      remoteDir: '/opt/relaydock-jobs',
+      scriptName: 'nightly_backup',
+    },
+    'db.automation.remoteDeployApply': {
+      batchId: 'auto-batch-1',
+      scheduleId: 'auto-sched-1',
+      hostId: 'host-alpha',
+      method: 'cron',
+      cronExpr: '0 2 * * *',
+      remoteDir: '/opt/relaydock-jobs',
+      scriptName: 'nightly_backup',
+      confirmed: true,
+    },
+  };
+
+  assert.equal(Object.keys(validDbCalls).length, 129);
+  for (const [method, params] of Object.entries(validDbCalls)) {
+    assert.doesNotThrow(
+      () => validate(method as keyof CoreMethods, params),
+      `expected ${method} valid payload to pass`,
+    );
+  }
+
+  // Additional positive Phase 2 coverage: enhanced DDL objects, exportOptions, restoreOptions, remoteFilePath, pattern-only pubsub
+  assert.doesNotThrow(() => validate('db.connection.probe', {
+    connection: {
+      name: 'Remote SQLite',
+      engine: 'sqlite',
+      transportMode: 'relaydock_host',
+      sshHostId: 'host-1',
+      remoteFilePath: '/var/lib/demo-app/data.sqlite',
+      options: { sqlite: { remoteSyncMode: 'manual', syncRemoteWal: true } },
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.meta.previewDDL', {
+    connectionId: 'conn-1',
+    spec: {
+      action: 'alter_table',
+      database: 'app',
+      objectKind: 'table',
+      objectName: 'orders',
+      columnChanges: [
+        { op: 'add', columnName: 'notes', column: { name: 'notes', type: 'TEXT', nullable: true }, afterColumn: 'title' },
+        { op: 'rename', columnName: 'old_col', newName: 'new_col' },
+        { op: 'modify', columnName: 'status', column: { name: 'status', type: 'VARCHAR(32)', nullable: false }, first: true },
+        { op: 'drop', columnName: 'obsolete_col' },
+      ],
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.meta.previewDDL', {
+    connectionId: 'conn-1',
+    spec: {
+      action: 'create_view',
+      database: 'app',
+      orReplace: true,
+      view: { name: 'v_orders', querySql: 'SELECT * FROM orders', materialized: false, checkOption: 'CASCADED', columns: ['id'] },
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.meta.previewDDL', {
+    connectionId: 'conn-1',
+    spec: {
+      action: 'create_procedure',
+      database: 'app',
+      routine: {
+        kind: 'procedure',
+        name: 'sp_cleanup',
+        params: [{ name: 'days', mode: 'IN', type: 'INT', defaultValue: '30' }],
+        body: 'BEGIN DELETE FROM logs WHERE age > days; END',
+        language: 'SQL',
+        deterministic: false,
+      },
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.meta.previewDDL', {
+    connectionId: 'conn-1',
+    spec: {
+      action: 'create_event',
+      database: 'app',
+      event: { name: 'ev_nightly', schedule: 'EVERY 1 DAY', body: 'CALL sp_cleanup(30)', status: 'ENABLED', onCompletion: 'PRESERVE' },
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.meta.previewDDL', {
+    connectionId: 'conn-1',
+    spec: {
+      action: 'create_sequence',
+      database: 'app',
+      schema: 'public',
+      sequence: { name: 'seq_order_no', dataType: 'BIGINT', startWith: 1000, incrementBy: 1, minValue: 1, maxValue: 999999999, cacheSize: 10, cycle: false },
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.job.validate', {
+    kind: 'export',
+    requestKey: 'req-exp-1',
+    sourceConnectionId: 'conn-1',
+    outputToken: validToken,
+    exportOptions: {
+      format: 'xlsx',
+      sheet: 'Orders',
+      includeHeader: true,
+      tables: ['orders'],
+      batchSize: 1000,
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.job.validate', {
+    kind: 'restore',
+    requestKey: 'req-rst-1',
+    targetConnectionId: 'conn-1',
+    outputToken: validToken,
+    restoreOptions: {
+      mode: 'extract_sql',
+      backupId: 'bak-1',
+      objects: ['orders'],
+      continueOnError: true,
+      dropExisting: false,
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.redis.pubsub.subscribe', {
+    sessionId: 'sess-r1',
+    channels: [],
+    patterns: ['audit.*'],
+  }));
+
+  // Additional positive Phase 3 coverage: 4 new DbJobSpec typed option blocks + boundary values
+  assert.doesNotThrow(() => validate('db.job.start', {
+    kind: 'transfer',
+    requestKey: 'req-p3-transfer',
+    sourceConnectionId: 'conn-1',
+    targetConnectionId: 'conn-2',
+    outputToken: validToken,
+    transferOptions: {
+      tables: ['customers', 'orders'],
+      targetDatabase: 'app_target',
+      targetSchema: 'public',
+      includeStructure: true,
+      includeData: true,
+      dropTarget: false,
+      deferIndexes: true,
+      batchSize: 500,
+      typeOverrides: { DATETIME: 'TIMESTAMP', 'orders.amount': 'NUMERIC(18,2)' },
+      continueOnError: false,
+      toSqlFile: true,
+    },
+    confirmed: true,
+  }));
+  assert.doesNotThrow(() => validate('db.job.start', {
+    kind: 'schema_sync',
+    requestKey: 'req-p3-schema-sync',
+    sourceConnectionId: 'conn-1',
+    targetConnectionId: 'conn-2',
+    outputToken: validToken,
+    schemaSyncOptions: {
+      planId: 'diff-plan-1',
+      targetDatabase: 'app_prod',
+      targetSchema: 'public',
+      itemIds: ['item-1', 'item-2'],
+      statements: ['ALTER TABLE orders ADD COLUMN note TEXT;'],
+      continueOnError: false,
+      toSqlFile: true,
+    },
+    confirmed: true,
+  }));
+  assert.doesNotThrow(() => validate('db.job.start', {
+    kind: 'data_sync',
+    requestKey: 'req-p3-data-sync',
+    sourceConnectionId: 'conn-1',
+    targetConnectionId: 'conn-2',
+    dataSyncOptions: {
+      planId: 'diff-data-1',
+      targetDatabase: 'app_prod',
+      targetSchema: 'public',
+      tables: [{
+        table: 'orders',
+        targetTable: 'orders',
+        matchKeys: ['id'],
+        applyInserts: true,
+        applyUpdates: true,
+        applyDeletes: false,
+      }],
+      batchSize: 200,
+      throttleMs: 25,
+      continueOnError: false,
+      toSqlFile: false,
+    },
+    confirmed: true,
+  }));
+  assert.doesNotThrow(() => validate('db.job.start', {
+    kind: 'data_gen',
+    requestKey: 'req-p3-data-gen',
+    targetConnectionId: 'conn-1',
+    sourceToken: validToken,
+    outputToken: validToken,
+    dataGenOptions: {
+      tables: [{
+        table: 'orders',
+        rowCount: 1000,
+        columns: [
+          { column: 'id', generator: 'sequence', min: 1, step: 1 },
+          { column: 'created_at', generator: 'date_range', startDate: '2026-01-01', endDate: '2026-12-31' },
+        ],
+      }],
+      batchSize: 500,
+      seed: 12345,
+      continueOnError: false,
+      toSqlFile: true,
+      prodConfirmed: true,
+    },
+    confirmed: true,
+  }));
+  assert.doesNotThrow(() => validate('db.monitor.subscribe', { connectionId: 'conn-1', intervalMs: 1000 }));
+  assert.doesNotThrow(() => validate('db.monitor.subscribe', { connectionId: 'conn-1', intervalMs: 60_000 }));
+  assert.doesNotThrow(() => validate('db.monitor.unsubscribe', {}));
+  assert.doesNotThrow(() => validate('db.monitor.unsubscribe', { sessionId: 'mon-sess-1' }));
+  assert.doesNotThrow(() => validate('db.admin.applyGrantDDL', {
+    connectionId: 'conn-1',
+    change: {
+      action: 'redis_acl_set',
+      principalName: 'cache_ro',
+      scope: 'redis_acl',
+      maxConnections: -1,
+      redisAclRules: ['on', '+@read', '~app:*'],
+    },
+    password: '',
+    confirmed: true,
+  }));
+
+  // Negative checks: unknown fields, invalid enums, cross-field constraints, chunk limits, prototype keys
+  assert.throws(() => validate('db.group.list', { extra: true }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {}), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connectionId: 'conn-1',
+    connection: { name: 'Dup', engine: 'mysql', transportMode: 'direct' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadPort', engine: 'mysql', transportMode: 'direct', port: 0 },
+  }), code('BAD_PARAMS'));
+  assert.doesNotThrow(() => validate('db.connection.probe', {
+    connection: { name: 'SQLitePortZero', engine: 'sqlite', transportMode: 'direct', port: 0, fileToken: validToken },
+  }));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'FileTokenOnPg', engine: 'postgresql', transportMode: 'direct', fileToken: validToken },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'RemotePathOnPg', engine: 'postgresql', transportMode: 'relaydock_host', remoteFilePath: '/var/lib/x.db' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'CtrlInRemotePath', engine: 'sqlite', transportMode: 'relaydock_host', remoteFilePath: '/var/lib/app\nrm -rf /' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadMssqlPacket', engine: 'mssql', transportMode: 'direct', options: { mssql: { packetSize: 100 } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadMongoPref', engine: 'mongodb', transportMode: 'direct', options: { mongodb: { readPreference: 'invalid' } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadSqliteSync', engine: 'sqlite', transportMode: 'direct', options: { sqlite: { remoteSyncMode: 'always' } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadHttp', engine: 'mysql', transportMode: 'http_tunnel', httpTunnel: { url: 'file:///etc/passwd' } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.save', {}), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.meta.previewDDL', {
+    connectionId: 'conn-1',
+    spec: { action: 'alter_table', columnChanges: [{ op: 'add', columnName: 'x' }] },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.meta.previewDDL', {
+    connectionId: 'conn-1',
+    spec: { action: 'alter_table', columnChanges: [{ op: 'rename', columnName: 'x' }] },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.meta.previewDDL', {
+    connectionId: 'conn-1',
+    spec: { action: 'alter_table', columnChanges: [{ op: 'modify', columnName: 'x', first: true, afterColumn: 'y' }] },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.meta.maintainObject', {
+    connectionId: 'conn-1', objectKind: 'table', objectName: 'orders', action: 'drop_all',
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.meta.dependencies', {
+    connectionId: 'conn-1', objectKind: 'table', objectName: 'orders', unknownKey: 1,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.import.inspectFile', { fileToken: '/etc/passwd' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.import.inspectFile', { fileToken: validToken, maxPreviewRows: 0 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.import.inspectFile', { fileToken: validToken, format: 'parquet' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.profile.list', { kind: 'unknown' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.profile.save', {
+    profile: { kind: 'import', name: '   ', specJson: '{}' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.profile.save', {
+    profile: { kind: 'import', name: 'oversized', specJson: 'x'.repeat(256 * 1024 + 1) },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.profile.save', {
+    profile: { kind: 'import', name: 'extra', specJson: '{}', extra: true },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.backup.delete', { id: 'bak-1', deleteFile: 'yes' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.mongo.find', { sessionId: 's1', database: 'd', collection: 'c', limit: 0 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.mongo.aggregate', { sessionId: 's1', database: 'd', collection: 'c', pipelineJson: '' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.mongo.mutate', { sessionId: 's1', database: 'd', collection: 'c', op: 'dropCollection' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.mongo.indexes', { sessionId: 's1', database: 'd', collection: 'c', action: 'create', ttlSeconds: -1 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.mongo.validation', { sessionId: 's1', database: 'd', collection: 'c', action: 'set', validationLevel: 'always' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.mongo.gridfs.upload', { sessionId: 's1', database: 'd', filename: 'a.bin', fileToken: '/tmp/a.bin' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.mongo.gridfs.upload', { sessionId: 's1', database: 'd', filename: '   ', fileToken: validToken }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.mongo.gridfs.download', { sessionId: 's1', database: 'd', fileId: 'f1', outputToken: '/tmp/out.bin' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.redis.pubsub.subscribe', { sessionId: 's1', channels: [] }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.redis.pubsub.subscribe', { sessionId: 's1', channels: [], patterns: [] }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.redis.pubsub.publish', { sessionId: 's1', channel: '', message: 'hi' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.sqlite.remoteSync', { connectionId: 'c1', action: 'reset' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.job.validate', {
+    kind: 'restore', requestKey: 'r-conflict', mode: 'execute', restoreOptions: { mode: 'extract_sql' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.query.fetchMore', { cursorId: 'c1', maxBytes: DB_MAX_CHUNK_BYTES + 1 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.query.readCell', { cellId: 'c1', exportToken: '/etc/passwd' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.query.history.delete', {}), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.data.applyChanges', {
+    sessionId: 's1', table: 't', changes: [{ op: 'delete', key: { id: 1 }, blobTokens: { c: validToken } }],
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.data.applyChanges', {
+    sessionId: 's1', table: 't', changes: [],
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.job.start', {
+    kind: 'dump_sql', requestKey: 'r1', options: { a: { b: { c: { d: { e: { f: { g: 1 } } } } } } },
+  }), code('BAD_PARAMS'));
+  const protoPayload = JSON.parse('{"sessionId":"s1","sql":"SELECT 1","parameters":{"__proto__":"evil"}}');
+  assert.throws(() => validate('db.query.execute', protoPayload), code('BAD_PARAMS'));
+
+  // Negative Phase 3 checks: diff, datagen, monitor, admin (secret isolation), search, and 4 new job options
+  assert.throws(() => validate('db.diff.schemaPlan', {
+    sourceConnectionId: 'c1', targetConnectionId: 'c2', options: { unknownOpt: true },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.diff.dataPlan', {
+    sourceConnectionId: 'c1', targetConnectionId: 'c2', options: { chunkSize: 0 },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.diff.dataPlan', {
+    sourceConnectionId: 'c1', targetConnectionId: 'c2', options: { throttleMs: -1 },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.diff.dataPlan', {
+    sourceConnectionId: 'c1', targetConnectionId: 'c2', tables: [{ table: 'orders', extra: 1 }],
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.diff.cancel', { planId: '' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.datagen.preview', { connectionId: 'c1', tables: [] }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.datagen.preview', {
+    connectionId: 'c1',
+    tables: [{ table: 't', rowCount: 0, columns: [{ column: 'id', generator: 'sequence' }] }],
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.datagen.preview', {
+    connectionId: 'c1',
+    tables: [{ table: 't', rowCount: 10, columns: [{ column: 'id', generator: 'unknown_gen' }] }],
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.datagen.preview', {
+    connectionId: 'c1',
+    tables: [{ table: 't', rowCount: 10, columns: [{ column: 'id', generator: 'int_range', min: 100, max: 10 }] }],
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.datagen.preview', {
+    connectionId: 'c1',
+    tables: [{ table: 't', rowCount: 10, columns: [{ column: 'id', generator: 'normal', stdDev: -1 }] }],
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.datagen.preview', {
+    connectionId: 'c1',
+    tables: [{ table: 't', rowCount: 10, columns: [{ column: 'id', generator: 'sequence', nullRate: 1.1 }] }],
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.datagen.preview', {
+    connectionId: 'c1',
+    tables: [{ table: 't', rowCount: 10, columns: [{ column: 'id', generator: 'sequence' }] }],
+    sampleRows: 0,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.monitor.subscribe', { connectionId: 'c1', intervalMs: 999 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.monitor.subscribe', { connectionId: 'c1', intervalMs: 60_001 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.monitor.subscribe', { connectionId: 'c1', intervalMs: 1500.5 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.monitor.unsubscribe', { subscriptionId: '' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.monitor.unsubscribe', { extra: true }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.monitor.processList', { connectionId: 'c1', extra: true }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.monitor.killProcess', { connectionId: 'c1', processId: '   ' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.monitor.killProcess', { connectionId: 'c1', processId: '42', mode: 'terminate_all' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.monitor.variables', { connectionId: 'c1', filter: 'bad\nfilter' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.monitor.locks', { connectionId: 'c1', extra: 1 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.admin.listUsers', { connectionId: 'c1', extra: 1 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.admin.listRoles', { connectionId: '' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.admin.inspectGrants', { connectionId: 'c1', principalName: '   ' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.admin.inspectGrants', { connectionId: 'c1', principalName: 'u1', principalKind: 'group' }), code('BAD_PARAMS'));
+  // Strict password isolation on db.admin.{previewGrantDDL,applyGrantDDL}: never allow password or unknown fields inside change, nor password on preview.
+  assert.throws(() => validate('db.admin.previewGrantDDL', {
+    connectionId: 'c1',
+    change: { action: 'set_password', principalName: 'u1', password: 'secret' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.admin.previewGrantDDL', {
+    connectionId: 'c1',
+    change: { action: 'set_password', principalName: 'u1' },
+    password: 'secret',
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.admin.applyGrantDDL', {
+    connectionId: 'c1',
+    change: { action: 'set_password', principalName: 'u1', password: 'secret' },
+    confirmed: true,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.admin.applyGrantDDL', {
+    connectionId: 'c1',
+    change: { action: 'grant', principalName: 'u1', unknownProp: true },
+    confirmed: true,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.admin.applyGrantDDL', {
+    connectionId: 'c1',
+    change: { action: 'set_password', principalName: 'u1' },
+    password: 'bad\npassword',
+    confirmed: true,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.admin.applyGrantDDL', {
+    connectionId: 'c1',
+    change: { action: 'set_password', principalName: 'u1' },
+    password: 'p'.repeat(4097),
+    confirmed: true,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.admin.applyGrantDDL', {
+    connectionId: 'c1',
+    change: { action: 'create_user', principalName: 'u1', maxConnections: -2 },
+    confirmed: true,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.search.start', { connectionIds: [], scope: 'objects', query: 'orders' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.search.start', { connectionIds: ['c1'], scope: 'objects', query: '' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.search.start', { connectionIds: ['c1'], scope: 'objects', query: '   ' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.search.start', { connectionIds: ['c1'], scope: 'objects', query: 'bad\nquery' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.search.start', { connectionIds: ['c1'], scope: 'objects', query: 'orders', maxHits: 0 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.search.start', { connectionIds: ['c1'], scope: 'objects', query: 'orders', maxHits: 10_001 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.search.start', { connectionIds: ['c1'], scope: 'everything', query: 'orders' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.search.start', { connectionIds: ['c1'], scope: 'objects', query: 'orders', matchMode: 'fuzzy' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.search.cancel', { searchId: '' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.job.validate', {
+    kind: 'transfer',
+    requestKey: 'p3-bad-transfer-1',
+    transferOptions: { batchSize: 0 },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.job.validate', {
+    kind: 'transfer',
+    requestKey: 'p3-bad-transfer-conflict',
+    transferOptions: { toSqlFile: true },
+    options: { toSqlFile: false },
+  }), code('BAD_PARAMS'));
+  const protoTypeOverride = JSON.parse('{"kind":"transfer","requestKey":"p3-proto","transferOptions":{"typeOverrides":{"__proto__":"TEXT"}}}');
+  assert.throws(() => validate('db.job.validate', protoTypeOverride), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.job.validate', {
+    kind: 'schema_sync',
+    requestKey: 'p3-bad-schema-sync',
+    schemaSyncOptions: { statements: [''] },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.job.validate', {
+    kind: 'data_sync',
+    requestKey: 'p3-bad-data-sync-empty',
+    dataSyncOptions: { tables: [] },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.job.validate', {
+    kind: 'data_sync',
+    requestKey: 'p3-bad-data-sync-throttle',
+    dataSyncOptions: { tables: [{ table: 'orders', applyInserts: true, applyUpdates: true, applyDeletes: false }], throttleMs: -1 },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.job.validate', {
+    kind: 'data_gen',
+    requestKey: 'p3-bad-data-gen',
+    dataGenOptions: { tables: [] },
+  }), code('BAD_PARAMS'));
+
+  // Positive & negative Phase 4 checks: dialog.exportBinary, dialog.printPdf, ER modeling, BI, Automation (notify secret isolation, confirmed: true)
+  const samplePngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]).toString('base64');
+  const sampleSvg = '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="120" height="40"><rect width="120" height="40"/><text x="8" y="24">orders</text></svg>';
+  assert.doesNotThrow(() => validate('dialog.exportBinary', { token: validToken, format: 'png', data: samplePngB64 }));
+  assert.doesNotThrow(() => validate('dialog.exportBinary', { token: validToken, format: 'png', data: `data:image/png;base64,${samplePngB64}` }));
+  assert.doesNotThrow(() => validate('dialog.exportBinary', { token: validToken, format: 'svg', data: sampleSvg }));
+  assert.throws(() => validate('dialog.exportBinary', { token: '/tmp/out.png', format: 'png', data: samplePngB64 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.exportBinary', { token: validToken, format: 'jpg', data: samplePngB64 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.exportBinary', { token: validToken, format: 'png', data: Buffer.from('NOT-A-PNG-HEADER').toString('base64') }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.exportBinary', { token: validToken, format: 'svg', data: '<svg onload="alert(1)"></svg>' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.exportBinary', { token: validToken, format: 'svg', data: '<svg><script>alert(1)</script></svg>' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.exportBinary', { token: validToken, format: 'svg', data: '<svg><image href="https://evil.invalid/a.png"/></svg>' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.exportBinary', { token: validToken, format: 'png', data: samplePngB64, extra: 1 }), code('BAD_PARAMS'));
+
+  const samplePrintHtml = '<!DOCTYPE html><html><head><style>body{font-family:sans-serif}</style></head><body><h1>ER 模型</h1><svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg></body></html>';
+  assert.doesNotThrow(() => validate('dialog.printPdf', { token: validToken, title: 'ER 模型导出', html: samplePrintHtml, landscape: true, pageSize: 'A3' }));
+  assert.doesNotThrow(() => validate('dialog.printPdf', { token: validToken, title: 'BI 报表', html: '<div>Hello</div>', pageSize: 'Letter' }));
+  assert.throws(() => validate('dialog.printPdf', { token: '/tmp/out.pdf', title: 'x', html: '<div>ok</div>' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.printPdf', { token: validToken, title: '   ', html: '<div>ok</div>' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.printPdf', { token: validToken, title: 'ok', html: '<div>ok</div>', pageSize: 'Tabloid' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.printPdf', { token: validToken, title: 'ok', html: '<script>alert(1)</script>' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.printPdf', { token: validToken, title: 'ok', html: '<iframe src="about:blank"></iframe>' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.printPdf', { token: validToken, title: 'ok', html: '<img src="https://evil.invalid/x.png">' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.printPdf', { token: validToken, title: 'ok', html: '<div onclick="evil()">hi</div>' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('dialog.printPdf', { token: validToken, title: 'ok', html: '<div>ok</div>', extra: true }), code('BAD_PARAMS'));
+
+  // ER modeling negative & cross-field checks
+  assert.throws(() => validate('db.model.list', { extra: true }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.model.save', {
+    model: {
+      name: 'RevConflict',
+      modelType: 'physical',
+      schema: { tables: [], relations: [] },
+      expectedVersionRev: 1,
+    },
+    expectedVersionRev: 2,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.model.save', {
+    model: { name: '   ', modelType: 'physical', schema: { tables: [], relations: [] } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.model.save', {
+    model: { name: 'BadType', modelType: 'dimensional', schema: { tables: [], relations: [] } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.model.reverseFromSql', {
+    name: 'NoSource', targetEngine: 'mysql',
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.model.reverseFromSql', {
+    name: 'BlankSql', targetEngine: 'mysql', sqlText: '   ',
+  }), code('BAD_PARAMS'));
+  assert.doesNotThrow(() => validate('db.model.reverseFromSql', {
+    name: 'WithToken', targetEngine: 'mysql', fileToken: validToken,
+  }));
+  assert.throws(() => validate('db.model.forwardDDL', { targetEngine: 'mysql' }), code('BAD_PARAMS'));
+  assert.doesNotThrow(() => validate('db.model.forwardDDL', {
+    schema: { tables: [], relations: [] }, targetEngine: 'sqlite',
+  }));
+  assert.throws(() => validate('db.model.syncPlan', {
+    modelId: 'm1', connectionId: 'c1', direction: 'bidirectional',
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.model.exportDictionary', {
+    format: 'markdown', outputToken: validToken,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.model.exportDictionary', {
+    modelId: 'm1', format: 'pdf', outputToken: validToken,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.model.exportDictionary', {
+    modelId: 'm1', format: 'xlsx', outputToken: '/tmp/dict.xlsx',
+  }), code('BAD_PARAMS'));
+
+  // BI negative & cross-field checks
+  assert.throws(() => validate('db.bi.workspace.list', { extra: 1 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.bi.workspace.save', { workspace: { name: '   ' } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.bi.datasource.query', {
+    sourceType: 'db_query', connectionId: 'c1', sql: 'SELECT 1', fileToken: validToken,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.bi.datasource.query', {
+    sourceType: 'db_table', connectionId: 'c1', table: 'orders', fileToken: validToken,
+  }), code('BAD_PARAMS'));
+  assert.doesNotThrow(() => validate('db.bi.datasource.query', {
+    sourceType: 'local_file', fileToken: validToken, limit: 200,
+  }));
+  assert.throws(() => validate('db.bi.datasource.query', {
+    sourceType: 'db_query', timeoutMs: 0,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.bi.dashboard.save', {
+    dashboard: {
+      workspaceId: 'ws-1',
+      name: 'BadChart',
+      charts: [{ id: 'ch-1', title: 'Bad', chartType: '3d_pie', datasourceId: 'ds-1' }],
+    },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.bi.dashboard.save', {
+    dashboard: {
+      workspaceId: 'ws-1',
+      name: 'BadLayout',
+      layout: { items: [{ chartId: 'ch-1', x: 0, y: 0, w: 0, h: 4 }] },
+    },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.bi.exportReport', {
+    title: '空章节', format: 'html', sections: [], outputToken: validToken,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.bi.exportReport', {
+    title: '非法格式', format: 'pdf', sections: [{ title: 's1' }], outputToken: validToken,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.bi.exportReport', {
+    title: '外链图片',
+    format: 'html',
+    sections: [{ title: 's1', imageDataUrl: 'https://evil.invalid/img.png' }],
+    outputToken: validToken,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.bi.exportReport', {
+    title: '恶意SVG',
+    format: 'html',
+    sections: [{ title: 's1', svgMarkup: '<svg onload="alert(1)"/>' }],
+    outputToken: validToken,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.bi.exportReport', {
+    title: '路径伪造',
+    format: 'html',
+    sections: [{ title: 's1' }],
+    outputToken: '/tmp/report.html',
+  }), code('BAD_PARAMS'));
+
+  // Automation negative & strict secret isolation checks
+  const validStep = { id: 's1', kind: 'profile' as const, profileId: 'p1' };
+  assert.throws(() => validate('db.automation.batch.list', { extra: true }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.batch.save', {
+    batch: { name: '无步骤', steps: [] },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.batch.save', {
+    batch: { name: '缺profileId', steps: [{ id: 's1', kind: 'profile' }] },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.batch.save', {
+    batch: { name: '缺savedQueryId', steps: [{ id: 's1', kind: 'saved_query' }] },
+  }), code('BAD_PARAMS'));
+  // Strict notify secret isolation: NEVER allow password/secret fields inside batch.notify or batch itself.
+  for (const forbiddenSecretField of ['password', 'smtpPassword', 'notifySecret', 'webhookSecret', 'secret', 'token']) {
+    assert.throws(() => validate('db.automation.batch.save', {
+      batch: {
+        name: '禁止密文入notify',
+        steps: [validStep],
+        notify: { desktop: true, [forbiddenSecretField]: 'top-secret' },
+      },
+    }), code('BAD_PARAMS'), `expected batch.notify.${forbiddenSecretField} to be rejected`);
+  }
+  assert.throws(() => validate('db.automation.batch.save', {
+    batch: { name: '禁止密文入batch', steps: [validStep], notifySecret: 'top-secret' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.batch.save', {
+    batch: { name: '冲突清除密文', steps: [validStep] },
+    notifySecret: 'new-secret',
+    clearNotifySecret: true,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.batch.save', {
+    batch: { name: '控制字符密文', steps: [validStep] },
+    notifySecret: 'bad\nsecret',
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.batch.save', {
+    batch: { name: '非法Webhook协议', steps: [validStep], notify: { webhookUrl: 'file:///etc/passwd' } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.batch.save', {
+    batch: { name: 'Webhook嵌入密码', steps: [validStep], notify: { webhookUrl: 'https://user:pass@hook.invalid/send' } },
+  }), code('BAD_PARAMS'));
+  assert.doesNotThrow(() => validate('db.automation.batch.save', {
+    batch: { name: '清除密文', steps: [validStep] },
+    clearNotifySecret: true,
+  }));
+  assert.throws(() => validate('db.automation.schedule.save', {
+    schedule: { batchId: 'b1', name: 's1', cronExpr: '   ' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.schedule.toggle', { id: 'sc-1', enabled: 'true' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.remoteDeployPreview', {
+    batchId: 'b1', hostId: 'h1', method: 'systemd_timer', cronExpr: '0 2 * * *', scriptName: '../escape.sh',
+  }), code('BAD_PARAMS'));
+  assert.doesNotThrow(() => validate('db.automation.remoteDeployPreview', {
+    batchId: 'b1', hostId: 'h1', method: 'systemd_timer', cronExpr: '0 2 * * *', scriptName: 'a',
+  }));
+  assert.doesNotThrow(() => validate('db.automation.remoteDeployPreview', {
+    batchId: 'b1', hostId: 'h1', method: 'systemd_timer', cronExpr: '0 2 * * *', scriptName: 'a'.repeat(64),
+  }));
+  assert.throws(() => validate('db.automation.remoteDeployPreview', {
+    batchId: 'b1', hostId: 'h1', method: 'systemd_timer', cronExpr: '0 2 * * *', scriptName: 'a'.repeat(65),
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.remoteDeployPreview', {
+    batchId: 'b1', hostId: 'h1', method: 'systemd_timer', cronExpr: '0 2 * * *', scriptName: '',
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.remoteDeployPreview', {
+    batchId: 'b1', hostId: 'h1', method: 'atd', cronExpr: '0 2 * * *',
+  }), code('BAD_PARAMS'));
+  // remoteDeployApply MUST require confirmed === true strictly and enforce the same 64-char scriptName limit.
+  assert.doesNotThrow(() => validate('db.automation.remoteDeployApply', {
+    batchId: 'b1', hostId: 'h1', method: 'cron', cronExpr: '0 2 * * *', scriptName: 'a'.repeat(64), confirmed: true,
+  }));
+  assert.throws(() => validate('db.automation.remoteDeployApply', {
+    batchId: 'b1', hostId: 'h1', method: 'cron', cronExpr: '0 2 * * *', scriptName: 'a'.repeat(65), confirmed: true,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.remoteDeployApply', {
+    batchId: 'b1', hostId: 'h1', method: 'cron', cronExpr: '0 2 * * *', scriptName: '', confirmed: true,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.remoteDeployApply', {
+    batchId: 'b1', hostId: 'h1', method: 'cron', cronExpr: '0 2 * * *', confirmed: false,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.automation.remoteDeployApply', {
+    batchId: 'b1', hostId: 'h1', method: 'cron', cronExpr: '0 2 * * *',
+  }), code('BAD_PARAMS'));
+  // dialog.pick defaultName continues to allow safe filenames up to 128 characters.
+  assert.doesNotThrow(() => validate('dialog.pick', { purpose: 'dbDiagramExport', defaultName: `${'a'.repeat(123)}.html` }));
+  assert.throws(() => validate('dialog.pick', { purpose: 'dbDiagramExport', defaultName: `${'a'.repeat(124)}.html` }), code('BAD_PARAMS'));
+});
+
+test('fault mappings cover HOST_IN_USE_BY_DB, STATE_MIGRATION_FAILED, and all 40 DB_* error codes safely', () => {
+  assert.equal(dbErrorCodes.length, 40);
+  for (const phaseCode of [
+    'DB_REMOTE_FILE_CONFLICT',
+    'DB_IMPORT_FAILED',
+    'DB_EXPORT_FAILED',
+    'DB_MONGO_INVALID_QUERY',
+    'DB_PROFILE_CONFLICT',
+    'DB_DIFF_CANCELLED',
+    'DB_SEARCH_CANCELLED',
+    'DB_MONITOR_UNSUPPORTED',
+    'DB_ADMIN_UNSUPPORTED',
+    'DB_MODEL_CONFLICT',
+    'DB_BI_QUERY_FORBIDDEN',
+    'DB_CRON_INVALID',
+    'DB_AUTOMATION_FAILED',
+  ] as const) {
+    assert.ok(dbErrorCodes.includes(phaseCode), `expected protocol dbErrorCodes to include ${phaseCode}`);
+  }
+
+  for (const faultCode of [
+    ...dbErrorCodes,
+    'STATE_MIGRATION_FAILED',
+    'DB_CONFIRMATION_REQUIRED',
+    'DB_UNSAFE_PATH',
+    'TASK_ACTIVE',
+    'PROXY_AUTH_FAILED',
+    'PROXY_UNSUPPORTED',
+    'PROXY_CONNECTION',
+  ]) {
+    const mapped = coreFault({ code: faultCode, message: 'raw upstream /secret/path password=topsecret', retryable: false }).fault;
+    assert.equal(mapped.code, faultCode);
+    assert.ok(!mapped.message.includes('topsecret'), `secret leaked for ${faultCode}`);
+    assert.ok(!mapped.message.includes('/secret/path'), `path leaked for ${faultCode}`);
+    assert.notEqual(mapped.message, '操作未完成，请检查输入、连接和访问权限。', `generic fallback used for ${faultCode}`);
+    assert.notEqual(mapped.message, '数据库操作未完成，请检查连接配置、语法、权限或任务日志。', `prefix fallback used for ${faultCode}`);
+    assert.notEqual(mapped.message, '代理连接未完成，请检查设置中的代理地址、协议与凭据。', `proxy prefix fallback used for ${faultCode}`);
+  }
+
+  // HOST_IN_USE_BY_DB preserves safe structured referencing connection info and redacts any embedded secrets.
+  const hostInUse = coreFault({
+    code: 'HOST_IN_USE_BY_DB',
+    message: '该主机正被 2 个数据库连接作为 SSH 隧道引用（生产 MySQL (conn-1)、测试库 password=leak (conn-2)），请先解除绑定或删除相关连接后再删除主机',
+    retryable: false,
+  }).fault;
+  assert.ok(hostInUse.message.includes('2 个数据库连接'));
+  assert.ok(hostInUse.message.includes('生产 MySQL (conn-1)'));
+  assert.ok(hostInUse.message.includes('[已脱敏]'));
+  assert.ok(!hostInUse.message.includes('leak'));
+
+  const hostInUseCountOnly = coreFault({
+    code: 'HOST_IN_USE_BY_DB',
+    message: '该主机仍被 1 个数据库连接作为 SSH 隧道引用，请先解绑',
+    retryable: false,
+  }).fault;
+  assert.ok(hostInUseCountOnly.message.includes('1 个数据库连接'));
+
+  // Unknown DB_*, STATE_*, and PROXY_* fall back to category-specific Chinese messages.
+  assert.equal(
+    coreFault({ code: 'DB_FUTURE_CODE', message: 'raw secret', retryable: true }).fault.message,
+    '数据库操作未完成，请检查连接配置、语法、权限或任务日志。',
+  );
+  assert.equal(
+    coreFault({ code: 'STATE_CORRUPT_CUSTOM', message: 'raw secret', retryable: false }).fault.message,
+    '本地状态数据操作未完成，请检查本机数据目录权限与磁盘空间。',
+  );
+  assert.equal(
+    coreFault({ code: 'PROXY_FUTURE_CODE', message: 'raw secret', retryable: true }).fault.message,
+    '代理连接未完成，请检查设置中的代理地址、协议与凭据。',
+  );
+});
+
+test('unified Chinese native menu covers all 29 menuActionIds on macOS and Windows/Linux', () => {
+  for (const platform of ['darwin', 'win32', 'linux'] as const) {
+    const fired: MenuActionId[] = [];
+    let quitCount = 0;
+    const template = buildMenuTemplate(platform, action => fired.push(action), () => { quitCount += 1; });
+    const labels = template.map(item => item.label);
+    if (platform === 'darwin') {
+      assert.deepEqual(labels, ['RelayDock', '文件', '编辑', '视图', '工具', '帮助']);
+    } else {
+      assert.deepEqual(labels, ['文件', '编辑', '视图', '工具', '帮助']);
+      const editMenu = template.find(item => item.label === '编辑');
+      const editItems = Array.isArray(editMenu?.submenu) ? editMenu.submenu : [];
+      for (const item of editItems) {
+        if ('role' in item && item.role) {
+          assert.equal(item.registerAccelerator, false, `Windows/Linux edit role ${item.role} must not hijack terminal shortcuts`);
+        }
+      }
+    }
+    for (const top of template) {
+      const items = Array.isArray(top.submenu) ? top.submenu : [];
+      for (const item of items) {
+        if (typeof item.click === 'function') {
+          item.click({} as never, undefined, {} as never);
+        }
+      }
+    }
+    assert.deepEqual(new Set(fired), new Set(menuActionIds));
+    assert.equal(fired.length, menuActionIds.length);
+    assert.equal(quitCount, platform === 'darwin' ? 0 : 1);
+  }
+});
+
+test('quitWarning adds only 2 DB RPC calls, warns on active DB jobs/txs, and tolerates METHOD_NOT_FOUND/UNKNOWN_METHOD', async () => {
+  function makeClient(overrides: Partial<Record<keyof CoreMethods, (params: unknown) => unknown>> = {}) {
+    const calls: { method: string; params: unknown }[] = [];
+    const client: CoreLifecycleClient = {
+      status: { ready: true },
+      hasPendingRequests: false,
+      async call(method, params) {
+        calls.push({ method, params });
+        const handler = overrides[method];
+        if (handler) return handler(params) as never;
+        return [] as never;
+      },
+    };
+    return { client, calls };
+  }
+
+  // 1. Clean idle state: verify exact 2 DB RPC calls
+  {
+    const { client, calls } = makeClient();
+    assert.equal(await computeQuitWarning(client, true), undefined);
+    const dbCalls = calls
+      .filter(c => c.method.startsWith('db.'))
+      .sort((a, b) => a.method.localeCompare(b.method));
+    assert.deepEqual(dbCalls, [
+      { method: 'db.job.list', params: { activeOnly: true } },
+      { method: 'db.session.list', params: {} },
+    ]);
+  }
+
+  // 2. METHOD_NOT_FOUND / UNKNOWN_METHOD fallback stays silent
+  for (const unsupportedCode of ['METHOD_NOT_FOUND', 'UNKNOWN_METHOD']) {
+    const { client } = makeClient({
+      'db.job.list': () => { throw new BridgeError(unsupportedCode, 'unsupported'); },
+      'db.session.list': () => { throw new BridgeError(unsupportedCode, 'unsupported'); },
+    });
+    assert.equal(await computeQuitWarning(client, true), undefined);
+  }
+
+  // 3. Active DB job warns
+  {
+    const { client } = makeClient({
+      'db.job.list': () => [{ id: 'j1', kind: 'dump_sql', state: 'running' }],
+    });
+    const warning = await computeQuitWarning(client, true);
+    assert.ok(warning && warning.includes('数据库后台'));
+  }
+
+  // 4. Uncommitted DB transaction warns (while non-tx sessions do not)
+  {
+    const { client } = makeClient({
+      'db.session.list': () => [
+        { sessionId: 's1', inTransaction: false },
+        { sessionId: 's2', inTransaction: true },
+      ],
+    });
+    const warning = await computeQuitWarning(client, true);
+    assert.ok(warning && warning.includes('1 个未提交的数据库事务'));
+  }
+
+  // 5. Combined DB job + terminal + DB transaction warns clearly
+  {
+    const { client } = makeClient({
+      'terminal.list': () => [{ sessionId: 't1' }],
+      'db.job.list': () => [{ id: 'j1', kind: 'import', state: 'running' }],
+      'db.session.list': () => [{ sessionId: 's1', inTransaction: true }],
+    });
+    const warning = await computeQuitWarning(client, true);
+    assert.ok(warning && warning.includes('1 项活动任务') && warning.includes('1 个已连接的终端会话') && warning.includes('1 个未提交的数据库事务'));
+  }
+
+  // 6. Real error on DB query does not get swallowed silently
+  {
+    const { client } = makeClient({
+      'db.job.list': () => { throw new BridgeError('CORE_TIMEOUT', 'timeout'); },
+    });
+    assert.equal(await computeQuitWarning(client, true), '无法确认是否仍有任务。');
+  }
+});
+
+test('closeOrphanDbSessions rolls back and closes tracked and listed sessions without failing on unsupported core', async () => {
+  const closed: { sessionId: string; forceRollback?: boolean }[] = [];
+  const client: CoreLifecycleClient = {
+    status: { ready: true },
+    hasPendingRequests: false,
+    async call(method, params) {
+      if (method === 'db.session.list') {
+        return [{ sessionId: 's-listed' }, { sessionId: 's-both' }] as never;
+      }
+      if (method === 'db.session.close') {
+        closed.push(params as { sessionId: string; forceRollback?: boolean });
+        return { ok: true, rolledBack: true } as never;
+      }
+      return [] as never;
+    },
+  };
+  await closeOrphanDbSessions(client, ['s-tracked', 's-both'], () => false);
+  assert.deepEqual(
+    closed.map(item => [item.sessionId, item.forceRollback]).sort(),
+    [
+      ['s-both', true],
+      ['s-listed', true],
+      ['s-tracked', true],
+    ],
+  );
+
+  // Gracefully tolerates UNKNOWN_METHOD when Go core does not implement db.session.* yet.
+  const unsupportedClient: CoreLifecycleClient = {
+    status: { ready: true },
+    hasPendingRequests: false,
+    async call() {
+      throw new BridgeError('UNKNOWN_METHOD', 'unsupported');
+    },
+  };
+  await assert.doesNotReject(() => closeOrphanDbSessions(unsupportedClient, ['s-1'], () => false));
+});
+
+test('FileGrants.export accepts dbSqlSave verbatim without log redaction while keeping export redaction and rejecting other purposes', () => fixture(async root => {
+  const scope = {};
+  const grants = new FileGrants(() => 0);
+
+  const sqlNewPath = join(root, 'query.sql');
+  const sqlContent = "SELECT * FROM users WHERE password = 'keep_sql_literal' AND api_key = 'demo_123';\n";
+  const sqlGrant = await grants.issue(scope, 'dbSqlSave', sqlNewPath);
+  await grants.export(scope, sqlGrant.token, sqlContent, () => true);
+  assert.equal(await readFile(sqlNewPath, 'utf8'), sqlContent);
+  // Single-use token consumption: reusing the consumed dbSqlSave token fails.
+  await assert.rejects(grants.export(scope, sqlGrant.token, sqlContent, () => true), code('DIALOG_TOKEN_INVALID'));
+
+  // Overwriting an existing .sql file works atomically and rejects TOCTOU changes.
+  const updatedSql = "UPDATE users SET token = 'raw_sql_value' WHERE id = 1;\n";
+  const overwriteGrant = await grants.issue(scope, 'dbSqlSave', sqlNewPath);
+  await grants.export(scope, overwriteGrant.token, updatedSql, () => true);
+  assert.equal(await readFile(sqlNewPath, 'utf8'), updatedSql);
+
+  const staleGrant = await grants.issue(scope, 'dbSqlSave', sqlNewPath);
+  await writeFile(sqlNewPath, '-- modified externally\n');
+  await assert.rejects(grants.export(scope, staleGrant.token, updatedSql, () => true), code('LOCAL_PATH_CHANGED'));
+  assert.equal(await readFile(sqlNewPath, 'utf8'), '-- modified externally\n');
+
+  // Standard 'export' purpose continues to redact credentials.
+  const logPath = join(root, 'audit.log');
+  const logGrant = await grants.issue(scope, 'export', logPath);
+  await grants.export(scope, logGrant.token, 'password="secret-value"\nok', () => true);
+  assert.equal(await readFile(logPath, 'utf8'), 'password=[已脱敏]\nok');
+
+  // Unrelated write/read purposes remain strictly rejected by FileGrants.export().
+  const otherSqlite = await grants.issue(scope, 'dbSqliteCreate', join(root, 'new.sqlite'));
+  const otherBlob = await grants.issue(scope, 'dbBlobExport', join(root, 'out.bin'));
+  const otherSqlRead = await grants.issue(scope, 'dbSqlOpen', sqlNewPath);
+  await assert.rejects(grants.export(scope, otherSqlite.token, 'SELECT 1;', () => true), code('DIALOG_TOKEN_INVALID'));
+  await assert.rejects(grants.export(scope, otherBlob.token, 'SELECT 1;', () => true), code('DIALOG_TOKEN_INVALID'));
+  await assert.rejects(grants.export(scope, otherSqlRead.token, 'SELECT 1;', () => true), code('DIALOG_TOKEN_INVALID'));
+}));
+
+test('DbWindowActivityTracker and cleanupOrphanDbActivities clean up monitor subscriptions, diff plans, and searches on reload', async () => {
+  const tracker = new DbWindowActivityTracker();
+
+  // Track active monitor subscriptions, diff plans, and searches.
+  tracker.trackMonitorSubscription('mon-1', 'mon-sess-1');
+  tracker.trackMonitorSubscription('mon-2', 'mon-sess-2');
+  tracker.trackMonitorSubscription('mon-3', 'mon-sess-3');
+  tracker.trackMonitorSubscription('mon-4', 'mon-sess-4');
+  tracker.trackDiffPlan('plan-active');
+  tracker.trackDiffPlan('plan-done');
+  tracker.trackDiffPlan('plan-cancelled');
+  tracker.trackSearch('search-active');
+  tracker.trackSearch('search-done');
+  tracker.trackSearch('search-cancelled');
+
+  // Out-of-order fast completion: done event arrives before track* call.
+  tracker.onCoreEvent({ topic: 'db.diff.done', data: { planId: 'plan-fast-done', status: 'succeeded' } });
+  tracker.trackDiffPlan('plan-fast-done');
+  tracker.onCoreEvent({ topic: 'db.search.done', data: { searchId: 'search-fast-done', status: 'succeeded' } });
+  tracker.trackSearch('search-fast-done');
+
+  // Normal removals via unsubscribe, cancel, and done/session-closed events.
+  tracker.untrackMonitorSubscription({ subscriptionId: 'mon-2' });
+  tracker.untrackMonitorSubscription({ sessionId: 'mon-sess-3' });
+  tracker.onCoreEvent({ topic: 'db.session.state', sessionId: 'mon-sess-4', data: { sessionId: 'mon-sess-4', state: 'closed' } });
+  tracker.onCoreEvent({ topic: 'db.diff.done', data: { planId: 'plan-done', status: 'succeeded' } });
+  tracker.untrackDiffPlan('plan-cancelled');
+  tracker.onCoreEvent({ topic: 'db.search.done', data: { searchId: 'search-done', status: 'succeeded' } });
+  tracker.untrackSearch('search-cancelled');
+
+  // Simulate window reload / navigation drain: only still-active items remain.
+  const drained = tracker.drain();
+  assert.equal(hasOrphanDbActivities(drained), true);
+  assert.deepEqual(drained, {
+    monitorSubscriptionIds: ['mon-1'],
+    diffPlanIds: ['plan-active'],
+    searchIds: ['search-active'],
+  });
+  // Second drain (e.g., render-process-gone followed by closed) yields empty set.
+  const drainedAgain = tracker.drain();
+  assert.equal(hasOrphanDbActivities(drainedAgain), false);
+  assert.deepEqual(drainedAgain, { monitorSubscriptionIds: [], diffPlanIds: [], searchIds: [] });
+
+  const calls: { method: string; params: unknown }[] = [];
+  const client: CoreLifecycleClient = {
+    status: { ready: true },
+    hasPendingRequests: false,
+    async call(method, params) {
+      calls.push({ method, params });
+      return { ok: true } as never;
+    },
+  };
+  await cleanupOrphanDbActivities(client, drained, () => false);
+  assert.deepEqual(calls, [
+    { method: 'db.monitor.unsubscribe', params: { subscriptionId: 'mon-1' } },
+    { method: 'db.diff.cancel', params: { planId: 'plan-active' } },
+    { method: 'db.search.cancel', params: { searchId: 'search-active' } },
+  ]);
+
+  // Empty unsubscribe params clears all tracked monitor subscriptions.
+  tracker.trackMonitorSubscription('mon-all-1', 's1');
+  tracker.trackMonitorSubscription('mon-all-2', 's2');
+  tracker.untrackMonitorSubscription({});
+  assert.equal(hasOrphanDbActivities(tracker.drain()), false);
+
+  // Respects shouldStop() and core.status.ready === false without dispatching RPCs.
+  const skippedCalls: string[] = [];
+  const readyClient: CoreLifecycleClient = {
+    status: { ready: true },
+    hasPendingRequests: false,
+    async call(method) {
+      skippedCalls.push(method);
+      return {} as never;
+    },
+  };
+  await cleanupOrphanDbActivities(readyClient, drained, () => true);
+  assert.equal(skippedCalls.length, 0);
+
+  const notReadyClient: CoreLifecycleClient = {
+    status: { ready: false },
+    hasPendingRequests: false,
+    async call(method) {
+      skippedCalls.push(method);
+      return {} as never;
+    },
+  };
+  await cleanupOrphanDbActivities(notReadyClient, drained, () => false);
+  assert.equal(skippedCalls.length, 0);
+
+  // Gracefully tolerates core errors / UNKNOWN_METHOD without throwing.
+  const failingClient: CoreLifecycleClient = {
+    status: { ready: true },
+    hasPendingRequests: false,
+    async call() {
+      throw new BridgeError('UNKNOWN_METHOD', 'unsupported');
+    },
+  };
+  await assert.doesNotReject(() => cleanupOrphanDbActivities(failingClient, drained, () => false));
+});
+
+test('FileGrants.exportBinary enforces dbDiagramExport single-use, PNG magic/16MiB, SVG XSS/external-link checks, and verbatim binary writes', () => fixture(async root => {
+  const scope = {};
+  const grants = new FileGrants(() => 0);
+
+  // Build synthetic PNG payload containing literal "password=keep" bytes to prove redactExport never corrupts binaries.
+  const pngBytes = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from('IHDR-synthetic-payload password="keep_binary_verbatim" token=1234', 'utf8'),
+  ]);
+  const pngB64 = pngBytes.toString('base64');
+  const pngDataUri = `data:image/png;base64,${pngB64}`;
+
+  // 1. PNG export via raw base64 and data URI prefix, writing exact bytes and returning bytesWritten.
+  const pngPath = join(root, 'er-diagram.png');
+  const gPng = await grants.issue(scope, 'dbDiagramExport', pngPath);
+  const writtenPng = await grants.exportBinary(gPng.token, scope, 'png', pngDataUri);
+  assert.deepEqual(writtenPng, { bytesWritten: pngBytes.length });
+  assert.deepEqual(await readFile(pngPath), pngBytes);
+  // Single-use: reusing consumed token fails.
+  await assert.rejects(grants.exportBinary(gPng.token, scope, 'png', pngB64), code('DIALOG_TOKEN_INVALID'));
+
+  // 2. Overwriting existing PNG atomically and rejecting TOCTOU changes.
+  const pngBytes2 = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from('updated-png-body', 'utf8'),
+  ]);
+  const gPngOverwrite = await grants.issue(scope, 'dbDiagramExport', pngPath);
+  assert.deepEqual(await grants.exportBinary(gPngOverwrite.token, scope, 'png', pngBytes2.toString('base64')), {
+    bytesWritten: pngBytes2.length,
+  });
+  assert.deepEqual(await readFile(pngPath), pngBytes2);
+
+  const gPngStale = await grants.issue(scope, 'dbDiagramExport', pngPath);
+  await writeFile(pngPath, Buffer.from('external-modification'));
+  await assert.rejects(grants.exportBinary(gPngStale.token, scope, 'png', pngB64), code('LOCAL_PATH_CHANGED'));
+  assert.equal((await readFile(pngPath)).toString('utf8'), 'external-modification');
+
+  // 3. Reject non-dbDiagramExport purposes (export, dbSqlSave, dbDataExport, dbModelExport).
+  const gExport = await grants.issue(scope, 'export', join(root, 'wrong-export.png'));
+  const gSqlSave = await grants.issue(scope, 'dbSqlSave', join(root, 'wrong-sql.png'));
+  const gDataExport = await grants.issue(scope, 'dbDataExport', join(root, 'wrong-data.png'));
+  await assert.rejects(grants.exportBinary(gExport.token, scope, 'png', pngB64), code('DIALOG_TOKEN_INVALID'));
+  await assert.rejects(grants.exportBinary(gSqlSave.token, scope, 'png', pngB64), code('DIALOG_TOKEN_INVALID'));
+  await assert.rejects(grants.exportBinary(gDataExport.token, scope, 'png', pngB64), code('DIALOG_TOKEN_INVALID'));
+
+  // 4. Invalid PNG magic / malformed base64 / > 16 MiB rejected WITHOUT consuming a valid grant.
+  const pngCheckPath = join(root, 'still-valid.png');
+  const gCheck = await grants.issue(scope, 'dbDiagramExport', pngCheckPath);
+  await assert.rejects(
+    grants.exportBinary(gCheck.token, scope, 'png', Buffer.from('\xff\xd8\xff\xe0JPEG').toString('base64')),
+    code('BAD_PARAMS'),
+  );
+  await assert.rejects(grants.exportBinary(gCheck.token, scope, 'png', 'not-valid-base64!!!'), code('BAD_PARAMS'));
+  await assert.rejects(grants.exportBinary(gCheck.token, scope, 'png', `data:image/jpeg;base64,${pngB64}`), code('BAD_PARAMS'));
+  assert.throws(
+    () => decodeAndValidatePng(Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(MAX_PNG_BYTES - 7),
+    ]).toString('base64')),
+    code('BAD_PARAMS'),
+  );
+  // Grant must still be intact after bad-payload rejections.
+  assert.deepEqual(await grants.exportBinary(gCheck.token, scope, 'png', pngB64), { bytesWritten: pngBytes.length });
+
+  // 5. SVG export: permits standard W3C xmlns + benign text (including 'online=true' and 'password=keep') verbatim.
+  const svgPath = join(root, 'er-diagram.svg');
+  const validSvg = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 400 200">',
+    '  <defs><linearGradient id="hdr"><stop offset="0%" stop-color="#1e293b"/></linearGradient></defs>',
+    '  <style>.tbl { fill: url(#hdr); }</style>',
+    '  <rect class="tbl" x="10" y="10" width="180" height="80"/>',
+    '  <text x="20" y="40">orders (online=true, password=keep)</text>',
+    '</svg>',
+  ].join('\n');
+  const gSvg = await grants.issue(scope, 'dbDiagramExport', svgPath);
+  const writtenSvg = await grants.exportBinary(gSvg.token, scope, 'svg', validSvg);
+  assert.deepEqual(writtenSvg, { bytesWritten: Buffer.byteLength(validSvg, 'utf8') });
+  assert.equal(await readFile(svgPath, 'utf8'), validSvg);
+  await assert.rejects(grants.exportBinary(gSvg.token, scope, 'svg', validSvg), code('DIALOG_TOKEN_INVALID'));
+
+  // 6. SVG security rejections: missing <svg>, <script>, javascript:, entity-obfuscated javascript:, on*=, external http(s)://, non-W3C xmlns, CSS @import/url(), > 8 MiB.
+  const badSvgs = [
+    '<div>not an svg</div>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><SCRIPT>alert(1)</SCRIPT></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>',
+    '<svg/onclick=alert(1)></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect x="1"onmouseover="evil()"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><text>x</text></a></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><a href="&#106;avascript:alert(1)"><text>x</text></a></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.invalid/track.png"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><image xlink:href="http://evil.invalid/track.png"/></svg>',
+    '<svg xmlns="https://evil.invalid/ns"><rect width="10" height="10"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><a href="http://www.w3.org/evil"><text>x</text></a></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>@import url("https://evil.invalid/a.css");</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:url(http://evil.invalid/a.png)}</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><text>leak https://evil.invalid/x</text></svg>',
+    `<svg xmlns="http://www.w3.org/2000/svg">${'a'.repeat(MAX_SVG_BYTES)}</svg>`,
+  ];
+  for (const bad of badSvgs) {
+    assert.throws(() => validateAndEncodeSvg(bad), code('BAD_PARAMS'), `expected SVG to be rejected: ${bad.slice(0, 80)}`);
+  }
+}));
+
+test('dialog.printPdf sanitizes HTML, injects strict CSP, locks down requests, and reserves/commits dbDiagramExport atomically', () => fixture(async root => {
+  const pngStub = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]).toString('base64');
+
+  // 1. Safe offline HTML (including inline SVG, data:image/png, and benign table text with '<', 'only=1', and URL prose) passes and gets CSP + escaped title.
+  const safeFragment = [
+    '<style>body { font-family: sans-serif; } .card { border: 1px solid #cbd5e1; }</style>',
+    '<div class="card">',
+    '  <h1>订单报表</h1>',
+    `  <img src="data:image/png;base64,${pngStub}" alt="chart"/>`,
+    '  <svg xmlns="http://www.w3.org/2000/svg" width="80" height="20"><rect width="80" height="20"/></svg>',
+    '  <table><tr><td>only=1 &amp; a < b</td><td>参考地址 https://docs.invalid/guide</td></tr></table>',
+    '</div>',
+  ].join('\n');
+  assert.equal(sanitizePrintHtml(safeFragment), safeFragment);
+  const wrappedDoc = buildPrintHtmlDocument(safeFragment, '报表 <2026> & "测试"');
+  assert.ok(wrappedDoc.includes(PRINT_PDF_CSP));
+  assert.ok(wrappedDoc.includes('<title>报表 &lt;2026&gt; &amp; &quot;测试&quot;</title>'));
+
+  const fullDoc = '<!DOCTYPE html><html><head><style>h1{color:#111}</style></head><body><h1>Hi</h1></body></html>';
+  const injectedDoc = buildPrintHtmlDocument(fullDoc, 'BI 报表');
+  assert.ok(injectedDoc.includes(PRINT_PDF_CSP));
+  assert.ok(injectedDoc.includes('<title>BI 报表</title>'));
+
+  // 2. Reject unsafe HTML constructs and > 8 MiB HTML.
+  const badHtmlCases = [
+    '<script>alert(1)</script>',
+    '<div>ok</div><SCRIPT src="a.js"></SCRIPT>',
+    '<iframe src="about:blank"></iframe>',
+    '<object data="data:text/html,hi"></object>',
+    '<embed src="x.swf">',
+    '<img src="x" onerror="alert(1)">',
+    '<div onmouseover = "evil()">hover</div>',
+    '<a href="javascript:alert(1)">click</a>',
+    '<a href="&#x6a;avascript:alert(1)">click</a>',
+    '<img src="https://evil.invalid/pixel.png">',
+    '<img src="http://evil.invalid/pixel.png">',
+    '<img src="//evil.invalid/pixel.png">',
+    '<img srcset="https://evil.invalid/a.png 2x">',
+    '<a href="https://evil.invalid/phish">link</a>',
+    '<link rel="stylesheet" href="https://cdn.invalid/app.css">',
+    '<style>@import url("https://cdn.invalid/app.css");</style>',
+    '<style>body { background-image: url("https://evil.invalid/bg.png"); }</style>',
+    '<div style="background:url(http://evil.invalid/bg.png)">x</div>',
+    '<meta http-equiv="refresh" content="0;url=https://evil.invalid/">',
+    '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.invalid/a.png"/></svg>',
+    '<svg xmlns="https://evil.invalid/ns"></svg>',
+    `<div>${'x'.repeat(MAX_PDF_HTML_BYTES)}</div>`,
+  ];
+  for (const badHtml of badHtmlCases) {
+    assert.throws(() => sanitizePrintHtml(badHtml), code('BAD_PARAMS'), `expected HTML to be rejected: ${badHtml.slice(0, 80)}`);
+  }
+
+  // 3. Request allowlist for offscreen print session blocks all external URLs and unexpected file/resource types.
+  const allowedHtml = join(root, 'document.html');
+  const otherLocal = join(root, 'other.html');
+  await Promise.all([writeFile(allowedHtml, '<html></html>'), writeFile(otherLocal, '<html></html>')]);
+  const allowedSet = new Set([allowedHtml]);
+  assert.equal(isPrintRequestAllowed(allowedSet, pathToFileURL(allowedHtml).href, 'mainFrame'), true);
+  assert.equal(isPrintRequestAllowed(allowedSet, `data:image/png;base64,${pngStub}`, 'image'), true);
+  assert.equal(isPrintRequestAllowed(allowedSet, pathToFileURL(allowedHtml).href, 'subFrame'), false);
+  assert.equal(isPrintRequestAllowed(allowedSet, pathToFileURL(otherLocal).href, 'mainFrame'), false);
+  assert.equal(isPrintRequestAllowed(allowedSet, 'https://evil.invalid/a.png', 'image'), false);
+  assert.equal(isPrintRequestAllowed(allowedSet, 'http://127.0.0.1:8080/api', 'xhr'), false);
+  assert.equal(isPrintRequestAllowed(allowedSet, 'data:text/html,<script>1</script>', 'mainFrame'), false);
+  assert.equal(isPrintRequestAllowed(allowedSet, 'data:image/svg+xml,<svg/>', 'image'), false);
+
+  // 4. FileGrants.reserve + writeAuthorizedBytes: prevents concurrent reuse, keeps target untouched on render failure, consumes on commit.
+  const scope = {};
+  const grants = new FileGrants(() => 0);
+  const pdfPath = join(root, 'report.pdf');
+  await writeFile(pdfPath, Buffer.from('%PDF-1.4\noriginal-content'));
+  const gPdf = await grants.issue(scope, 'dbDiagramExport', pdfPath);
+
+  // Reserve for in-flight PDF render: concurrent reserve or exportBinary on same token must fail.
+  const releaseFailedRender = await grants.reserve(gPdf.token, scope, ['dbDiagramExport']);
+  await assert.rejects(grants.reserve(gPdf.token, scope, ['dbDiagramExport']), code('DIALOG_TOKEN_INVALID'));
+  await assert.rejects(
+    grants.writeAuthorizedBytes(gPdf.token, scope, ['dbDiagramExport'], Buffer.from('%PDF-1.4\nrace')),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  // Simulated render failure releases reservation without damaging target file.
+  releaseFailedRender();
+  assert.equal((await readFile(pdfPath)).toString('utf8'), '%PDF-1.4\noriginal-content');
+
+  // Retry succeeds: reserve -> render -> commit via writeAuthorizedBytes({ fromReserved: true }).
+  const releaseSuccess = await grants.reserve(gPdf.token, scope, ['dbDiagramExport']);
+  const renderedPdf = Buffer.from('%PDF-1.4\n%synthetic-rendered-report-bytes\n%%EOF\n');
+  try {
+    // Disallowed window scope rejects without modifying file.
+    await assert.rejects(
+      grants.writeAuthorizedBytes(gPdf.token, scope, ['dbDiagramExport'], renderedPdf, () => false, { fromReserved: true }),
+      code('DIALOG_TOKEN_INVALID'),
+    );
+    assert.equal((await readFile(pdfPath)).toString('utf8'), '%PDF-1.4\noriginal-content');
+
+    const res = await grants.writeAuthorizedBytes(
+      gPdf.token,
+      scope,
+      ['dbDiagramExport'],
+      renderedPdf,
+      () => true,
+      { fromReserved: true },
+    );
+    assert.deepEqual(res, { bytesWritten: renderedPdf.length });
+  } finally {
+    releaseSuccess();
+  }
+  assert.deepEqual(await readFile(pdfPath), renderedPdf);
+  // Token is consumed after successful commit.
+  await assert.rejects(grants.reserve(gPdf.token, scope, ['dbDiagramExport']), code('DIALOG_TOKEN_INVALID'));
+}));
+
+

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"remoteinstaller.local/core/internal/assets"
+	"remoteinstaller.local/core/internal/dbms"
 	"remoteinstaller.local/core/internal/imagebuild"
 	"remoteinstaller.local/core/internal/operations"
 	"remoteinstaller.local/core/internal/remote"
@@ -77,17 +78,40 @@ func run() error {
 		return fmt.Errorf("无法初始化镜像打包服务")
 	}
 	defer img.Close()
+	dbSvc, err := dbms.New(st, rem, st.Dir, srv.Emit)
+	if err != nil {
+		return fmt.Errorf("无法初始化数据库工作台服务")
+	}
+	defer dbSvc.Close()
 	go func() { <-ctx.Done(); _ = os.Stdin.Close() }()
 	return srv.Serve(ctx, os.Stdin, func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 		switch {
 		case method == "hello":
-			return map[string]any{"selected": rpc.Version, "version": version, "platform": runtime.GOOS, "arch": runtime.GOARCH, "capabilities": []string{"host.probe", "operation.detect", "operation.install", "operation.uninstall", "resources", "resources.remote", "terminal", "files", "migration", "image.build", "image.deploy"}}, nil
+			return map[string]any{
+				"selected": rpc.Version,
+				"version":  version,
+				"platform": runtime.GOOS,
+				"arch":     runtime.GOARCH,
+				"capabilities": []string{
+					"host.probe", "operation.detect", "operation.install", "operation.uninstall",
+					"resources", "resources.remote", "terminal", "files", "migration", "image.build", "image.deploy",
+					"db.connections", "db.sessions", "db.meta", "db.query", "db.data", "db.redis", "db.redis.pubsub",
+					"db.mongo", "db.import", "db.export", "db.profiles", "db.backups", "db.sqlite.remoteSync",
+					"db.jobs", "db.jobs.remoteDump", "db.jobs.transfer", "db.jobs.schemaSync", "db.jobs.dataSync", "db.jobs.dataGen",
+					"db.diff", "db.datagen", "db.monitor", "db.admin", "db.search",
+					"db.model", "db.bi", "db.automation",
+					"db.engine.sqlite", "db.engine.mysql", "db.engine.mariadb", "db.engine.postgresql",
+					"db.engine.redis", "db.engine.mssql", "db.engine.oracle", "db.engine.mongodb",
+				},
+			}, nil
 		case method == "catalog.list" || strings.HasPrefix(method, "resource."):
 			return as.Handle(ctx, method, raw)
 		case strings.HasPrefix(method, "operation."):
 			return ops.Handle(ctx, method, raw)
 		case strings.HasPrefix(method, "image."):
 			return img.Handle(ctx, method, raw)
+		case strings.HasPrefix(method, "db."):
+			return dbSvc.Handle(ctx, method, raw)
 		case method == "host.probe" || method == "host.save" || method == "custom.run" || strings.HasPrefix(method, "terminal.") || strings.HasPrefix(method, "files."):
 			return rem.Handle(ctx, method, raw)
 		case method == "host.list" || method == "host.delete" || strings.HasPrefix(method, "custom.") || strings.HasPrefix(method, "settings.") || strings.HasPrefix(method, "migration."):

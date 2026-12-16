@@ -1,9 +1,10 @@
 import { TextDecoder } from 'node:util';
-import { MAX_FRAME, VERSION, type CoreEvent, type Fault } from '../../../../packages/protocol/index';
+import { MAX_FRAME, VERSION, mainProcessEventTopics, type CoreEvent, type Fault } from '../../../../packages/protocol/index';
 import { DesktopFault } from './faults';
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const has = (object: object, key: string) => Object.hasOwn(object, key);
+const blockedCoreEventTopics = new Set<string>(mainProcessEventTopics);
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object') return false;
@@ -46,10 +47,11 @@ export function decodeFrame(bytes: Buffer): CoreFrame {
     }
   }
   if (value.type === 'event' && keysAre(value, ['v', 'type', 'topic', 'taskId', 'sessionId', 'seq', 'data']) &&
-      typeof value.topic === 'string' && /^[a-z][a-zA-Z0-9_.-]{0,79}$/u.test(value.topic) && value.topic !== 'core.status' &&
+      typeof value.topic === 'string' && /^[a-z][a-zA-Z0-9_.-]{0,79}$/u.test(value.topic) &&
+      !blockedCoreEventTopics.has(value.topic) &&
       has(value, 'data') && (!has(value, 'taskId') || validID(value.taskId)) &&
       (!has(value, 'sessionId') || validID(value.sessionId)) &&
-      (!has(value, 'seq') || (typeof value.seq === 'number' && Number.isSafeInteger(value.seq) && value.seq >= 0))) {
+      (!has(value, 'seq') || (typeof value.seq === 'number' && Number.isSafeInteger(value.seq) && value.seq >= 1))) {
     return value as unknown as CoreEvent;
   }
   throw new DesktopFault('BAD_FRAME');

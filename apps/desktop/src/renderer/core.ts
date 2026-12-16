@@ -1,5 +1,5 @@
 import { activeStates } from '@relaydock/protocol';
-import type { AppStatus, Bridge, Host, Kind, Methods, Task, TaskState } from '@relaydock/protocol';
+import type { AppStatus, Bridge, DbJobKind, DbJobSummary, Host, Kind, Methods, Task, TaskState } from '@relaydock/protocol';
 
 export type CoreStatus = Methods['core.status'][1];
 export type Tone = 'neutral' | 'info' | 'good' | 'warn' | 'error';
@@ -7,6 +7,19 @@ export type Tone = 'neutral' | 'info' | 'good' | 'warn' | 'error';
 export function readBridge(): Bridge | undefined {
   const bridge = (window as Window & { relayDock?: Bridge }).relayDock;
   return typeof bridge?.call === 'function' && typeof bridge.subscribe === 'function' ? bridge : undefined;
+}
+
+export function extractFaultCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  if ('code' in error && typeof error.code === 'string' && error.code) return error.code;
+  if ('fault' in error && error.fault && typeof error.fault === 'object' && 'code' in error.fault && typeof error.fault.code === 'string') {
+    return error.fault.code;
+  }
+  if ('message' in error && typeof error.message === 'string') {
+    const match = /\b(BAD_PARAMS|HOST_IN_USE_BY_DB|DB_[A-Z_]+|STATE_[A-Z_]+|HOST_KEY_CHANGED|TRUST_REQUIRED)\b/.exec(error.message);
+    if (match) return match[1];
+  }
+  return undefined;
 }
 
 export function faultText(error: unknown, secrets: readonly (string | undefined)[] = []): string {
@@ -41,6 +54,26 @@ export function requestKey(): string {
 
 export const kindLabel: Record<Kind, string> = { detect: '检测', install: '安装', uninstall: '卸载' };
 
+export const dbManagedAppIds: ReadonlySet<string> = new Set(['mysql', 'mariadb', 'redis', 'postgresql', 'mongodb']);
+
+export function isDbManagedApp(appId: string): boolean {
+  return dbManagedAppIds.has(appId.trim().toLowerCase());
+}
+
+export const dbJobKindLabels: Record<DbJobKind, string> = {
+  import: '数据导入',
+  export: '数据导出',
+  transfer: '数据传输',
+  schema_sync: '结构同步',
+  data_sync: '数据同步',
+  dump_sql: '转储 SQL',
+  run_sql_file: '运行 SQL 文件',
+  backup: '逻辑备份',
+  restore: '备份还原',
+  data_gen: '数据生成',
+  batch_run: '自动化批处理',
+};
+
 export const taskLabels: Record<TaskState, { label: string; tone: Tone }> = {
   queued: { label: '已排队', tone: 'neutral' },
   preflight: { label: '预检中', tone: 'info' },
@@ -68,7 +101,7 @@ export function taskStageLabel(stage: string): string {
   return scriptStageLabels.get(stage) ?? stage;
 }
 
-export function isActive(task: Task): boolean {
+export function isActive(task: Pick<Task, 'state'> | Pick<DbJobSummary, 'state'>): boolean {
   return activeStates.includes(task.state);
 }
 

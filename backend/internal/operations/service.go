@@ -51,11 +51,14 @@ type Task struct {
 }
 
 type AppStatus struct {
-	Installed *bool  `json:"installed"`
-	Running   *bool  `json:"running"`
-	Version   string `json:"version,omitempty"`
-	Port      int    `json:"port,omitempty"`
-	Residue   bool   `json:"residue,omitempty"`
+	Installed            *bool  `json:"installed"`
+	Running              *bool  `json:"running"`
+	Version              string `json:"version,omitempty"`
+	Port                 int    `json:"port,omitempty"`
+	Residue              bool   `json:"residue,omitempty"`
+	BindAddress          string `json:"bindAddress,omitempty"`
+	ConfigPath           string `json:"configPath,omitempty"`
+	AllowRemoteEffective *bool  `json:"allowRemoteEffective,omitempty"`
 }
 
 type TaskLog struct {
@@ -388,6 +391,8 @@ func (s *Service) work(j *job) {
 	j.cancel()
 	if out.status != nil {
 		out.status.Version = j.plan.redact.text(out.status.Version, 96)
+		out.status.BindAddress = j.plan.redact.text(out.status.BindAddress, 256)
+		out.status.ConfigPath = j.plan.redact.text(out.status.ConfigPath, 512)
 	}
 	_ = s.transition(j, out.state, out.state, out.message, j.task.Percent, out.status, "task.state")
 	delete(s.jobs, j.id)

@@ -1,10 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { IpcRendererEvent } from 'electron';
-import { coreMethods } from '@relaydock/protocol';
 import type { Bridge, CoreEvent, Fault, Methods, Result } from '@relaydock/protocol';
-import { CALL_CHANNEL, EVENT_CHANNEL, desktopMethods } from './channels';
+import { CALL_CHANNEL, EVENT_CHANNEL, allowedEventTopics, allowedMethods } from './channels';
 
-const allowed = new Set<string>([...coreMethods, ...desktopMethods]);
+const allowed = new Set<string>(allowedMethods);
+const allowedTopics = new Set<string>(allowedEventTopics);
 
 const bridge: Bridge = {
   async call<K extends keyof Methods>(method: K, params: Methods[K][0]): Promise<Methods[K][1]> {
@@ -25,6 +25,9 @@ const bridge: Bridge = {
   subscribe(listener) {
     if (typeof listener !== 'function') throw new TypeError('需要传入事件监听函数。');
     const receive = (_event: IpcRendererEvent, data: CoreEvent) => {
+      if (!data || typeof data !== 'object' || typeof data.topic !== 'string' || !allowedTopics.has(data.topic)) {
+        return;
+      }
       try {
         listener(data);
       } catch {

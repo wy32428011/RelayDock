@@ -1,32 +1,51 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, session } from 'electron';
-import type { IpcMainInvokeEvent, OpenDialogOptions, Session, WebContents } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, session } from 'electron';
+import type { IpcMainInvokeEvent, Session, WebContents } from 'electron';
 import { lstatSync, mkdirSync } from 'node:fs';
-import { lstat } from 'node:fs/promises';
+import { lstat, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { activeDownloadStates, activeStates, MAX_FRAME } from '@relaydock/protocol';
-import type { CoreEvent, CoreMethods, Result, TerminalSession } from '@relaydock/protocol';
+import { MAX_FRAME, VERSION } from '@relaydock/protocol';
+import type { CoreEvent, CoreMethods, DialogBinaryFormat, DialogPdfPageSize, MenuActionId, Result } from '@relaydock/protocol';
 import { CALL_CHANNEL, EVENT_CHANNEL } from '../preload/channels';
 import { readClipboardFilePaths } from './clipboard-files';
 import { CoreProcess } from './core';
+import { buildPrintHtmlDocument, isPrintRequestAllowed } from './diagram-export';
+import { buildSaveDialogOptions, isWritePurpose, openDialogOptions } from './dialogs';
 import { BridgeError, publicFault } from './faults';
 import { FileGrants } from './file-grants';
 import type { GrantScope } from './file-grants';
+import {
+  DbWindowActivityTracker,
+  cleanupOrphanDbActivities,
+  closeOrphanDbSessions,
+  computeQuitWarning,
+  hasOrphanDbActivities,
+  listActiveTerminals,
+} from './lifecycle';
+import { buildMenuTemplate, isMenuActionId } from './menu';
 import { isRecord } from './protocol';
 import { isMethod, isSessionPermissionAllowed, validate } from './validation';
 import type { Purpose, SessionPermissionContext } from './validation';
-import { APP_ID, PRODUCT_NAME, corePaths, rendererPath, rendererRequestAllowed, userDataPath } from './paths';
+import { APP_ID, PRODUCT_NAME, corePaths, localPath, rendererPath, rendererRequestAllowed, userDataPath } from './paths';
 import { AppUpdater } from './updater';
 
 const rendererRoot = join(__dirname, 'renderer');
 const rendererEntry = join(rendererRoot, 'index.html');
 const preload = join(__dirname, 'preload.cjs');
 const fileGrants = new FileGrants();
+const PRINT_PDF_TIMEOUT_MS = 60_000;
+const MAX_CONCURRENT_PRINTS = 2;
+const activePrintFiles = new Set<string>();
+const activePrintWindows = new Set<BrowserWindow>();
+let printSession: Session | undefined;
 
 interface WindowContext {
   window: BrowserWindow;
   scope: GrantScope;
   picking: boolean;
   loaded: boolean;
+  dbSessions: Set<string>;
+  dbActivities: DbWindowActivityTracker;
 }
 let workspace: WindowContext | undefined;
 let updater: AppUpdater | undefined;
@@ -37,6 +56,11 @@ let coreWasReady = false;
 
 function publish(event: CoreEvent): void {
   if (event.topic === 'core.status' && isRecord(event.data) && event.data.ready === true) coreWasReady = true;
+  if (event.topic === 'db.session.state' && isRecord(event.data) && event.data.state === 'closed') {
+    const sessionId = typeof event.data.sessionId === 'string' ? event.data.sessionId : event.sessionId;
+    if (sessionId) workspace?.dbSessions.delete(sessionId);
+  }
+  workspace?.dbActivities.onCoreEvent(event);
   const current = workspace;
   if (!current || current.window.isDestroyed()) return;
   const contents = current.window.webContents;
@@ -48,6 +72,12 @@ function publish(event: CoreEvent): void {
     // Rendering may have stopped while the core was emitting an event.
   }
 }
+
+function publishMenuAction(action: MenuActionId): void {
+  if (!isMenuActionId(action) || quitting) return;
+  publish({ v: VERSION, type: 'event', topic: 'menu.action', data: { action } });
+}
+
 const core = new CoreProcess(publish);
 
 function trustedPermissionContext(
@@ -95,6 +125,13 @@ function resetGrants(context: WindowContext): void {
   context.scope = {};
 }
 
+function takeTrackedDbSessions(context: WindowContext): string[] {
+  if (context.dbSessions.size === 0) return [];
+  const ids = Array.from(context.dbSessions);
+  context.dbSessions.clear();
+  return ids;
+}
+
 function createWindow(ui: Session): void {
   const window = new BrowserWindow({
     title: PRODUCT_NAME,
@@ -110,7 +147,14 @@ function createWindow(ui: Session): void {
       allowRunningInsecureContent: false, devTools: !app.isPackaged,
     },
   });
-  const context: WindowContext = { window, scope: {}, picking: false, loaded: false };
+  const context: WindowContext = {
+    window,
+    scope: {},
+    picking: false,
+    loaded: false,
+    dbSessions: new Set(),
+    dbActivities: new DbWindowActivityTracker(),
+  };
   workspace = context;
   const contents = window.webContents;
   contents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -124,15 +168,30 @@ function createWindow(ui: Session): void {
   contents.on('did-start-navigation', details => {
     if (!details.isMainFrame || details.isSameDocument) return;
     resetGrants(context);
+    const trackedDbSessions = takeTrackedDbSessions(context);
+    const trackedDbActivities = context.dbActivities.drain();
     if (context.loaded) {
       context.loaded = false;
       void closeOrphanTerminals();
+      void closeOrphanDbSessions(core, trackedDbSessions, () => quitting);
+      void cleanupOrphanDbActivities(core, trackedDbActivities, () => quitting);
+    } else {
+      if (trackedDbSessions.length > 0) {
+        void closeOrphanDbSessions(core, trackedDbSessions, () => quitting);
+      }
+      if (hasOrphanDbActivities(trackedDbActivities)) {
+        void cleanupOrphanDbActivities(core, trackedDbActivities, () => quitting);
+      }
     }
   });
   contents.on('render-process-gone', () => {
     context.loaded = false;
     resetGrants(context);
+    const trackedDbSessions = takeTrackedDbSessions(context);
+    const trackedDbActivities = context.dbActivities.drain();
     void closeOrphanTerminals();
+    void closeOrphanDbSessions(core, trackedDbSessions, () => quitting);
+    void cleanupOrphanDbActivities(core, trackedDbActivities, () => quitting);
   });
   window.once('ready-to-show', () => {
     if (!window.isDestroyed() && !allowQuit) window.show();
@@ -145,6 +204,12 @@ function createWindow(ui: Session): void {
   window.on('session-end', () => core.forceKill());
   window.once('closed', () => {
     resetGrants(context);
+    const trackedDbSessions = takeTrackedDbSessions(context);
+    const trackedDbActivities = context.dbActivities.drain();
+    if (!quitting) {
+      void closeOrphanDbSessions(core, trackedDbSessions, () => quitting);
+      void cleanupOrphanDbActivities(core, trackedDbActivities, () => quitting);
+    }
     if (workspace === context) workspace = undefined;
   });
   void window.loadFile(rendererEntry).catch(() => {
@@ -165,26 +230,6 @@ function trustedContext(event: IpcMainInvokeEvent): WindowContext | undefined {
   return undefined;
 }
 
-const openOptions: Record<Exclude<Purpose, 'download' | 'export' | 'imageExport'>, OpenDialogOptions> = {
-  key: { title: '选择 SSH 私钥', buttonLabel: '选择私钥', properties: ['openFile', 'showHiddenFiles'] },
-  upload: { title: '选择上传文件', buttonLabel: '选择文件', properties: ['openFile'] },
-  uploadDirectory: { title: '选择上传文件夹', buttonLabel: '选择文件夹', properties: ['openDirectory'] },
-  resource: { title: '选择离线资源目录', buttonLabel: '选择目录', properties: ['openDirectory'] },
-  resourceArchive: { title: '选择离线资源压缩包（.zip / .tar.gz）', buttonLabel: '选择压缩包', properties: ['openFile'], filters: [
-    { name: '离线资源压缩包', extensions: ['zip', 'gz', 'tgz'] }, { name: '所有文件', extensions: ['*'] },
-  ] },
-  migration: { title: '选择旧版数据库的只读快照', buttonLabel: '选择快照', properties: ['openFile'], filters: [
-    { name: 'SQLite 快照', extensions: ['db', 'sqlite', 'sqlite3', 'bak'] }, { name: '所有文件', extensions: ['*'] },
-  ] },
-  imageSourceFile: { title: '选择本地应用文件（.jar / .war / .go / 二进制）', buttonLabel: '选择文件', properties: ['openFile'], filters: [
-    { name: '应用文件', extensions: ['jar', 'war', 'go', 'py'] }, { name: '所有文件', extensions: ['*'] },
-  ] },
-  imageSourceDirectory: { title: '选择本地项目或产物目录', buttonLabel: '选择目录', properties: ['openDirectory'] },
-  imageArchive: { title: '选择本地 Docker 镜像包', buttonLabel: '选择镜像包', properties: ['openFile'], filters: [
-    { name: 'Docker 镜像归档', extensions: ['gz', 'tar', 'tgz'] }, { name: '所有文件', extensions: ['*'] },
-  ] },
-};
-
 async function pick(
   context: WindowContext,
   purpose: Purpose,
@@ -196,22 +241,11 @@ async function pick(
   const scope = context.scope;
   try {
     let path: string | undefined;
-    if (purpose === 'download' || purpose === 'export' || purpose === 'imageExport') {
-      const exporting = purpose === 'export';
-      const imageExporting = purpose === 'imageExport';
-      const result = await dialog.showSaveDialog(context.window, {
-        title: imageExporting ? '选择 Docker 镜像包导出位置' : exporting ? '选择导出位置' : '保存远端文件',
-        buttonLabel: imageExporting ? '导出镜像包' : exporting ? '导出' : '保存',
-        defaultPath: imageExporting ? (defaultName || 'app-image.tar.gz') : exporting ? (defaultName || 'RelayDock.log') : (defaultName || '远端文件'),
-        ...(imageExporting
-          ? { filters: [{ name: 'Docker 镜像包 (.tar.gz / .tar)', extensions: ['tar.gz', 'gz', 'tar'] }, { name: '所有文件', extensions: ['*'] }] }
-          : exporting
-            ? { filters: [{ name: '日志和文本', extensions: ['log', 'txt', 'yml', 'yaml'] }, { name: '所有文件', extensions: ['*'] }] }
-            : {}),
-      });
+    if (isWritePurpose(purpose)) {
+      const result = await dialog.showSaveDialog(context.window, buildSaveDialogOptions(purpose, defaultName));
       if (!result.canceled) path = result.filePath;
     } else {
-      const result = await dialog.showOpenDialog(context.window, openOptions[purpose]);
+      const result = await dialog.showOpenDialog(context.window, openDialogOptions[purpose]);
       if (!result.canceled && result.filePaths.length === 1) path = result.filePaths[0];
     }
     if (!path) return null;
@@ -252,6 +286,106 @@ async function readClipboardFiles(
     throw new BridgeError('BAD_SENDER', '当前窗口授权已失效，请重新操作。');
   }
   return results;
+}
+
+function getPrintSession(): Session {
+  if (printSession) return printSession;
+  const isolated = session.fromPartition('relaydock-print', { cache: false });
+  isolated.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  isolated.setPermissionCheckHandler(() => false);
+  isolated.setDevicePermissionHandler(() => false);
+  isolated.setDisplayMediaRequestHandler((_request, callback) => callback({}));
+  isolated.on('will-download', event => event.preventDefault());
+  isolated.webRequest.onBeforeRequest((request, callback) => {
+    callback({ cancel: !isPrintRequestAllowed(activePrintFiles, request.url, request.resourceType) });
+  });
+  printSession = isolated;
+  return isolated;
+}
+
+async function renderHtmlToPdf(
+  documentHtml: string,
+  options: { landscape: boolean; pageSize: DialogPdfPageSize },
+): Promise<Buffer> {
+  if (activePrintWindows.size >= MAX_CONCURRENT_PRINTS) {
+    throw new BridgeError('BUSY', '正在导出其他 PDF 文档，请稍候重试。', true);
+  }
+  const tempDir = await mkdtemp(join(tmpdir(), 'relaydock-print-'));
+  let allowedPath: string | undefined;
+  let printWindow: BrowserWindow | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const resolvedDir = await realpath(tempDir);
+    const htmlFile = join(resolvedDir, 'document.html');
+    await writeFile(htmlFile, documentHtml, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    allowedPath = localPath(htmlFile);
+    if (!allowedPath) throw new BridgeError('PDF_EXPORT_FAILED', '无法创建受控 PDF 导出临时文档。');
+    activePrintFiles.add(allowedPath);
+
+    const isolatedSession = getPrintSession();
+    printWindow = new BrowserWindow({
+      show: false,
+      width: 1280,
+      height: 900,
+      backgroundColor: '#ffffff',
+      webPreferences: {
+        session: isolatedSession,
+        nodeIntegration: false,
+        nodeIntegrationInSubFrames: false,
+        nodeIntegrationInWorker: false,
+        contextIsolation: true,
+        sandbox: true,
+        webviewTag: false,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        javascript: false,
+        plugins: false,
+        devTools: false,
+      },
+    });
+    activePrintWindows.add(printWindow);
+    const contents = printWindow.webContents;
+    contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    contents.on('will-navigate', event => event.preventDefault());
+    contents.on('will-frame-navigate', event => event.preventDefault());
+    contents.on('will-redirect', event => event.preventDefault());
+    contents.on('will-attach-webview', event => event.preventDefault());
+
+    const activeWindow = printWindow;
+    const renderPromise = (async () => {
+      await activeWindow.loadFile(htmlFile);
+      return contents.printToPDF({
+        printBackground: true,
+        landscape: options.landscape,
+        pageSize: options.pageSize,
+      });
+    })();
+    renderPromise.catch(() => undefined);
+
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        if (!activeWindow.isDestroyed()) activeWindow.destroy();
+        reject(new BridgeError('TIMEOUT', 'PDF 渲染超时，请缩小导出内容后重试。', true));
+      }, PRINT_PDF_TIMEOUT_MS);
+    });
+
+    const pdfBytes = await Promise.race([renderPromise, timeoutPromise]);
+    if (!Buffer.isBuffer(pdfBytes) || pdfBytes.length === 0) {
+      throw new BridgeError('PDF_EXPORT_FAILED', 'PDF 导出未生成有效数据，请重试。');
+    }
+    return pdfBytes;
+  } catch (error) {
+    if (error instanceof BridgeError) throw error;
+    throw new BridgeError('PDF_EXPORT_FAILED', 'PDF 导出失败，请检查导出内容或目标路径后重试。');
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (printWindow) {
+      activePrintWindows.delete(printWindow);
+      if (!printWindow.isDestroyed()) printWindow.destroy();
+    }
+    if (allowedPath) activePrintFiles.delete(allowedPath);
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
 }
 
 function registerCalls(): void {
@@ -301,6 +435,43 @@ function registerCalls(): void {
         await fileGrants.export(scope, input.token, text, stillAllowed);
         return { ok: true, result: { ok: true } };
       }
+      if (method === 'dialog.exportBinary') {
+        return {
+          ok: true,
+          result: await fileGrants.exportBinary(
+            input.token,
+            scope,
+            input.format as DialogBinaryFormat,
+            input.data as string,
+            stillAllowed,
+          ),
+        };
+      }
+      if (method === 'dialog.printPdf') {
+        const documentHtml = buildPrintHtmlDocument(input.html as string, input.title as string);
+        const release = await fileGrants.reserve(input.token, scope, ['dbDiagramExport']);
+        try {
+          if (!stillAllowed()) throw new BridgeError('BAD_SENDER', '当前窗口授权已失效，请重新操作。');
+          const pdfBytes = await renderHtmlToPdf(documentHtml, {
+            landscape: input.landscape === true,
+            pageSize: (input.pageSize as DialogPdfPageSize | undefined) ?? 'A4',
+          });
+          if (!stillAllowed()) throw new BridgeError('BAD_SENDER', '当前窗口授权已失效，请重新操作。');
+          return {
+            ok: true,
+            result: await fileGrants.writeAuthorizedBytes(
+              input.token,
+              scope,
+              ['dbDiagramExport'],
+              pdfBytes,
+              stillAllowed,
+              { fromReserved: true },
+            ),
+          };
+        } finally {
+          release();
+        }
+      }
       if (method === 'clipboard.readFiles') {
         return { ok: true, result: await readClipboardFiles(scope, stillAllowed) };
       }
@@ -322,10 +493,89 @@ function registerCalls(): void {
           throw new BridgeError('CLIPBOARD_UNAVAILABLE', '无法写入系统剪贴板，请稍后重试。', true);
         }
       }
+      if (method === 'notify.show') {
+        if (!Notification.isSupported()) {
+          return { ok: true, result: { shown: false } };
+        }
+        try {
+          const notification = new Notification({
+            title: (input.title as string).trim(),
+            body: (input.body as string).trim(),
+          });
+          notification.on('click', () => {
+            const current = workspace?.window;
+            if (!current || current.isDestroyed() || quitting) return;
+            if (current.isMinimized()) current.restore();
+            current.show();
+            current.focus();
+          });
+          notification.show();
+          return { ok: true, result: { shown: true } };
+        } catch {
+          return { ok: true, result: { shown: false } };
+        }
+      }
       if (!core.status.ready) throw new BridgeError('CORE_UNAVAILABLE', core.status.detail ?? '本地核心尚未就绪。');
       const params = await fileGrants.translate(method, input, scope);
       if (!stillAllowed()) throw new BridgeError('BAD_SENDER', '当前窗口授权已失效，请重新操作。');
       const result = await core.call(method, params as CoreMethods[typeof method][0]);
+      const rawResult: unknown = result;
+      if (method === 'db.session.open' && isRecord(rawResult) && typeof rawResult.sessionId === 'string' && rawResult.sessionId.length > 0) {
+        const openedSessionId = rawResult.sessionId;
+        if (!stillAllowed()) {
+          void core.call('db.session.close', { sessionId: openedSessionId, forceRollback: true }, 2000).catch(() => undefined);
+          throw new BridgeError('BAD_SENDER', '当前窗口授权已失效，请重新操作。');
+        }
+        context.dbSessions.add(openedSessionId);
+      } else if (method === 'db.session.close' && typeof input.sessionId === 'string') {
+        context.dbSessions.delete(input.sessionId);
+      } else if (
+        method === 'db.monitor.subscribe' &&
+        isRecord(rawResult) &&
+        typeof rawResult.subscriptionId === 'string' &&
+        rawResult.subscriptionId.length > 0
+      ) {
+        const subscriptionId = rawResult.subscriptionId;
+        const monitorSessionId = typeof rawResult.sessionId === 'string' ? rawResult.sessionId : undefined;
+        if (!stillAllowed()) {
+          void core.call('db.monitor.unsubscribe', { subscriptionId }, 2000).catch(() => undefined);
+          throw new BridgeError('BAD_SENDER', '当前窗口授权已失效，请重新操作。');
+        }
+        context.dbActivities.trackMonitorSubscription(subscriptionId, monitorSessionId);
+      } else if (method === 'db.monitor.unsubscribe') {
+        context.dbActivities.untrackMonitorSubscription({
+          subscriptionId: typeof input.subscriptionId === 'string' ? input.subscriptionId : undefined,
+          sessionId: typeof input.sessionId === 'string' ? input.sessionId : undefined,
+        });
+      } else if (
+        (method === 'db.diff.schemaPlan' || method === 'db.diff.dataPlan') &&
+        isRecord(rawResult) &&
+        typeof rawResult.planId === 'string' &&
+        rawResult.planId.length > 0
+      ) {
+        const planId = rawResult.planId;
+        if (!stillAllowed()) {
+          void core.call('db.diff.cancel', { planId }, 2000).catch(() => undefined);
+          throw new BridgeError('BAD_SENDER', '当前窗口授权已失效，请重新操作。');
+        }
+        context.dbActivities.trackDiffPlan(planId);
+      } else if (method === 'db.diff.cancel' && typeof input.planId === 'string') {
+        context.dbActivities.untrackDiffPlan(input.planId);
+      } else if (
+        method === 'db.search.start' &&
+        isRecord(rawResult) &&
+        typeof rawResult.searchId === 'string' &&
+        rawResult.searchId.length > 0
+      ) {
+        const searchId = rawResult.searchId;
+        if (!stillAllowed()) {
+          void core.call('db.search.cancel', { searchId }, 2000).catch(() => undefined);
+          throw new BridgeError('BAD_SENDER', '当前窗口授权已失效，请重新操作。');
+        }
+        context.dbActivities.trackSearch(searchId);
+      } else if (method === 'db.search.cancel' && typeof input.searchId === 'string') {
+        context.dbActivities.untrackSearch(input.searchId);
+      }
       return { ok: true, result };
     } catch (error) {
       return { ok: false, error: publicFault(error) };
@@ -333,20 +583,10 @@ function registerCalls(): void {
   });
 }
 
-async function listActiveTerminals(timeout = 1500): Promise<TerminalSession[]> {
-  if (!core.status.ready) return [];
-  try {
-    const sessions = await core.call('terminal.list', {}, timeout);
-    return Array.isArray(sessions) ? sessions : [];
-  } catch {
-    return [];
-  }
-}
-
 async function closeOrphanTerminals(): Promise<void> {
   if (quitting || !core.status.ready) return;
   try {
-    const sessions = await listActiveTerminals(2000);
+    const sessions = await listActiveTerminals(core, 2000);
     const sessionIds = sessions
       .map(session => session?.sessionId)
       .filter((sessionId): sessionId is string => typeof sessionId === 'string' && sessionId.length > 0);
@@ -364,59 +604,8 @@ async function closeOrphanTerminals(): Promise<void> {
   }
 }
 
-function countUniqueTasks<T extends { id: string }>(lists: T[][]): number {
-  const ids = new Set<string>();
-  let anonymous = 0;
-  for (const list of lists) {
-    for (const item of list) {
-      if (typeof item?.id === 'string' && item.id) ids.add(item.id);
-      else anonymous += 1;
-    }
-  }
-  return ids.size + anonymous;
-}
-
 async function quitWarning(): Promise<string | undefined> {
-  if (!core.status.ready) return coreWasReady ? '无法确认是否仍有任务。' : undefined;
-  if (core.hasPendingRequests) return '本地核心仍在处理请求。';
-  const terminalsPromise = listActiveTerminals(1500);
-  try {
-    const [opLists, imgLists, dlList, terminals] = await Promise.all([
-      Promise.all(activeStates.map(state => core.call('operation.list', { state, limit: 200 }, 1500))),
-      Promise.all(activeStates.map(state => core.call('image.task.list', { state, limit: 200 }, 1500))),
-      core.call('resource.download.list', {}, 1500),
-      terminalsPromise,
-    ]);
-    const terminalCount = terminals.length;
-    if (opLists.some(list => !Array.isArray(list)) || imgLists.some(list => !Array.isArray(list)) || !Array.isArray(dlList)) {
-      return terminalCount > 0
-        ? `当前有 ${terminalCount} 个已连接的终端会话，且无法确认是否仍有活动任务。`
-        : '无法确认是否仍有任务。';
-    }
-    const opCount = countUniqueTasks(opLists);
-    const imgCount = countUniqueTasks(imgLists);
-    const dlCount = dlList.filter(item => activeDownloadStates.includes(item.state)).length;
-    const activeTaskCount = opCount + imgCount + dlCount;
-    const activeLabels = [
-      ...(opCount > 0 ? ['部署'] : []),
-      ...(imgCount > 0 ? ['镜像打包/分发'] : []),
-      ...(dlCount > 0 ? ['离线资源下载/校验'] : []),
-    ];
-    if (activeTaskCount > 0 && terminalCount > 0) {
-      return `当前有 ${activeTaskCount} 项活动任务和 ${terminalCount} 个已连接的终端会话，现在退出将中断终端连接并取消尚未完成的本地任务。`;
-    }
-    if (terminalCount > 0) {
-      return `当前有 ${terminalCount} 个已连接的终端会话，现在退出将断开所有远端终端连接。`;
-    }
-    if (activeLabels.length > 0) return `仍有${activeLabels.join('与')}任务在等待或运行。`;
-    return undefined;
-  } catch {
-    const terminals = await terminalsPromise;
-    if (terminals.length > 0) {
-      return `当前有 ${terminals.length} 个已连接的终端会话，且无法确认是否仍有活动任务。`;
-    }
-    return '无法确认是否仍有任务。';
-  }
+  return computeQuitWarning(core, coreWasReady);
 }
 
 async function requestQuit(installerPath?: string): Promise<boolean> {
@@ -445,6 +634,10 @@ async function requestQuit(installerPath?: string): Promise<boolean> {
       }
       resetGrants(context);
     }
+    for (const printWindow of activePrintWindows) {
+      if (!printWindow.isDestroyed()) printWindow.destroy();
+    }
+    activePrintWindows.clear();
     updater?.cancel();
     await core.stop();
     if (installerPath && updater) {
@@ -500,35 +693,9 @@ export function runDesktop(): void {
   process.once('exit', () => core.forceKill());
   void app.whenReady().then(() => {
     if (quitting) return;
-    Menu.setApplicationMenu(process.platform === 'darwin' ? Menu.buildFromTemplate([
-      { label: PRODUCT_NAME, submenu: [
-        { role: 'about', label: `关于 ${PRODUCT_NAME}` },
-        { type: 'separator' },
-        { role: 'services', label: '服务' },
-        { type: 'separator' },
-        { role: 'hide', label: `隐藏 ${PRODUCT_NAME}` },
-        { role: 'hideOthers', label: '隐藏其他应用' },
-        { role: 'unhide', label: '全部显示' },
-        { type: 'separator' },
-        { role: 'quit', label: `退出 ${PRODUCT_NAME}` },
-      ] },
-      { label: '编辑', submenu: [
-        { role: 'undo', label: '撤销' },
-        { role: 'redo', label: '重做' },
-        { type: 'separator' },
-        { role: 'cut', label: '剪切' },
-        { role: 'copy', label: '复制' },
-        { role: 'paste', label: '粘贴' },
-        { role: 'pasteAndMatchStyle', label: '粘贴并匹配样式' },
-        { role: 'delete', label: '删除' },
-        { role: 'selectAll', label: '全选' },
-        { type: 'separator' },
-        { label: '朗读', submenu: [
-          { role: 'startSpeaking', label: '开始朗读' },
-          { role: 'stopSpeaking', label: '停止朗读' },
-        ] },
-      ] },
-    ]) : null);
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate(buildMenuTemplate(process.platform, publishMenuAction, () => { void requestQuit(); })),
+    );
     const ui = session.fromPartition('relaydock-ui');
     secureSession(ui);
     const customApiUrl = !app.isPackaged ? process.env.RELAYDOCK_UPDATE_API_URL : undefined;

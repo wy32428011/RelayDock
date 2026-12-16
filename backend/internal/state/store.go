@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zalando/go-keyring"
@@ -25,23 +26,27 @@ import (
 
 const databaseName = "state.db"
 const applicationID = 0x52494e53 // RINS
-const schemaVersion = 1
+const schemaVersion = 2
 
 // DefaultVersion is used for standalone core builds that do not set a release version.
-const DefaultVersion = "0.1.17"
+const DefaultVersion = "0.1.18"
 
 type Store struct {
 	DB      *sql.DB
 	Dir     string
 	Version string // Set at startup when the core is built with a different version.
 
-	vault      secretVault
-	service    string
-	secretGate chan struct{}
-	session    map[string]Credential
-	migration  chan struct{}
-	preview    *pendingPreview
-	transport  http.RoundTripper // nil uses a private transport with the configured proxy
+	vault        secretVault
+	service      string
+	secretGate   chan struct{}
+	session      map[string]Credential
+	sessionMu    sync.RWMutex
+	sessionByRef map[string]sessionSecretEntry
+	sessionByKey map[sessionSecretKey]string
+	staged       map[string]time.Time
+	migration    chan struct{}
+	preview      *pendingPreview
+	transport    http.RoundTripper // nil uses a private transport with the configured proxy
 }
 
 type queryer interface {
@@ -112,20 +117,33 @@ func openWithVault(dir string, vault secretVault) (*Store, error) {
 	}
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(4)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := initialize(ctx, db); err != nil {
+	if err := initialize(ctx, db, dir); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	s := &Store{
 		DB: db, Dir: dir, Version: DefaultVersion, vault: vault,
-		service:    "RelayDock." + textDigest(canonicalPath(dir))[:32],
-		secretGate: make(chan struct{}, 1), session: make(map[string]Credential), migration: make(chan struct{}, 1),
+		service:      "RelayDock." + textDigest(canonicalPath(dir))[:32],
+		secretGate:   make(chan struct{}, 1),
+		session:      make(map[string]Credential),
+		sessionByRef: make(map[string]sessionSecretEntry),
+		sessionByKey: make(map[sessionSecretKey]string),
+		staged:       make(map[string]time.Time),
+		migration:    make(chan struct{}, 1),
 	}
 	// A core is started by a single-instance desktop app. Unreferenced vault
 	// entries left by an interrupted write are safe to clean on the next open.
 	s.collectSecrets(ctx)
+	if _, err := s.InterruptActiveDbJobs(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if _, err := s.InterruptRunningAutomationRuns(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -171,27 +189,40 @@ func (s *Store) Close() error {
 	s.secretGate <- struct{}{}
 	defer func() { <-s.secretGate }()
 	clear(s.session)
+	s.sessionMu.Lock()
+	clear(s.sessionByRef)
+	clear(s.sessionByKey)
+	clear(s.staged)
+	s.sessionMu.Unlock()
 	s.preview = nil
 	return s.DB.Close()
 }
 
-func initialize(ctx context.Context, db *sql.DB) error {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+func initialize(ctx context.Context, db *sql.DB, dir string) error {
 	var appID, version int
-	if err := tx.QueryRowContext(ctx, `PRAGMA application_id`).Scan(&appID); err != nil {
+	if err := db.QueryRowContext(ctx, `PRAGMA application_id`).Scan(&appID); err != nil {
 		return err
 	}
-	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
 	switch {
 	case appID == applicationID && version == schemaVersion:
-		// Future schema transitions must take a verified backup before upgrading.
+		// Already initialized at current schema version.
+	case appID == applicationID && version == 1:
+		// Take and verify a consistent backup (including WAL frames) outside any transaction before upgrading.
+		if _, err := backupV1Database(ctx, db, dir); err != nil {
+			return err
+		}
+		if err := migrateV1ToV2(ctx, db); err != nil {
+			return err
+		}
 	case appID == 0 && version == 0:
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
 		var objects int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'`).Scan(&objects); err != nil {
 			return err
@@ -202,19 +233,28 @@ func initialize(ctx context.Context, db *sql.DB) error {
 		if _, err := tx.ExecContext(ctx, schemaV1); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, schemaV2); err != nil {
+			return err
+		}
 		for _, seed := range defaultCustomApps() {
 			if err := writeCustom(ctx, tx, seed); err != nil {
 				return err
 			}
 		}
+		if err := seedDefaultDbQuerySnippets(ctx, tx); err != nil {
+			return err
+		}
+		if err := checkForeignKeys(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id=%d; PRAGMA user_version=%d", applicationID, schemaVersion)); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
 			return err
 		}
 	default:
 		return errors.New("不支持的新版数据库版本或标识；未改写数据库")
-	}
-	if err := tx.Commit(); err != nil {
-		return err
 	}
 	var journal string
 	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode=WAL`).Scan(&journal); err != nil {
@@ -222,6 +262,44 @@ func initialize(ctx context.Context, db *sql.DB) error {
 	}
 	if !strings.EqualFold(journal, "wal") {
 		return errors.New("无法启用 SQLite WAL")
+	}
+	return nil
+}
+
+func migrateV1ToV2(ctx context.Context, db *sql.DB) error {
+	// db is opened with _txlock=immediate so BeginTx acquires a BEGIN IMMEDIATE write reservation.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return rpc.Error("STATE_MIGRATION_FAILED", fmt.Sprintf("无法启动数据库升级事务：%v", err))
+	}
+	defer tx.Rollback()
+	var appID, version int
+	if err := tx.QueryRowContext(ctx, `PRAGMA application_id`).Scan(&appID); err != nil {
+		return rpc.Error("STATE_MIGRATION_FAILED", "升级前读取数据库标识失败")
+	}
+	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return rpc.Error("STATE_MIGRATION_FAILED", "升级前读取数据库版本失败")
+	}
+	if appID == applicationID && version == schemaVersion {
+		return tx.Commit()
+	}
+	if appID != applicationID || version != 1 {
+		return rpc.Error("STATE_MIGRATION_FAILED", "数据库版本在升级期间发生变化；已取消升级")
+	}
+	if _, err := tx.ExecContext(ctx, schemaV2); err != nil {
+		return rpc.Error("STATE_MIGRATION_FAILED", fmt.Sprintf("创建 v2 数据库表结构失败：%v", err))
+	}
+	if err := seedDefaultDbQuerySnippets(ctx, tx); err != nil {
+		return rpc.Error("STATE_MIGRATION_FAILED", fmt.Sprintf("初始化内置查询代码片段失败：%v", err))
+	}
+	if err := checkForeignKeys(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {
+		return rpc.Error("STATE_MIGRATION_FAILED", "写入数据库版本号失败；已回滚升级")
+	}
+	if err := tx.Commit(); err != nil {
+		return rpc.Error("STATE_MIGRATION_FAILED", "提交数据库升级事务失败；已回滚升级")
 	}
 	return nil
 }

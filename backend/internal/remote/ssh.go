@@ -35,12 +35,27 @@ func (s *Service) discoverFingerprint(ctx context.Context, h state.Host, timeout
 }
 
 func (s *Service) connect(ctx context.Context, h state.Host, timeout time.Duration, expected string, auth ssh.AuthMethod) (*ssh.Client, string, error) {
+	return s.connectTarget(ctx, endpoint(h), h.Username, timeout, expected, auth, nil)
+}
+
+func (s *Service) connectTarget(ctx context.Context, destination, username string, timeout time.Duration, expected string, auth ssh.AuthMethod, dialTCP func(context.Context, string) (net.Conn, error)) (*ssh.Client, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	destination := endpoint(h)
-	dialer := net.Dialer{}
-	raw, err := dialer.DialContext(ctx, "tcp", destination)
+	var (
+		raw net.Conn
+		err error
+	)
+	if dialTCP != nil {
+		raw, err = dialTCP(ctx, destination)
+	} else {
+		var dialer net.Dialer
+		raw, err = dialer.DialContext(ctx, "tcp", destination)
+	}
 	if err != nil {
+		var fault *rpc.Fault
+		if errors.As(err, &fault) {
+			return nil, "", err
+		}
 		return nil, "", sshFault(ctx, err)
 	}
 	conn := &trackedConn{Conn: raw, owner: s}
@@ -69,7 +84,7 @@ func (s *Service) connect(ctx context.Context, h state.Host, timeout time.Durati
 	var fingerprint string
 	var firstKey sync.Once
 	cfg := &ssh.ClientConfig{
-		User: h.Username,
+		User: username,
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			observed := ssh.FingerprintSHA256(key)
 			firstKey.Do(func() { fingerprint = observed })
@@ -153,7 +168,9 @@ func authMethod(kind string, cred state.Credential) (ssh.AuthMethod, error) {
 		if cred.Secret == "" {
 			return nil, rpc.Error("KEY_PASSPHRASE_REQUIRED", "此私钥已加密，请输入私钥口令")
 		}
-		signer, err = ssh.ParsePrivateKeyWithPassphrase(data, []byte(cred.Secret))
+		pass := []byte(cred.Secret)
+		defer clear(pass)
+		signer, err = ssh.ParsePrivateKeyWithPassphrase(data, pass)
 		if err != nil {
 			return nil, rpc.Error("KEY_PASSPHRASE_INVALID", "无法解锁私钥，请检查口令和密钥格式")
 		}

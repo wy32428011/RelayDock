@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -297,6 +298,67 @@ func (s *Store) saveHost(ctx context.Context, h Host, cred Credential, remember 
 	return h, nil
 }
 
+// HostConnectionRef identifies a database connection referencing a RelayDock host SSH tunnel.
+type HostConnectionRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// HostInUseError is returned when deleting a host still referenced by database connections.
+// It unwraps to an *rpc.Fault with code HOST_IN_USE_BY_DB.
+type HostInUseError struct {
+	HostID      string              `json:"hostId"`
+	Count       int                 `json:"count"`
+	Connections []HostConnectionRef `json:"connections"`
+	fault       *rpc.Fault
+}
+
+func (e *HostInUseError) Error() string { return e.fault.Message }
+func (e *HostInUseError) Unwrap() error { return e.fault }
+
+func queryHostDbConnections(ctx context.Context, q queryer, hostID string) ([]HostConnectionRef, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, name FROM db_connections WHERE ssh_host_id=? ORDER BY name COLLATE NOCASE, id`, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	refs := []HostConnectionRef{}
+	for rows.Next() {
+		var r HostConnectionRef
+		if err := rows.Scan(&r.ID, &r.Name); err != nil {
+			return nil, err
+		}
+		refs = append(refs, r)
+	}
+	return refs, rows.Err()
+}
+
+func newHostInUseError(hostID string, refs []HostConnectionRef) error {
+	const maxDisplay = 5
+	labels := make([]string, 0, min(len(refs), maxDisplay))
+	for i, r := range refs {
+		if i >= maxDisplay {
+			break
+		}
+		if r.Name != "" {
+			labels = append(labels, fmt.Sprintf("%s (%s)", r.Name, r.ID))
+		} else {
+			labels = append(labels, r.ID)
+		}
+	}
+	summary := strings.Join(labels, "、")
+	if len(refs) > maxDisplay {
+		summary += fmt.Sprintf(" 等共 %d 个连接", len(refs))
+	}
+	msg := fmt.Sprintf("该主机正被 %d 个数据库连接作为 SSH 隧道引用（%s），请先解除绑定或删除相关连接后再删除主机", len(refs), summary)
+	return &HostInUseError{
+		HostID:      hostID,
+		Count:       len(refs),
+		Connections: refs,
+		fault:       &rpc.Fault{Code: "HOST_IN_USE_BY_DB", Message: msg},
+	}
+}
+
 func (s *Store) deleteHost(ctx context.Context, id string) error {
 	if err := acquire(ctx, s.secretGate); err != nil {
 		return err
@@ -315,6 +377,13 @@ func (s *Store) deleteHost(ctx context.Context, id string) error {
 	}
 	if err != nil {
 		return err
+	}
+	refs, err := queryHostDbConnections(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if len(refs) > 0 {
+		return newHostInUseError(id, refs)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM hosts WHERE id=?`, id); err != nil {
 		return err
@@ -372,6 +441,7 @@ func (s *Store) collectSecrets(ctx context.Context) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT g.ref FROM vault_gc g
 		WHERE NOT EXISTS(SELECT 1 FROM hosts h WHERE h.credential_ref=g.ref)
 		  AND NOT EXISTS(SELECT 1 FROM preference_credentials p WHERE p.ref=g.ref)
+		  AND NOT EXISTS(SELECT 1 FROM secret_refs r WHERE r.ref=g.ref)
 		LIMIT 64`)
 	if err != nil {
 		return
@@ -391,6 +461,9 @@ func (s *Store) collectSecrets(ctx context.Context) {
 	for _, ref := range refs {
 		if ctx.Err() != nil {
 			return
+		}
+		if s.isStagedFresh(ref) {
+			continue
 		}
 		if validRef(ref) {
 			if err := s.vault.Delete(s.service, ref); err != nil && !errors.Is(err, keyring.ErrNotFound) {

@@ -41,6 +41,21 @@ get_mariadb_port() {
     echo "3306"
 }
 
+get_mariadb_bind_address() {
+    local file
+    local bind_address
+
+    while IFS= read -r file; do
+        bind_address=$(grep -E '^[[:space:]]*bind-address([[:space:]]*=|[[:space:]]+)' "$file" 2>/dev/null | head -n 1 | sed -E 's/^[[:space:]]*bind-address([[:space:]]*=[[:space:]]*|[[:space:]]+)//' | sed -E 's/[[:space:]]*#.*$//' | sed -E 's/[[:space:]]+$//' | tr -d '\r')
+        if [ -n "$bind_address" ]; then
+            echo "$bind_address"
+            return 0
+        fi
+    done < <(get_config_candidates)
+
+    echo "unknown"
+}
+
 find_mariadb_client_command() {
     command -v mariadb 2>/dev/null || command -v mysql 2>/dev/null || true
 }
@@ -59,6 +74,7 @@ verify_tcp_sql_ready() {
 MARIADB_PORT=$(get_mariadb_port)
 CONFIG_PATH=$(printf '%s,' $(get_config_candidates) 2>/dev/null | sed 's/,$//')
 [ -z "$CONFIG_PATH" ] && CONFIG_PATH="unknown"
+BIND_ADDRESS=$(get_mariadb_bind_address)
 
 SERVICE_NAME="unknown"
 SERVICE_STATUS="not-found"
@@ -166,6 +182,7 @@ echo "PORT: $MARIADB_PORT"
 echo "SERVICE_NAME: ${SERVICE_NAME:-unknown}"
 echo "SERVICE_STATUS: ${SERVICE_STATUS:-unknown}"
 echo "CONFIG_PATH: ${CONFIG_PATH:-unknown}"
+echo "BIND_ADDRESS: ${BIND_ADDRESS:-unknown}"
 echo "READY: ${READY:-false}"
 echo "PACKAGE_INSTALLED: ${package_installed:-false}"
 echo "SERVICE_ONLY_STALE: ${service_only_stale:-false}"

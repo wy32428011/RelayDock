@@ -1,13 +1,14 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { ArrowLeft, ChevronDown, ChevronRight, FileKey, Fingerprint, Folder, Plus, Search, Server, ShieldCheck, Terminal, Trash2 } from 'lucide-react';
-import type { Bridge, Host, HostDraft, Probe } from '@relaydock/protocol';
-import { endpoint, faultText, hostEligibility, osLabel } from './core';
+import { ArrowLeft, ChevronDown, ChevronRight, Database, FileKey, Fingerprint, Folder, Plus, Search, Server, ShieldCheck, Terminal, Trash2 } from 'lucide-react';
+import type { Bridge, DbConnection, Host, HostDraft, Probe } from '@relaydock/protocol';
+import { endpoint, extractFaultCode, faultText, hostEligibility, osLabel } from './core';
 import { Badge, EmptyState, Modal, Notice, Spinner } from './ui';
 
-export function HostRail({ hosts, selectedId, ready, loading, error, onAdd, onSelect, onOpenTerminal, tools }: {
+export function HostRail({ hosts, selectedId, ready, loading, error, onAdd, onSelect, onOpenTerminal, hostDbCounts, onOpenHostDb, tools }: {
   hosts: Host[]; selectedId?: string; ready: boolean; loading: boolean; error: string;
-  onAdd: () => void; onSelect: (id: string) => void; onOpenTerminal?: (id: string) => void; tools: ReactNode;
+  onAdd: () => void; onSelect: (id: string) => void; onOpenTerminal?: (id: string) => void;
+  hostDbCounts?: ReadonlyMap<string, number>; onOpenHostDb?: (id: string) => void; tools: ReactNode;
 }) {
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -54,11 +55,16 @@ export function HostRail({ hosts, selectedId, ready, loading, error, onAdd, onSe
           </button>
           {open && <ul className="host-list">{members.map((host) => {
             const restriction = hostEligibility(host);
+            const dbCount = hostDbCounts?.get(host.id) ?? 0;
             return <li key={host.id} className="host-list-item">
               <button className="host-row" aria-current={selectedId === host.id ? 'true' : undefined} title={`${host.name} (${endpoint(host)})`} onClick={() => onSelect(host.id)}>
                 <Server size={16} aria-hidden="true" /><span className="host-row-label"><strong>{host.name}</strong><small>{endpoint(host)}</small></span>
                 {restriction && <span className="host-attention" title={restriction}><span className="sr-only">{restriction}</span></span>}
               </button>
+              {dbCount > 0 && onOpenHostDb && <button type="button" className="host-row-db" disabled={!ready}
+                aria-label={`管理 ${host.name} 关联的 ${dbCount} 个数据库连接`}
+                title={`管理 ${host.name} 关联的 ${dbCount} 个数据库连接`}
+                onClick={() => onOpenHostDb(host.id)}><Database size={12} aria-hidden="true" /><span>{dbCount}</span></button>}
               {onOpenTerminal && <button type="button" className="host-row-open" disabled={!ready}
                 aria-label={`打开 ${host.name} 终端`}
                 title={ready ? (restriction ? `打开 ${host.name} 终端（${restriction}）` : `打开 ${host.name} 终端`) : '桌面核心未就绪'}
@@ -239,11 +245,29 @@ export function HostDialog({ api, host, available, onCancel, onSaved }: {
   </Modal>;
 }
 
-export function RemoveHostDialog({ api, host, available, onCancel, onRemoved }: {
-  api: Bridge; host: Host; available: boolean; onCancel: () => void; onRemoved: () => void;
+export function RemoveHostDialog({ api, host, available, linkedDbConnections, onManageHostDb, onCancel, onRemoved }: {
+  api: Bridge; host: Host; available: boolean;
+  linkedDbConnections?: DbConnection[];
+  onManageHostDb?: (hostId: string) => void;
+  onCancel: () => void; onRemoved: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [inUseByDb, setInUseByDb] = useState(false);
+  const [checkedLinked, setCheckedLinked] = useState<DbConnection[]>(linkedDbConnections ?? []);
+
+  useEffect(() => {
+    if (linkedDbConnections && linkedDbConnections.length > 0) {
+      setCheckedLinked(linkedDbConnections);
+      return;
+    }
+    if (!available) return;
+    let live = true;
+    api.call('db.connection.list', { sshHostId: host.id })
+      .then((list) => { if (live && Array.isArray(list)) setCheckedLinked(list); })
+      .catch(() => { /* Ignore when DB service is unavailable in older cores or partial mocks. */ });
+    return () => { live = false; };
+  }, [api, available, host.id, linkedDbConnections]);
 
   async function remove() {
     setBusy(true);
@@ -252,13 +276,34 @@ export function RemoveHostDialog({ api, host, available, onCancel, onRemoved }: 
       const reply = await api.call('host.delete', { id: host.id });
       if (!reply.ok) throw new Error('未能移除主机。');
       onRemoved();
-    } catch (cause) { setError(faultText(cause)); }
-    finally { setBusy(false); }
+    } catch (cause) {
+      const code = extractFaultCode(cause);
+      if (code === 'HOST_IN_USE_BY_DB') setInUseByDb(true);
+      setError(faultText(cause));
+    } finally { setBusy(false); }
   }
 
   return <Modal title="移除主机？" description="仅移除本地记录，不会连接服务器或卸载应用。" onDismiss={onCancel} busy={busy}>
     <div className="rd-dialog-body">
       <dl className="review-data"><div><dt>本地主机记录</dt><dd>{host.name}<code>{endpoint(host)}</code></dd></div></dl>
+      {(checkedLinked.length > 0 || inUseByDb) && (
+        <Notice tone="warn">
+          <div>
+            <strong>{checkedLinked.length > 0 ? `该主机正被 ${checkedLinked.length} 个数据库连接作为 SSH 隧道引用：` : '该主机正被数据库连接作为 SSH 隧道引用。'}</strong>
+            {checkedLinked.length > 0 && (
+              <ul>{checkedLinked.map((conn) => <li key={conn.id}>{conn.name}</li>)}</ul>
+            )}
+            <p>请先在数据库工作台中解除绑定或删除相关连接，然后再移除主机。</p>
+            {onManageHostDb && (
+              <div className="rd-actions">
+                <button type="button" className="rd-button primary" onClick={() => onManageHostDb(host.id)}>
+                  <Database size={14} aria-hidden="true" />前往数据库工作台解绑
+                </button>
+              </div>
+            )}
+          </div>
+        </Notice>
+      )}
       {error && <Notice tone="error">{error}</Notice>}
     </div>
     <footer className="rd-dialog-footer">

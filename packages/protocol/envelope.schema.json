@@ -7,9 +7,10 @@
   ],
   "$defs": {
     "id": {"type":"string","maxLength":100},
-    "request": {"type":"object","additionalProperties":false,"required":["v","type","id","method","params"],"properties":{"v":{"const":1},"type":{"const":"request"},"id":{"allOf":[{"$ref":"#/$defs/id"},{"type":"string","minLength":1}]},"method":{"type":"string","minLength":1},"params":{"type":"object"}}},
+    "nonEmptyId": {"type":"string","minLength":1,"maxLength":100},
+    "request": {"type":"object","additionalProperties":false,"required":["v","type","id","method","params"],"properties":{"v":{"const":1},"type":{"const":"request"},"id":{"$ref":"#/$defs/nonEmptyId"},"method":{"type":"string","minLength":1},"params":{"type":"object"}}},
     "success": {"type":"object","additionalProperties":false,"required":["v","type","id","ok","result"],"properties":{"v":{"const":1},"type":{"const":"response"},"id":{"$ref":"#/$defs/id"},"ok":{"const":true},"result":{}}},
     "failure": {"type":"object","additionalProperties":false,"required":["v","type","id","ok","error"],"properties":{"v":{"const":1},"type":{"const":"response"},"id":{"$ref":"#/$defs/id"},"ok":{"const":false},"error":{"type":"object","additionalProperties":false,"required":["code","message","retryable"],"properties":{"code":{"type":"string","minLength":1},"message":{"type":"string"},"retryable":{"type":"boolean"}}}}},
-    "event": {"type":"object","additionalProperties":false,"required":["v","type","topic","data"],"properties":{"v":{"const":1},"type":{"const":"event"},"topic":{"type":"string","minLength":1},"taskId":{"$ref":"#/$defs/id"},"sessionId":{"$ref":"#/$defs/id"},"seq":{"type":"integer","minimum":1},"data":{}}}
+    "event": {"type":"object","additionalProperties":false,"required":["v","type","topic","data"],"properties":{"v":{"const":1},"type":{"const":"event"},"topic":{"type":"string","minLength":1},"taskId":{"$ref":"#/$defs/nonEmptyId"},"sessionId":{"$ref":"#/$defs/nonEmptyId"},"seq":{"type":"integer","minimum":1},"data":{}}}
   }
 }

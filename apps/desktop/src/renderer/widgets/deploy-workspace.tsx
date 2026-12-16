@@ -1,9 +1,20 @@
-import { useCallback, useState } from 'react';
-import { Boxes, FileText, Play, Plus, RefreshCw, Save, Square, Trash2, Upload } from 'lucide-react';
-import type { Bridge, CustomApp, Host, Methods } from '@relaydock/protocol';
+import { useCallback, useEffect, useState } from 'react';
+import { Boxes, Database, FileText, Play, Plus, RefreshCw, Save, Square, Trash2, Upload } from 'lucide-react';
+import type { Bridge, CustomApp, DbProfile, DbProfileKind, Host, Methods } from '@relaydock/protocol';
 import { RemoteTextEditor } from './editor';
 import { Button, Card, DetailList, Empty, Field, Notice, PaneHeading, TargetRequired, canConnect, remoteTarget, requireOk, useAction, useConfirmation, useLocalQuery } from './ui';
 import type { DetailRows } from './ui';
+
+const DB_PROFILE_KIND_LABELS: Record<DbProfileKind, string> = {
+  import: '导入方案',
+  export: '导出方案',
+  transfer: '数据传输',
+  schema_sync: '结构同步',
+  data_sync: '数据同步',
+  backup: '备份方案',
+  data_gen: '数据生成',
+  dump_sql: '转储 SQL',
+};
 
 type Action = Methods['custom.run'][0]['action'];
 type UploadPurpose = 'upload' | 'uploadDirectory';
@@ -26,7 +37,15 @@ const selectedCommands = (app: CustomApp, action: Action): DetailRows => {
   }
 };
 
-export function DeployWorkspace({ api, host }: { api: Bridge; host?: Host | undefined }) {
+export function DeployWorkspace({
+  api,
+  host,
+  onOpenDbProfile,
+}: {
+  api: Bridge;
+  host?: Host | undefined;
+  onOpenDbProfile?: (profileId: string) => void;
+}) {
   const load = useCallback(() => api.call('custom.list', {}), [api]);
   const query = useLocalQuery(load);
   const action = useAction();
@@ -35,7 +54,17 @@ export function DeployWorkspace({ api, host }: { api: Bridge; host?: Host | unde
   const [draft, setDraft] = useState<CustomApp>();
   const [showText, setShowText] = useState<'config' | 'log'>();
   const [result, setResult] = useState<{ label: string; target: string; output: string }>();
+  const [dbProfiles, setDbProfiles] = useState<DbProfile[]>([]);
+  const [linkedProfileByApp, setLinkedProfileByApp] = useState<Record<string, string>>({});
   const dirty = Boolean(draft && (!saved || JSON.stringify(draft) !== JSON.stringify(saved)));
+
+  useEffect(() => {
+    let live = true;
+    api.call('db.profile.list', {})
+      .then((res) => { if (live && Array.isArray(res?.profiles)) setDbProfiles(res.profiles); })
+      .catch(() => { /* Optional database profile linkage; ignore when unavailable. */ });
+    return () => { live = false; };
+  }, [api]);
 
   function select(next: CustomApp, stored: boolean) {
     const adopt = () => { setSaved(stored ? next : undefined); setDraft(next); setShowText(undefined); setResult(undefined); action.setNotice(undefined); };
@@ -104,6 +133,9 @@ export function DeployWorkspace({ api, host }: { api: Bridge; host?: Host | unde
 
   const endpoint = canConnect(host) ? host : undefined;
   const commandDisabled = !endpoint || !saved?.enabled || dirty || action.busy;
+  const activeAppKey = saved?.id ?? draft?.id ?? '__default__';
+  const selectedProfileId = linkedProfileByApp[activeAppKey] ?? '';
+  const selectedProfile = dbProfiles.find((p) => p.id === selectedProfileId);
   return <>
     <PaneHeading title="自定义部署" description="分开保存应用定义和执行部署。每个远端动作都会先显示目标、来源和将运行的命令。" icon={<Boxes size={25} />} host={host} />
     <div className="rd-w-split">
@@ -172,6 +204,46 @@ export function DeployWorkspace({ api, host }: { api: Bridge; host?: Host | unde
         </div>
         <p className="rd-w-subtle">未配置的路径或命令保持不可执行；上传与启动是独立动作，除非主动选择组合动作。</p>
       </>}
+    </Card>
+    <Card title="关联数据库初始化方案（可选）" subtitle="为服务部署选定一个数据库初始化、结构同步或测试数据生成方案，一键跳转数据库工作台确认执行。">
+      {dbProfiles.length === 0 ? (
+        <p className="rd-w-subtle">暂无已保存的数据库方案。可在数据库工作台的导入、结构同步、数据同步、传输或数据生成页签中保存方案后在此关联。</p>
+      ) : (
+        <div className="rd-w-stack">
+          <div className="rd-w-form-grid">
+            <Field label="数据库初始化 / 同步 / 造数方案" wide>
+              <select
+                aria-label="关联数据库初始化方案"
+                value={selectedProfileId}
+                onChange={(event) => {
+                  const nextId = event.currentTarget.value;
+                  setLinkedProfileByApp((prev) => ({ ...prev, [activeAppKey]: nextId }));
+                }}
+              >
+                <option value="">不关联数据库方案</option>
+                {dbProfiles.map((prof) => (
+                  <option key={prof.id} value={prof.id}>
+                    [{DB_PROFILE_KIND_LABELS[prof.kind]}] {prof.name}{prof.description ? ` — ${prof.description}` : ''}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          </div>
+          {selectedProfile && (
+            <div className="rd-w-actions">
+              <span className="rd-w-chip">{DB_PROFILE_KIND_LABELS[selectedProfile.kind]}</span>
+              <span className="rd-w-subtle">{selectedProfile.description || selectedProfile.name}</span>
+              <Button
+                variant="primary"
+                disabled={!onOpenDbProfile}
+                onClick={() => onOpenDbProfile?.(selectedProfile.id)}
+              >
+                <Database aria-hidden="true" size={16} />在数据库工作台打开执行
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
     </Card>
     {!dirty && showText && endpoint && saved && <RemoteTextEditor key={`${saved.id}:${showText}`} api={api} host={endpoint}
       suggestedPath={showText === 'config' ? saved.configPath : saved.logsPath} readOnly={showText === 'log'} />}

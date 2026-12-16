@@ -118,3 +118,68 @@ func TestLineFraming(t *testing.T) {
 		t.Fatalf("got %v, want %v", lines, want)
 	}
 }
+
+func TestAppStatusNetworkAndConfigFields(t *testing.T) {
+	// MySQL / MariaDB machine-readable status output
+	mysqlOut := strings.Join([]string{
+		"--- MACHINE READABLE ---",
+		"INSTALLED: true",
+		"VERSION: 8.0.35",
+		"RUNNING: true",
+		"PORT: 3306",
+		"CONFIG_PATH: /etc/mysql/mysql.conf.d/mysqld.cnf",
+		"BIND_ADDRESS: 127.0.0.1",
+		"READY: true",
+	}, "\n")
+	st := parseEvidence(mysqlOut).status()
+	if !yes(st.Installed) || !yes(st.Running) || st.Version != "8.0.35" || st.Port != 3306 {
+		t.Fatalf("unexpected core mysql fields: %+v", st)
+	}
+	if st.BindAddress != "127.0.0.1" || st.ConfigPath != "/etc/mysql/mysql.conf.d/mysqld.cnf" || st.AllowRemoteEffective != nil {
+		t.Fatalf("unexpected extended mysql fields: %+v", st)
+	}
+
+	// Redis machine-readable status output with ALLOW_REMOTE_EFFECTIVE
+	redisOut := strings.Join([]string{
+		"INSTALLED: true",
+		"VERSION: 7.2.3",
+		"RUNNING: true",
+		"PORT: 6379",
+		"BIND_ADDRESS: 0.0.0.0",
+		"ALLOW_REMOTE_EFFECTIVE: true",
+	}, "\n")
+	st = parseEvidence(redisOut).status()
+	if st.BindAddress != "0.0.0.0" || st.ConfigPath != "" || !yes(st.AllowRemoteEffective) {
+		t.Fatalf("unexpected redis fields: %+v", st)
+	}
+
+	// Placeholders ("unknown" / "未知") must be omitted from JSON
+	unknownOut := strings.Join([]string{
+		"INSTALLED: true",
+		"VERSION: 11.4.7",
+		"RUNNING: true",
+		"PORT: 3306",
+		"CONFIG_PATH: unknown",
+		"BIND_ADDRESS: unknown",
+		"ALLOW_REMOTE_EFFECTIVE: false",
+	}, "\n")
+	st = parseEvidence(unknownOut).status()
+	if st.BindAddress != "" || st.ConfigPath != "" || !no(st.AllowRemoteEffective) {
+		t.Fatalf("placeholders not stripped: %+v", st)
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "bindAddress") || strings.Contains(string(raw), "configPath") || !strings.Contains(string(raw), `"allowRemoteEffective":false`) {
+		t.Fatalf("unexpected AppStatus JSON serialization: %s", raw)
+	}
+
+	// JSON protocol event with camelCase fields
+	var jsonEv evidence
+	jsonEv.consume(`{"type":"status","installed":true,"running":true,"port":3306,"bindAddress":"::","configPath":"/etc/mysql/mariadb.conf.d/50-server.cnf","allowRemoteEffective":true}`)
+	st = jsonEv.status()
+	if st.BindAddress != "::" || st.ConfigPath != "/etc/mysql/mariadb.conf.d/50-server.cnf" || !yes(st.AllowRemoteEffective) {
+		t.Fatalf("JSON status parsing failed: %+v", st)
+	}
+}

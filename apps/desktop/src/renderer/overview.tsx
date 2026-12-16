@@ -1,16 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDownToLine, Box, ChevronDown, ChevronRight, Container, Fingerprint, LaptopMinimal, LockKeyhole,
-  Network, PackageSearch, Pencil, Plus, Radio, Search, Server, Terminal, Trash2,
+  ArrowDownToLine, Box, ChevronDown, ChevronRight, Container, Database, Fingerprint, LaptopMinimal, LockKeyhole,
+  Network, PackageSearch, Pencil, Plus, Radar, Radio, Search, Server, Terminal, Trash2,
 } from 'lucide-react';
 import type { AppEntry, Host, Kind, Task } from '@relaydock/protocol';
 import type { CoreStatus } from './core';
-import { endpoint, hostEligibility, isActive, kindLabel, osLabel, statusLabel, taskLabels, timeLabel } from './core';
+import { endpoint, hostEligibility, isActive, isDbManagedApp, kindLabel, osLabel, statusLabel, taskLabels, timeLabel } from './core';
 import { Badge, EmptyState, Notice, Spinner } from './ui';
 
-export function HostRoute({ host, status, ready, loading, preview, onAdd, onEdit, onRemove, onOpenTerminal }: {
+export function HostRoute({ host, status, ready, loading, preview, onAdd, onEdit, onRemove, onOpenTerminal, onDiscoverDb }: {
   host?: Host; status?: CoreStatus; ready: boolean; loading: boolean; preview: boolean;
-  onAdd: () => void; onEdit: () => void; onRemove: () => void; onOpenTerminal?: () => void;
+  onAdd: () => void; onEdit: () => void; onRemove: () => void; onOpenTerminal?: () => void; onDiscoverDb?: () => void;
 }) {
   const local = status?.platform ? osLabel(status.platform) : '本地电脑';
   const trust = host?.fingerprint ? '指纹已保存' : host ? '需核对指纹' : '未指定目标';
@@ -39,6 +39,7 @@ export function HostRoute({ host, status, ready, loading, preview, onAdd, onEdit
       <div className="route-actions">
         <span>{hostEligibility(host) || (host.lastSeen ? `最近测试 ${timeLabel(host.lastSeen, 'date')}` : '指纹与凭据已记录，未实时检测连接')}</span>
         <div className="rd-actions">
+          {onDiscoverDb && <button type="button" className="rd-button" disabled={!ready} onClick={onDiscoverDb}><Radar size={15} aria-hidden="true" />发现数据库</button>}
           {onOpenTerminal && <button type="button" className="rd-button subtle-accent" disabled={!ready} onClick={onOpenTerminal}><Terminal size={15} aria-hidden="true" />打开终端</button>}
           <button className="rd-button" disabled={!ready} onClick={onEdit}><Pencil size={15} aria-hidden="true" />编辑 / 测试</button>
           <button className="rd-icon" aria-label="移除此主机" title="移除此主机" disabled={!ready} onClick={onRemove}><Trash2 size={16} aria-hidden="true" /></button>
@@ -70,11 +71,12 @@ function componentState(task?: Task) {
   return statusLabel(task.result);
 }
 
-function CatalogRow({ app, jdk, task, selected, enabled, onToggle, onOperate }: {
+function CatalogRow({ app, jdk, task, selected, enabled, onToggle, onOperate, onConnectDb }: {
   app: AppEntry; jdk: boolean; task?: Task; selected: boolean; enabled: boolean;
-  onToggle: () => void; onOperate: (kind: Kind) => void;
+  onToggle: () => void; onOperate: (kind: Kind) => void; onConnectDb?: () => void;
 }) {
   const state = componentState(task);
+  const canConnectDb = Boolean(onConnectDb && isDbManagedApp(app.id) && task?.result?.installed === true);
   return <li className={`catalog-row${jdk ? ' jdk-version' : ''}`}>
     <div className="catalog-identity">
       {jdk ? <span className="jdk-indent" aria-hidden="true" /> : <label className="catalog-check">
@@ -89,6 +91,8 @@ function CatalogRow({ app, jdk, task, selected, enabled, onToggle, onOperate }: 
       {task?.result?.port ? <small>端口 <code>{task.result.port}</code></small> : null}
     </div>
     <div className="catalog-actions" aria-label={`${app.label} 的操作`}>
+      {canConnectDb && <button type="button" className="rd-button primary"
+        aria-label={`连库管理 ${app.label}`} disabled={!enabled} onClick={onConnectDb}><Database size={14} aria-hidden="true" />连库管理</button>}
       {operations.map((kind) => <button key={kind} className={`rd-button ${kind === 'install' ? 'subtle-accent' : 'text-button'}`}
         aria-label={`${kindLabel[kind]} ${app.label}`} disabled={!enabled} onClick={() => onOperate(kind)}>{kindLabel[kind]}</button>)}
     </div>
@@ -97,9 +101,10 @@ function CatalogRow({ app, jdk, task, selected, enabled, onToggle, onOperate }: 
 
 export interface OperationSelection { kind: Kind; apps: AppEntry[]; host: Host; batch: boolean }
 
-export function Catalog({ catalog, host, tasks, ready, loading, error, onOperate, onResources }: {
+export function Catalog({ catalog, host, tasks, ready, loading, error, onOperate, onResources, onConnectDb }: {
   catalog: AppEntry[]; host?: Host; tasks: Task[]; ready: boolean; loading: boolean; error: string;
   onOperate: (selection: OperationSelection) => void; onResources: () => void;
+  onConnectDb?: (app: AppEntry, task?: Task) => void;
 }) {
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('');
@@ -175,8 +180,12 @@ export function Catalog({ catalog, host, tasks, ready, loading, error, onOperate
       {catalog.length ? '试试其他关键字或切换分类。' : ready ? '目录内容由本地核心提供，可刷新工作台后重试。' : '本地核心就绪后，将读取组件、版本和参数。'}
     </EmptyState>}
     {visible.length > 0 && <ul className="catalog-list">
-      {regular.map((app) => <CatalogRow key={app.id} app={app} task={observations.get(app.id)} jdk={false} selected={selected.has(app.id)} enabled={enabled}
-        onToggle={() => toggle([app.id], !selected.has(app.id))} onOperate={(kind) => operate(kind, [app], false)} />)}
+      {regular.map((app) => {
+        const task = observations.get(app.id);
+        return <CatalogRow key={app.id} app={app} task={task} jdk={false} selected={selected.has(app.id)} enabled={enabled}
+          onToggle={() => toggle([app.id], !selected.has(app.id))} onOperate={(kind) => operate(kind, [app], false)}
+          onConnectDb={onConnectDb ? () => onConnectDb(app, task) : undefined} />;
+      })}
       {jdk.length > 0 && <li className="jdk-family">
         <button className="jdk-toggle" aria-expanded={expanded} disabled={Boolean(needle)} onClick={() => setJdkOpen(!jdkOpen)}>
           {expanded ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronRight size={16} aria-hidden="true" />}

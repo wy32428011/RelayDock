@@ -4,6 +4,30 @@
 
 ---
 
+## v0.1.18（2026-12-16）
+
+### 变更内容：新增独立「数据库」工作台（7 大零 CGO 引擎与对象设计、数据网格、SQL 编辑器、同步迁移、ER 建模、BI 仪表板与定时自动化）
+
+1. **新增「数据库」独立保活工作台、三段式顶栏/中文原生菜单与全 7 大纯 Go（零 CGO）引擎**
+   - 在 `apps/desktop/src/renderer/App.tsx`、`base.css`、`widgets/database/` 与 Electron 主进程（`desktop.ts`、`menu.ts`、`dialogs.ts`、`lifecycle.ts`）新增「数据库」独立保活工作台与三段式顶栏/中文原生菜单，并补齐 `packages/protocol/`、`validation.ts`、`file-grants.ts`、`faults.ts` 与 `testdata/protocol.jsonl` 全量跨进程协议契约与边界校验。
+   - 在 `backend/internal/dbms/` 集成 MySQL/MariaDB、PostgreSQL、SQLite（含远端 SFTP 同步）、Redis（含 Pub/Sub）、SQL Server、Oracle、MongoDB（含聚合管道与 GridFS）全 7 大纯 Go（零 CGO）数据库引擎，以及统一会话管理、SSH 隧道、代理、TLS 与 SQL 脱敏/危检能力（`driver/`、`netx/`、`session/`、`sqlutil/`、`remote/tunnel.go`）。
+2. **补齐对象可视化设计、虚拟数据网格、SQL 编辑器、查询构建、导入导出与备份还原**
+   - 实现对象可视化设计器（`designer.tsx`）、虚拟数据网格（`data-grid.tsx`，支持 4 视图切换、内联编辑、BLOB 存取与显式事务控制）、CodeMirror 6 SQL 编辑器（`sql-editor.tsx`）、可视化 Query Builder（`query-builder.tsx`）及 Explain 执行计划树。
+   - 在 `backend/internal/dbms/ioengine/` 与 `jobs/` 补齐多格式流式导入导出与 Profile 管理（`import-export-wizard.tsx`）、逻辑备份与原地覆盖还原/提取 SQL，以及远端原生 Dump 加速能力。
+3. **补齐跨库数据传输、结构/数据同步、数据生成、服务器监控、权限矩阵与全局搜索**
+   - 在 `backend/internal/dbms/syncengine/` 与 `datagen/` 补齐跨库数据传输、结构同步（Schema Diff 外键拓扑序）、数据同步（分块哈希 Diff）与外键拓扑数据生成（`sync-transfer.tsx`、`data-gen.tsx`）。
+   - 在 `backend/internal/dbms/monitor/`、`admin/`、`search/` 补齐服务器监控（支持直达主机终端与 SFTP 编辑配置）、用户/角色/权限矩阵与 Redis ACL 管理，以及异步全局对象与数据搜索（`monitor.tsx`、`user-admin.tsx`、`global-search.tsx`）。
+4. **补齐 ER 数据建模、BI 图表仪表板与自动化批处理/定时调度**
+   - 在 `backend/internal/dbms/modeler/`、`modeler.tsx` 与 `diagram-export.ts` 实现基于 `@xyflow/react` 的 ER 数据建模，支持正向/逆向工程与双向同步，以及 SVG/PNG/离屏 PDF 与数据字典导出。
+   - 在 `backend/internal/dbms/bi/` 与 `bi-dashboard.tsx` 实现按需 `echarts/core` BI 图表仪表板，支持只读 SQL 守卫、跨图联动与离线 HTML 报告导出。
+   - 在 `backend/internal/dbms/automation/` 与 `automation.tsx` 实现自动化批处理与 Cron 定时调度，支持告警密钥托管 `go-keyring` 以及远端 Linux `systemd timer`/`cron` 预览与下发。
+5. **升级 `state.db v1→v2` 自动迁移、凭据保护与主机/已装数据库联动，并同步升级版本号至 `0.1.18`**
+   - 升级 `backend/internal/state/` 支持 `state.db v1→v2` 自动备份迁移（`db_schema.go`、`db_store.go`、`db_profiles_store.go`、`db_phase4_store.go`）、`secret_refs` 凭据防误 GC（`db_secrets.go`）及 `HOST_IN_USE_BY_DB` 主机删前拦截（`hosts.go`）。
+   - 联动主机管理、概览、部署与检测证据（`operations/evidence.go`、`resources/scripts/MariaDB/check_status_linux.sh`），支持已装数据库一键复用主机 SSH 隧道直连。
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 版本号为 `0.1.18`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.17（2026-12-15）
 
 ### 变更内容：修复「镜像打包」经典 graphdriver 宿主下 `unknown scheme oci-layout: not found` 报错并完善 Buildx 能力探测与回退

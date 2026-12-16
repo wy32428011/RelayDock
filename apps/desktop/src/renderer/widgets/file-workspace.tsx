@@ -9,6 +9,11 @@ type Directory = Methods['files.list'][1];
 type Transfer = NonNullable<Methods['dialog.pick'][1]> & { directory: boolean };
 const MAX_UPLOADS = 12;
 const linuxConfigPaths = [
+  '/etc/mysql/my.cnf',
+  '/etc/my.cnf',
+  '/etc/mysql/mariadb.conf.d/50-server.cnf',
+  '/etc/redis/redis.conf',
+  '/etc/postgresql/16/main/postgresql.conf',
   '/etc/docker/daemon.json',
   '/etc/traefik/traefik.yml',
   '/etc/traefik/dynamic.yml',
@@ -26,7 +31,7 @@ const windowsConfigPaths = [
   'C:/elasticsearch/config/jvm.options',
 ];
 
-export function FileWorkspace({ api, host, mode }: { api: Bridge; host: Host; mode: 'files' | 'scripts' }) {
+export function FileWorkspace({ api, host, mode, initialPath }: { api: Bridge; host: Host; mode: 'files' | 'scripts'; initialPath?: string }) {
   const [directory, setDirectory] = useState<Directory>();
   const [path, setPath] = useState('.');
   const [selected, setSelected] = useState<FileEntry>();
@@ -39,7 +44,7 @@ export function FileWorkspace({ api, host, mode }: { api: Bridge; host: Host; mo
   const { confirm, dialog } = useConfirmation();
   const files = directory?.entries ?? [];
   const parent = directory ? parentRemotePath(directory.path) : '.';
-  const selectedTextPath = selected && !selected.directory && !selected.link ? selected.path : undefined;
+  const selectedTextPath = (selected && !selected.directory && !selected.link ? selected.path : undefined) ?? initialPath;
 
   function clearSelection() { setSelected(undefined); setRenameName(''); setRecursive(false); }
   function applyDirectory(result: Directory) {
