@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import {
-  Activity, Archive, ArrowRightLeft, BarChart3, Bookmark, ChevronDown, ChevronRight, Clock3, Cloud, CloudDownload, CloudUpload, Code2,
+  Activity, Archive, ArrowRightLeft, BarChart3, Bookmark, BookOpen, ChevronDown, ChevronRight, Clock3, Cloud, CloudDownload, CloudUpload, Code2,
   Columns3, Copy, Database, Download, Edit3, Eye, FileBox, FileCode2, FileKey2, FileText, Folder, FolderGit2,
   FolderTree, GitBranch, GitCompare, Hash, Key, KeyRound, Layers, LayoutGrid, Link2, ListChecks, Lock, Minimize2, PenTool,
   Play, Plug, PlugZap, Plus, Radio, RefreshCw, RotateCcw, Search, Server, Shield, Sparkles,
@@ -49,6 +49,10 @@ import {
   suggestConfigPathForEngine,
 } from './utils';
 
+const TABLE_MAINTAIN_ACTIONS: readonly DbMaintainAction[] = dbMaintainActions.filter(
+  (a) => a === 'analyze' || a === 'optimize' || a === 'vacuum' || a === 'reindex' || a === 'check' || a === 'repair',
+);
+
 interface TreeMenuState {
   x: number;
   y: number;
@@ -56,6 +60,7 @@ interface TreeMenuState {
     | { type: 'connection'; conn: DbConnection; session?: DbSessionSummary }
     | { type: 'database'; conn: DbConnection; database: string }
     | { type: 'schema'; conn: DbConnection; database: string; schema: string }
+    | { type: 'category'; conn: DbConnection; database?: string; schema?: string; kind: DbObjectKind }
     | { type: 'object'; conn: DbConnection; database?: string; schema?: string; kind: DbObjectKind; name: string }
     | { type: 'saved_query'; query: DbSavedQuery }
     | { type: 'backup'; conn: DbConnection; database?: string; backup: DbBackupRecord };
@@ -118,10 +123,14 @@ export interface DbExplorerSidebarProps {
   onOpenDesigner: (conn: DbConnection, objectKind: DbDesignerObjectKind, objectName?: string, database?: string, schema?: string, isNew?: boolean) => void;
   onOpenDependencies: (conn: DbConnection, objectKind: DbObjectKind, objectName: string, database?: string, schema?: string) => void;
   onMaintainObject: (conn: DbConnection, objectKind: DbObjectKind, objectName: string, action: DbMaintainAction, database?: string, schema?: string) => Promise<void>;
+  onRunRoutine?: (conn: DbConnection, kind: 'function' | 'procedure', name: string, database?: string, schema?: string) => void;
+  onCreateMongoCollection?: (conn: DbConnection, database: string) => void;
+  onCreateOracleObject?: (conn: DbConnection, kind: 'package' | 'synonym' | 'tablespace', database?: string, schema?: string) => void;
   onOpenMongo: (conn: DbConnection, database: string, collection?: string, subTab?: 'documents' | 'aggregate' | 'indexes' | 'gridfs') => void;
   onOpenRedisDb: (conn: DbConnection, redisDb: number, subMode?: 'browse' | 'cli' | 'info' | 'pubsub') => void;
   onOpenEs: (conn: DbConnection, index?: string, subTab?: DbEsSubTab) => void;
   onOpenNewQuery: (conn: DbConnection, database?: string, schema?: string, initialSql?: string, savedQuery?: DbSavedQuery, snippetsOpen?: boolean, initialMode?: 'sql' | 'builder') => void;
+  onOpenConsole?: (conn: DbConnection, database?: string, schema?: string) => void;
   onOpenImportWizard: (conn: DbConnection, database?: string, schema?: string, table?: string) => void;
   onOpenExportWizard: (conn: DbConnection, database?: string, schema?: string, table?: string) => void;
   onOpenBackupRestore: (conn: DbConnection, database?: string, tab?: 'backup' | 'restore', restoreMode?: 'execute' | 'extract_sql', backupId?: string) => void;
@@ -133,6 +142,7 @@ export interface DbExplorerSidebarProps {
   onOpenUserAdmin: (conn: DbConnection) => void;
   onOpenGlobalSearch: (connectionIds?: string[]) => void;
   onOpenModeler: (opts?: { modelId?: string; reverseTarget?: Omit<DbModelerReverseTarget, 'nonce'> }) => void;
+  onOpenDocGenerator?: (conn: DbConnection, database?: string, schema?: string, tables?: string[]) => void;
   onOpenBiDashboard: (opts?: { workspaceId?: string; dashboardId?: string }) => void;
   onOpenAutomation: (batchId?: string) => void;
   onOpenWorkspaceSync: (section?: DbWorkspaceSyncSection) => void;
@@ -247,6 +257,7 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
               void props.onLoadChildren(conn, database, schema, kind);
             }
           }}
+          onContextMenu={(e) => openMenu(e, { type: 'category', conn, database, schema, kind })}
         >
           <span
             className="db-tree-chevron"
@@ -418,6 +429,7 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
 
   function renderRelationalScope(conn: DbConnection, database: string | undefined, schema: string | undefined, depth: number, includeBackup = true) {
     const meta = getEngineMeta(conn.engine);
+    const isOracleFamily = conn.engine === 'oracle' || conn.engine === 'oceanbase_oracle';
     const connQueries = savedQueries.filter((q) => q.connectionId === conn.id && (!database || !q.databaseName || q.databaseName === database));
     const savedKey = makeNodeKey(conn.id, database, schema, 'saved_queries');
     const savedOpen = Boolean(expandedNodes[savedKey]);
@@ -432,6 +444,9 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
         {meta.hasEvents && renderCategoryBranch(conn, database, schema, 'event', '事件', Sparkles, depth)}
         {meta.hasSequences && renderCategoryBranch(conn, database, schema, 'sequence', '序列', Hash, depth)}
         {meta.hasTriggers && renderCategoryBranch(conn, database, schema, 'trigger', '触发器', Zap, depth)}
+        {isOracleFamily && renderCategoryBranch(conn, database, schema, 'package', '程序包', FileBox, depth)}
+        {isOracleFamily && renderCategoryBranch(conn, database, schema, 'synonym', '同义词', Link2, depth)}
+        {isOracleFamily && renderCategoryBranch(conn, database, schema, 'tablespace', '表空间', Server, depth)}
         {includeBackup && renderBackupBranch(conn, database, depth)}
         <li key={savedKey} role="treeitem" aria-expanded={savedOpen}>
           <button
@@ -828,6 +843,23 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
             >
               <PlugZap size={13} aria-hidden="true" />
             </button>
+            {props.onOpenConsole && (
+              <button
+                type="button"
+                className="db-icon-btn"
+                title="打开命令行界面 (Console)"
+                aria-label="打开命令行界面"
+                disabled={connections.length === 0}
+                onClick={() => {
+                  const target = selectedConn && (getEngineMeta(selectedConn.engine).isRelational || selectedConn.engine === 'mongodb')
+                    ? selectedConn
+                    : connections.find((c) => getEngineMeta(c.engine).isRelational || c.engine === 'mongodb');
+                  if (target) props.onOpenConsole?.(target, selectedNode?.database ?? target.databaseName, selectedNode?.schema);
+                }}
+              >
+                <Terminal size={13} aria-hidden="true" />
+              </button>
+            )}
           </div>
 
           {hostFilterTarget && (
@@ -1212,6 +1244,11 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                     <button type="button" role="menuitem" onClick={() => { props.onOpenNewQuery(conn); setMenu(undefined); }}>
                       <FileCode2 size={13} aria-hidden="true" />新建查询
                     </button>
+                    {props.onOpenConsole && conn.engine !== 'dm' && (
+                      <button type="button" role="menuitem" onClick={() => { props.onOpenConsole?.(conn, conn.databaseName); setMenu(undefined); }}>
+                        <Terminal size={13} aria-hidden="true" />命令行界面 (Console)
+                      </button>
+                    )}
                     <button type="button" role="menuitem" onClick={() => { props.onOpenNewQuery(conn, undefined, undefined, '', undefined, false, 'builder'); setMenu(undefined); }}>
                       <Layers size={13} aria-hidden="true" />查询创建工具
                     </button>
@@ -1249,12 +1286,22 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                     <button type="button" role="menuitem" onClick={() => { props.onOpenModeler({ reverseTarget: { connectionId: conn.id, database: conn.databaseName } }); setMenu(undefined); }}>
                       <LayoutGrid size={13} aria-hidden="true" />逆向工程到 ER 模型…
                     </button>
+                    {props.onOpenDocGenerator && conn.engine !== 'dm' && (
+                      <button type="button" role="menuitem" onClick={() => { props.onOpenDocGenerator?.(conn, conn.databaseName); setMenu(undefined); }}>
+                        <BookOpen size={13} aria-hidden="true" />生成数据库文档 (.docx/PDF/HTML/MD/XLSX)…
+                      </button>
+                    )}
                   </>
                 ) : conn.engine === 'mongodb' ? (
                   <>
                     <button type="button" role="menuitem" onClick={() => { props.onOpenMongo(conn, conn.databaseName || 'admin', undefined, 'documents'); setMenu(undefined); }}>
                       <Code2 size={13} aria-hidden="true" />打开 MongoDB 工作台
                     </button>
+                    {props.onOpenConsole && (
+                      <button type="button" role="menuitem" onClick={() => { props.onOpenConsole?.(conn, conn.databaseName || 'admin'); setMenu(undefined); }}>
+                        <Terminal size={13} aria-hidden="true" />命令行界面 (Console)
+                      </button>
+                    )}
                     <button type="button" role="menuitem" onClick={() => { props.onOpenMongo(conn, conn.databaseName || 'admin', undefined, 'gridfs'); setMenu(undefined); }}>
                       <FileBox size={13} aria-hidden="true" />打开 GridFS 文件桶
                     </button>
@@ -1346,10 +1393,55 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
             );
           })()}
 
+          {menu.target.type === 'category' && (() => {
+            const { conn, database, schema, kind } = menu.target;
+            const isOracleEnterprise = kind === 'package' || kind === 'synonym' || kind === 'tablespace';
+            return (
+              <>
+                {conn.engine === 'mongodb' && kind === 'collection' && props.onCreateMongoCollection && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={conn.readOnly}
+                    onClick={() => { props.onCreateMongoCollection?.(conn, database || conn.databaseName || 'admin'); setMenu(undefined); }}
+                  >
+                    <Plus size={13} aria-hidden="true" />新建集合…
+                  </button>
+                )}
+                {isOracleEnterprise && props.onCreateOracleObject && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={conn.readOnly}
+                    onClick={() => { props.onCreateOracleObject?.(conn, kind, database, schema); setMenu(undefined); }}
+                  >
+                    <Plus size={13} aria-hidden="true" />新建{DB_OBJECT_KIND_LABELS[kind]}…
+                  </button>
+                )}
+                {conn.engine !== 'mongodb' && isDesignableObjectKind(kind) && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => { props.onOpenDesigner(conn, kind, undefined, database, schema, true); setMenu(undefined); }}
+                  >
+                    <PenTool size={13} aria-hidden="true" />新建{DB_OBJECT_KIND_LABELS[kind]}…
+                  </button>
+                )}
+                <button type="button" role="menuitem" onClick={() => { props.onOpenOverview(conn, database, schema, kind); setMenu(undefined); }}>
+                  <Table2 size={13} aria-hidden="true" />打开{DB_OBJECT_KIND_LABELS[kind]}总览
+                </button>
+                <button type="button" role="menuitem" onClick={() => { void props.onLoadChildren(conn, database, schema, kind); setMenu(undefined); }}>
+                  <RefreshCw size={13} aria-hidden="true" />刷新{DB_OBJECT_KIND_LABELS[kind]}
+                </button>
+              </>
+            );
+          })()}
+
           {(menu.target.type === 'database' || menu.target.type === 'schema') && (() => {
             const conn = menu.target.conn;
             const database = menu.target.database;
             const schema = menu.target.type === 'schema' ? menu.target.schema : undefined;
+            const isOracleFamily = conn.engine === 'oracle' || conn.engine === 'oceanbase_oracle';
             return (
               <>
                 {conn.engine === 'mongodb' ? (
@@ -1357,6 +1449,21 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                     <button type="button" role="menuitem" onClick={() => { props.onOpenMongo(conn, database, undefined, 'documents'); setMenu(undefined); }}>
                       <Code2 size={13} aria-hidden="true" />打开集合工作台
                     </button>
+                    {props.onCreateMongoCollection && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={conn.readOnly}
+                        onClick={() => { props.onCreateMongoCollection?.(conn, database); setMenu(undefined); }}
+                      >
+                        <Plus size={13} aria-hidden="true" />新建集合…
+                      </button>
+                    )}
+                    {props.onOpenConsole && (
+                      <button type="button" role="menuitem" onClick={() => { props.onOpenConsole?.(conn, database, schema); setMenu(undefined); }}>
+                        <Terminal size={13} aria-hidden="true" />命令行界面 (Console)
+                      </button>
+                    )}
                     <button type="button" role="menuitem" onClick={() => { props.onOpenMongo(conn, database, undefined, 'gridfs'); setMenu(undefined); }}>
                       <FileBox size={13} aria-hidden="true" />GridFS 文件桶
                     </button>
@@ -1366,12 +1473,30 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                     <button type="button" role="menuitem" onClick={() => { props.onOpenNewQuery(conn, database, schema); setMenu(undefined); }}>
                       <FileCode2 size={13} aria-hidden="true" />新建查询
                     </button>
+                    {props.onOpenConsole && conn.engine !== 'dm' && (
+                      <button type="button" role="menuitem" onClick={() => { props.onOpenConsole?.(conn, database, schema); setMenu(undefined); }}>
+                        <Terminal size={13} aria-hidden="true" />命令行界面 (Console)
+                      </button>
+                    )}
                     <button type="button" role="menuitem" onClick={() => { props.onOpenNewQuery(conn, database, schema, '', undefined, false, 'builder'); setMenu(undefined); }}>
                       <Layers size={13} aria-hidden="true" />查询创建工具
                     </button>
                     <button type="button" role="menuitem" onClick={() => { props.onOpenDesigner(conn, 'table', undefined, database, schema, true); setMenu(undefined); }}>
                       <PenTool size={13} aria-hidden="true" />新建表（设计器）…
                     </button>
+                    {isOracleFamily && props.onCreateOracleObject && (
+                      <>
+                        <button type="button" role="menuitem" disabled={conn.readOnly} onClick={() => { props.onCreateOracleObject?.(conn, 'package', database, schema); setMenu(undefined); }}>
+                          <Plus size={13} aria-hidden="true" />新建程序包…
+                        </button>
+                        <button type="button" role="menuitem" disabled={conn.readOnly} onClick={() => { props.onCreateOracleObject?.(conn, 'synonym', database, schema); setMenu(undefined); }}>
+                          <Plus size={13} aria-hidden="true" />新建同义词…
+                        </button>
+                        <button type="button" role="menuitem" disabled={conn.readOnly} onClick={() => { props.onCreateOracleObject?.(conn, 'tablespace', database, schema); setMenu(undefined); }}>
+                          <Plus size={13} aria-hidden="true" />新建表空间…
+                        </button>
+                      </>
+                    )}
                     <button type="button" role="menuitem" onClick={() => { props.onOpenOverview(conn, database, schema, 'table'); setMenu(undefined); }}>
                       <Table2 size={13} aria-hidden="true" />查看表总览
                     </button>
@@ -1404,6 +1529,11 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                     <button type="button" role="menuitem" onClick={() => { props.onOpenModeler({ reverseTarget: { connectionId: conn.id, database, schema } }); setMenu(undefined); }}>
                       <LayoutGrid size={13} aria-hidden="true" />逆向工程到 ER 模型…
                     </button>
+                    {props.onOpenDocGenerator && conn.engine !== 'dm' && (
+                      <button type="button" role="menuitem" onClick={() => { props.onOpenDocGenerator?.(conn, database, schema); setMenu(undefined); }}>
+                        <BookOpen size={13} aria-hidden="true" />生成数据库文档 (.docx/PDF/HTML/MD/XLSX)…
+                      </button>
+                    )}
                   </>
                 )}
                 <button type="button" role="menuitem" onClick={() => { props.onOpenBackupRestore(conn, database, 'backup'); setMenu(undefined); }}>
@@ -1458,6 +1588,69 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                         <Table2 size={13} aria-hidden="true" />打开数据
                       </button>
                     )}
+                    {(kind === 'function' || kind === 'procedure') && props.onRunRoutine && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => { props.onRunRoutine?.(conn, kind, name, database, schema); setMenu(undefined); }}
+                      >
+                        <Play size={13} aria-hidden="true" />运行例程 (Execute)
+                      </button>
+                    )}
+                    {kind === 'materialized_view' && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { void props.onMaintainObject(conn, kind, name, 'refresh_mview', database, schema); setMenu(undefined); }}
+                        >
+                          <RefreshCw size={13} aria-hidden="true" />刷新数据
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { void props.onMaintainObject(conn, kind, name, 'refresh_mview_concurrent', database, schema); setMenu(undefined); }}
+                        >
+                          <RefreshCw size={13} aria-hidden="true" />并发刷新
+                        </button>
+                      </>
+                    )}
+                    {kind === 'trigger' && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { void props.onMaintainObject(conn, kind, name, 'enable_trigger', database, schema); setMenu(undefined); }}
+                        >
+                          <Zap size={13} aria-hidden="true" />启用触发器
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { void props.onMaintainObject(conn, kind, name, 'disable_trigger', database, schema); setMenu(undefined); }}
+                        >
+                          <Zap size={13} aria-hidden="true" />禁用触发器
+                        </button>
+                      </>
+                    )}
+                    {kind === 'event' && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { void props.onMaintainObject(conn, kind, name, 'enable_event', database, schema); setMenu(undefined); }}
+                        >
+                          <Sparkles size={13} aria-hidden="true" />启用事件
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { void props.onMaintainObject(conn, kind, name, 'disable_event', database, schema); setMenu(undefined); }}
+                        >
+                          <Sparkles size={13} aria-hidden="true" />禁用事件
+                        </button>
+                      </>
+                    )}
                     {isDesignableObjectKind(kind) && (
                       <button type="button" role="menuitem" onClick={() => { props.onOpenDesigner(conn, kind, name, database, schema, false); setMenu(undefined); }}>
                         <PenTool size={13} aria-hidden="true" />设计{DB_OBJECT_KIND_LABELS[kind]}…
@@ -1480,7 +1673,7 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                         </button>
                         {maintainSubmenuOpen && (
                           <div className="db-context-submenu" role="menu">
-                            {dbMaintainActions.map((act) => (
+                            {TABLE_MAINTAIN_ACTIONS.map((act) => (
                               <button
                                 key={act}
                                 type="button"
@@ -1523,6 +1716,11 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                     <button type="button" role="menuitem" onClick={() => { props.onOpenModeler({ reverseTarget: { connectionId: conn.id, database, schema, tables: [name] } }); setMenu(undefined); }}>
                       <LayoutGrid size={13} aria-hidden="true" />逆向工程到 ER 模型…
                     </button>
+                    {props.onOpenDocGenerator && conn.engine !== 'dm' && (
+                      <button type="button" role="menuitem" onClick={() => { props.onOpenDocGenerator?.(conn, database, schema, [name]); setMenu(undefined); }}>
+                        <BookOpen size={13} aria-hidden="true" />生成此表文档…
+                      </button>
+                    )}
                   </>
                 )}
                 <button type="button" role="menuitem" onClick={() => { props.onAddFavorite(conn, kind, name, database, schema); setMenu(undefined); }}>

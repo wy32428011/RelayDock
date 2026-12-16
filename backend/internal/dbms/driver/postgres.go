@@ -165,6 +165,9 @@ func buildPGConnConfig(cfg ResolvedConfig, disableTLS bool) (*pgx.ConnConfig, er
 }
 
 func (d *postgresDriver) OpenPool(ctx context.Context, cfg ResolvedConfig) (Pool, error) {
+	if cfg.Dialer != nil && cfg.Dialer.HTTPTunnel != nil {
+		return openHTTPTunnelPool(ctx, cfg, "postgresql", postgresDialect{}, postgresCapabilities)
+	}
 	pool, version, err := openPGPoolWithFallback(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -248,6 +251,9 @@ func openPGPinnedWithFallback(ctx context.Context, cfg ResolvedConfig) (*pgx.Con
 }
 
 func (d *postgresDriver) OpenPinned(ctx context.Context, cfg ResolvedConfig) (PinnedConn, error) {
+	if cfg.Dialer != nil && cfg.Dialer.HTTPTunnel != nil {
+		return openHTTPTunnelPinned(ctx, cfg, "postgresql", postgresDialect{}, postgresCapabilities)
+	}
 	conn, version, err := openPGPinnedWithFallback(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -540,6 +546,35 @@ func (c *pgPinned) Exec(ctx context.Context, sqlText string, args ...any) (int64
 	return tag.RowsAffected(), "", nil
 }
 
+// BulkInsert loads rows directly over the PostgreSQL COPY protocol via pgx.CopyFrom.
+func (c *pgPinned) BulkInsert(ctx context.Context, _, schema, table string, columns []string, rows [][]any) (int64, error) {
+	if c.ro {
+		return 0, rpc.Error("DB_READ_ONLY", "当前 PostgreSQL 连接处于只读模式，禁止执行 COPY 批量导入")
+	}
+	if len(rows) == 0 || len(columns) == 0 {
+		return 0, nil
+	}
+	conn := c.currentConn()
+	if conn == nil {
+		return 0, rpc.Error("INTERNAL", "PostgreSQL 连接未就绪")
+	}
+	targetSchema := strings.TrimSpace(schema)
+	if targetSchema == "" {
+		targetSchema = strings.TrimSpace(c.SchemaName())
+	}
+	var ident pgx.Identifier
+	if targetSchema != "" {
+		ident = pgx.Identifier{targetSchema, table}
+	} else {
+		ident = pgx.Identifier{table}
+	}
+	copied, err := conn.CopyFrom(ctx, ident, columns, pgx.CopyFromRows(rows))
+	if err != nil {
+		return copied, classifyPGErr(err)
+	}
+	return copied, nil
+}
+
 // CancelActive sends a native PostgreSQL protocol CancelRequest over the same netx dialer.
 func (c *pgPinned) CancelActive(ctx context.Context) error {
 	conn := c.currentConn()
@@ -606,12 +641,24 @@ func (c *pgPinned) Explain(ctx context.Context, sqlText string, analyze bool, fo
 }
 
 func parsePGJSONExplain(raw string) []ExplainNode {
+	nodes, _, _ := ParsePGJSONExplainProfile(raw)
+	return nodes
+}
+
+// ParsePGJSONExplainProfile parses PostgreSQL EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) output,
+// preserving full buffer/IO, timing, loops, filter, rows-removed, and planning/execution timing metrics.
+func ParsePGJSONExplainProfile(raw string) (nodes []ExplainNode, planningTimeMs *float64, executionTimeMs *float64) {
 	var top []struct {
-		Plan map[string]any `json:"Plan"`
+		Plan          map[string]any `json:"Plan"`
+		PlanningTime  *float64       `json:"Planning Time"`
+		ExecutionTime *float64       `json:"Execution Time"`
 	}
-	if json.Unmarshal([]byte(raw), &top) != nil || len(top) == 0 {
-		return nil
+	if json.Unmarshal([]byte(raw), &top) != nil || len(top) == 0 || top[0].Plan == nil {
+		return nil, nil, nil
 	}
+	planningTimeMs = top[0].PlanningTime
+	executionTimeMs = top[0].ExecutionTime
+
 	seq := 0
 	var build func(m map[string]any) ExplainNode
 	build = func(m map[string]any) ExplainNode {
@@ -619,13 +666,29 @@ func parsePGJSONExplain(raw string) []ExplainNode {
 		op, _ := m["Node Type"].(string)
 		rel, _ := m["Relation Name"].(string)
 		idxName, _ := m["Index Name"].(string)
+		filterStr, _ := m["Filter"].(string)
+		extraParts := []string{}
+		if ic, ok := m["Index Cond"].(string); ok && ic != "" {
+			extraParts = append(extraParts, "Index Cond: "+ic)
+		}
+		if jf, ok := m["Join Filter"].(string); ok && jf != "" {
+			extraParts = append(extraParts, "Join Filter: "+jf)
+		}
+		if hc, ok := m["Hash Cond"].(string); ok && hc != "" {
+			extraParts = append(extraParts, "Hash Cond: "+hc)
+		}
+		if sm, ok := m["Sort Method"].(string); ok && sm != "" {
+			extraParts = append(extraParts, "Sort Method: "+sm)
+		}
 		node := ExplainNode{
 			ID:            fmt.Sprintf("n%d", seq),
 			Operation:     op,
 			Relation:      rel,
 			AccessType:    op,
 			IndexName:     idxName,
+			Filter:        filterStr,
 			FullTableScan: strings.EqualFold(op, "Seq Scan"),
+			Extra:         strings.Join(extraParts, "; "),
 		}
 		if v, ok := m["Plan Rows"].(float64); ok {
 			node.EstimatedRows = &v
@@ -639,6 +702,36 @@ func parsePGJSONExplain(raw string) []ExplainNode {
 		if v, ok := m["Actual Total Time"].(float64); ok {
 			node.ActualTimeMs = &v
 		}
+		if v, ok := m["Actual Loops"].(float64); ok {
+			node.Loops = &v
+		}
+		if v, ok := m["Shared Hit Blocks"].(float64); ok {
+			iv := int64(v)
+			node.SharedHitBlocks = &iv
+		}
+		if v, ok := m["Shared Read Blocks"].(float64); ok {
+			iv := int64(v)
+			node.SharedReadBlocks = &iv
+		}
+		if v, ok := m["Shared Dirtied Blocks"].(float64); ok {
+			iv := int64(v)
+			node.SharedDirtiedBlocks = &iv
+		}
+		if v, ok := m["Shared Written Blocks"].(float64); ok {
+			iv := int64(v)
+			node.SharedWrittenBlocks = &iv
+		}
+		if v, ok := m["Temp Read Blocks"].(float64); ok {
+			iv := int64(v)
+			node.TempReadBlocks = &iv
+		}
+		if v, ok := m["Temp Written Blocks"].(float64); ok {
+			iv := int64(v)
+			node.TempWrittenBlocks = &iv
+		}
+		if v, ok := m["Rows Removed by Filter"].(float64); ok {
+			node.RowsRemovedByFilter = &v
+		}
 		if plans, ok := m["Plans"].([]any); ok {
 			for _, p := range plans {
 				if pm, ok := p.(map[string]any); ok {
@@ -648,7 +741,7 @@ func parsePGJSONExplain(raw string) []ExplainNode {
 		}
 		return node
 	}
-	return []ExplainNode{build(top[0].Plan)}
+	return []ExplainNode{build(top[0].Plan)}, planningTimeMs, executionTimeMs
 }
 
 func (c *pgPinned) Close() error {
@@ -720,6 +813,26 @@ func (s *pgxRowsStream) ScanRow(reg CellRegistrar) ([]any, error) {
 			}
 		}
 		out[i] = NormalizeCell(v, s.cols[i], reg)
+	}
+	return out, nil
+}
+
+// ScanRowRaw scans a lossless raw row from pgx.Rows preserving full text and bytea payloads.
+func (s *pgxRowsStream) ScanRowRaw() ([]any, error) {
+	vals, err := s.rows.Values()
+	if err != nil {
+		return nil, classifyPGErr(err)
+	}
+	out := make([]any, len(vals))
+	for i, v := range vals {
+		if num, ok := v.(pgtype.Numeric); ok {
+			if f, err := num.Float64Value(); err == nil && f.Valid {
+				out[i] = f.Float64
+				continue
+			}
+		}
+		isBin := i < len(s.cols) && s.cols[i].Binary
+		out[i] = normalizeRawCell(v, isBin)
 	}
 	return out, nil
 }
@@ -807,17 +920,23 @@ func (i *pgIntrospector) ListObjects(ctx context.Context, database, schema, kind
 		}
 
 	case "table", "view", "materialized_view":
-		relKind := "r"
-		switch kind {
-		case "view":
-			relKind = "v"
-		case "materialized_view":
-			relKind = "m"
+		var rows pgx.Rows
+		var err error
+		if kind == "table" {
+			rows, err = i.q.Query(ctx, `SELECT c.relname, COALESCE(c.reltuples::bigint, 0),
+				COALESCE(pg_relation_size(c.oid), 0), COALESCE(pg_indexes_size(c.oid), 0), COALESCE(obj_description(c.oid, 'pg_class'), '')
+				FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') ORDER BY c.relname`, sc)
+		} else {
+			relKind := "v"
+			if kind == "materialized_view" {
+				relKind = "m"
+			}
+			rows, err = i.q.Query(ctx, `SELECT c.relname, COALESCE(c.reltuples::bigint, 0),
+				COALESCE(pg_relation_size(c.oid), 0), COALESCE(pg_indexes_size(c.oid), 0), COALESCE(obj_description(c.oid, 'pg_class'), '')
+				FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = $1 AND c.relkind = $2 ORDER BY c.relname`, sc, relKind)
 		}
-		rows, err := i.q.Query(ctx, `SELECT c.relname, COALESCE(c.reltuples::bigint, 0),
-			COALESCE(pg_relation_size(c.oid), 0), COALESCE(pg_indexes_size(c.oid), 0), COALESCE(obj_description(c.oid, 'pg_class'), '')
-			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = $1 AND c.relkind = $2 ORDER BY c.relname`, sc, relKind)
 		if err != nil {
 			return nil, 0, false, classifyPGErr(err)
 		}
@@ -932,12 +1051,154 @@ func (i *pgIntrospector) InspectObject(ctx context.Context, database, schema, ki
 		Triggers:    []TriggerDef{},
 	}
 
-	var relKind, cmt string
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "function", "procedure":
+		proKind := "f"
+		if strings.EqualFold(kind, "procedure") {
+			proKind = "p"
+		}
+		var argsText, retType, lang, src, volatile, cmt, funcDef string
+		var secDef bool
+		err := i.q.QueryRow(ctx, `SELECT COALESCE(pg_get_function_arguments(p.oid), ''),
+				COALESCE(pg_get_function_result(p.oid), ''),
+				COALESCE(l.lanname, 'plpgsql'),
+				COALESCE(p.prosrc, ''),
+				COALESCE(p.provolatile::text, 'v'),
+				p.prosecdef,
+				COALESCE(obj_description(p.oid, 'pg_proc'), ''),
+				COALESCE(pg_get_functiondef(p.oid), '')
+			FROM pg_proc p
+			JOIN pg_namespace n ON n.oid = p.pronamespace
+			JOIN pg_language l ON l.oid = p.prolang
+			WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind = $3
+			ORDER BY p.oid LIMIT 1`, sc, name, proKind).
+			Scan(&argsText, &retType, &lang, &src, &volatile, &secDef, &cmt, &funcDef)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return TableInspect{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("PostgreSQL 中不存在 %s %s.%s", kind, sc, name))
+		}
+		if err != nil {
+			return TableInspect{}, classifyPGErr(err)
+		}
+		sec := "INVOKER"
+		if secDef {
+			sec = "DEFINER"
+		}
+		inspect.Kind = strings.ToLower(kind)
+		inspect.Comment = cmt
+		inspect.Routine = &RoutineDef{
+			Kind:          inspect.Kind,
+			Name:          name,
+			Params:        ParsePGRoutineArgs(argsText),
+			ReturnType:    retType,
+			Language:      lang,
+			Body:          strings.TrimSpace(src),
+			Deterministic: volatile == "i",
+			Security:      sec,
+			Comment:       cmt,
+		}
+		inspect.DDL = strings.TrimSpace(funcDef)
+		inspect.Definition = inspect.DDL
+		return inspect, nil
+
+	case "trigger":
+		var tblName, def, enabledChar, cmt string
+		err := i.q.QueryRow(ctx, `SELECT c.relname, pg_get_triggerdef(t.oid), t.tgenabled::text, COALESCE(obj_description(t.oid, 'pg_trigger'), '')
+			FROM pg_trigger t
+			JOIN pg_class c ON c.oid = t.tgrelid
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE NOT t.tgisinternal AND n.nspname = $1 AND t.tgname = $2
+			ORDER BY t.oid LIMIT 1`, sc, name).
+			Scan(&tblName, &def, &enabledChar, &cmt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return TableInspect{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("PostgreSQL 中不存在触发器 %s.%s", sc, name))
+		}
+		if err != nil {
+			return TableInspect{}, classifyPGErr(err)
+		}
+		timing, ev := parseTriggerTimingEvent(def)
+		body, whenCond := NormalizeTriggerBody("postgresql", def)
+		en := enabledChar != "D"
+		fer := strings.Contains(strings.ToUpper(def), "FOR EACH ROW")
+		inspect.Kind = "trigger"
+		inspect.Comment = cmt
+		inspect.Triggers = []TriggerDef{{
+			Name:          name,
+			TableName:     tblName,
+			Timing:        timing,
+			Event:         ev,
+			Statement:     body,
+			ForEachRow:    &fer,
+			WhenCondition: whenCond,
+			Enabled:       &en,
+			Comment:       cmt,
+		}}
+		inspect.DDL = strings.TrimSpace(def)
+		inspect.Definition = inspect.DDL
+		return inspect, nil
+
+	case "sequence":
+		var dataType string
+		var startVal, incVal, minVal, maxVal, cacheVal int64
+		var lastVal *int64
+		var cycle bool
+		err := i.q.QueryRow(ctx, `SELECT COALESCE(data_type::text, 'bigint'), start_value, increment_by, min_value, max_value, cache_size, cycle, last_value
+			FROM pg_sequences WHERE schemaname = $1 AND sequencename = $2`, sc, name).
+			Scan(&dataType, &startVal, &incVal, &minVal, &maxVal, &cacheVal, &cycle, &lastVal)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return TableInspect{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("PostgreSQL 中不存在序列 %s.%s", sc, name))
+		}
+		if err != nil {
+			return TableInspect{}, classifyPGErr(err)
+		}
+		seqDef := &SequenceDef{
+			Name:         name,
+			DataType:     dataType,
+			StartWith:    &startVal,
+			IncrementBy:  &incVal,
+			MinValue:     &minVal,
+			MaxValue:     &maxVal,
+			CacheSize:    &cacheVal,
+			Cycle:        cycle,
+			CurrentValue: lastVal,
+		}
+		// Read exact last_value & is_called from the sequence relation if accessible
+		var curVal int64
+		var isCalled bool
+		if sErr := i.q.QueryRow(ctx, "SELECT last_value, is_called FROM "+i.dialect.QuoteTable("", sc, name)).Scan(&curVal, &isCalled); sErr == nil {
+			seqDef.CurrentValue = &curVal
+			seqDef.IsCalled = &isCalled
+		}
+		var ownedTbl, ownedCol string
+		if oErr := i.q.QueryRow(ctx, `SELECT tc.relname, a.attname
+			FROM pg_depend d
+			JOIN pg_class sc_rel ON sc_rel.oid = d.objid
+			JOIN pg_namespace n ON n.oid = sc_rel.relnamespace
+			JOIN pg_class tc ON tc.oid = d.refobjid
+			JOIN pg_attribute a ON a.attrelid = tc.oid AND a.attnum = d.refobjsubid
+			WHERE n.nspname = $1 AND sc_rel.relname = $2 AND d.deptype = 'a' LIMIT 1`, sc, name).Scan(&ownedTbl, &ownedCol); oErr == nil && ownedTbl != "" {
+			seqDef.OwnedBy = fmt.Sprintf("%s.%s", i.dialect.QuoteTable("", sc, ownedTbl), i.dialect.QuoteIdent(ownedCol))
+		}
+		inspect.Kind = "sequence"
+		inspect.Sequence = seqDef
+		if stmts, sErr := buildSequenceDDL(i.dialect, DDLChangeSpec{Action: "create_sequence", Database: database, Schema: sc, Sequence: seqDef}); sErr == nil && len(stmts) > 0 {
+			inspect.DDL = stmts[0] + ";"
+			inspect.Definition = inspect.DDL
+		}
+		return inspect, nil
+	}
+
+	var relOID uint32
+	var relKind, relPersist, tsName, relOptsStr, cmt string
 	var est, dataB, idxB int64
-	err := i.q.QueryRow(ctx, `SELECT c.relkind::text, COALESCE(c.reltuples::bigint, 0), COALESCE(pg_relation_size(c.oid), 0),
+	err := i.q.QueryRow(ctx, `SELECT c.oid, c.relkind::text, COALESCE(c.relpersistence::text, 'p'),
+		COALESCE(ts.spcname, ''), COALESCE(array_to_string(c.reloptions, ','), ''),
+		COALESCE(c.reltuples::bigint, 0), COALESCE(pg_relation_size(c.oid), 0),
 		COALESCE(pg_indexes_size(c.oid), 0), COALESCE(obj_description(c.oid, 'pg_class'), '')
-		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`, sc, name).
-		Scan(&relKind, &est, &dataB, &idxB, &cmt)
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace
+		WHERE n.nspname = $1 AND c.relname = $2`, sc, name).
+		Scan(&relOID, &relKind, &relPersist, &tsName, &relOptsStr, &est, &dataB, &idxB, &cmt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TableInspect{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("PostgreSQL 中不存在对象 %s.%s", sc, name))
 	}
@@ -959,6 +1220,64 @@ func (i *pgIntrospector) InspectObject(ctx context.Context, database, schema, ki
 	inspect.DataBytes = &dataB
 	inspect.IndexBytes = &idxB
 	inspect.Comment = cmt
+	inspect.Unlogged = relPersist == "u"
+	inspect.Tablespace = tsName
+	if fill, comp := ParsePGRelOptions(relOptsStr); fill != nil || comp != "" {
+		inspect.Fillfactor = fill
+		inspect.Compression = comp
+	}
+
+	// Partitioned table metadata (PG 10+ pg_partitioned_table + pg_inherits)
+	if relKind == "p" {
+		var partStrat, partKeyDef string
+		if pErr := i.q.QueryRow(ctx, `SELECT pt.partstrat::text, COALESCE(pg_get_partkeydef(pt.partrelid), '')
+			FROM pg_partitioned_table pt WHERE pt.partrelid = $1`, relOID).Scan(&partStrat, &partKeyDef); pErr == nil {
+			switch partStrat {
+			case "r":
+				inspect.PartitionStrategy = "RANGE"
+			case "l":
+				inspect.PartitionStrategy = "LIST"
+			case "h":
+				inspect.PartitionStrategy = "HASH"
+			default:
+				inspect.PartitionStrategy = strings.ToUpper(partStrat)
+			}
+			if openIdx := strings.IndexByte(partKeyDef, '('); openIdx >= 0 && strings.HasSuffix(partKeyDef, ")") {
+				inspect.PartitionExpression = strings.TrimSpace(partKeyDef[openIdx+1 : len(partKeyDef)-1])
+			} else {
+				inspect.PartitionExpression = strings.TrimSpace(partKeyDef)
+			}
+		}
+		if pRows, pErr := i.q.Query(ctx, `SELECT child.relname, COALESCE(pg_get_expr(child.relpartbound, child.oid), ''),
+				COALESCE(child.reltuples::bigint, 0), COALESCE(pg_relation_size(child.oid), 0),
+				COALESCE(ts.spcname, ''), COALESCE(obj_description(child.oid, 'pg_class'), '')
+			FROM pg_inherits inh
+			JOIN pg_class child ON child.oid = inh.inhrelid
+			LEFT JOIN pg_tablespace ts ON ts.oid = child.reltablespace
+			WHERE inh.inhparent = $1
+			ORDER BY child.relname`, relOID); pErr == nil {
+			for pRows.Next() {
+				var pName, pBound, pTS, pCmt string
+				var pEst, pBytes int64
+				if pRows.Scan(&pName, &pBound, &pEst, &pBytes, &pTS, &pCmt) == nil {
+					if pEst < 0 {
+						pEst = 0
+					}
+					rc, db := pEst, pBytes
+					inspect.Partitions = append(inspect.Partitions, PartitionDef{
+						Name:             pName,
+						Method:           inspect.PartitionStrategy,
+						Values:           strings.TrimSpace(pBound),
+						Tablespace:       pTS,
+						Comment:          pCmt,
+						RowCountEstimate: &rc,
+						DataBytes:        &db,
+					})
+				}
+			}
+			pRows.Close()
+		}
+	}
 
 	// Primary key columns
 	pkSet := map[string]bool{}
@@ -1101,7 +1420,16 @@ func (i *pgIntrospector) InspectObject(ctx context.Context, database, schema, ki
 		trigRows.Close()
 	}
 
-	if ddl, err := i.GetDDL(ctx, database, sc, inspect.Kind, name); err == nil {
+	if inspect.Kind == "table" {
+		if stmt, extraIdx, err := buildCreateTableSQL(i.dialect, database, sc, inspect, false); err == nil {
+			parts := make([]string, 0, 1+len(extraIdx))
+			parts = append(parts, stmt+";")
+			for _, ex := range extraIdx {
+				parts = append(parts, ex+";")
+			}
+			inspect.DDL = strings.Join(parts, "\n")
+		}
+	} else if ddl, err := i.GetDDL(ctx, database, sc, inspect.Kind, name); err == nil {
 		inspect.DDL = ddl
 		if inspect.Kind == "view" || inspect.Kind == "materialized_view" {
 			inspect.Definition = ddl
@@ -1139,18 +1467,36 @@ func (i *pgIntrospector) GetDDL(ctx context.Context, database, schema, kind, nam
 			return "", classifyPGErr(err)
 		}
 		return def, nil
+	case "function", "procedure":
+		proKind := "f"
+		if kind == "procedure" {
+			proKind = "p"
+		}
+		var def string
+		err := i.q.QueryRow(ctx, `SELECT pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind = $3 ORDER BY p.oid LIMIT 1`, sc, name, proKind).Scan(&def)
+		if err != nil {
+			return "", classifyPGErr(err)
+		}
+		return strings.TrimSpace(def), nil
+	case "trigger":
+		var def string
+		err := i.q.QueryRow(ctx, `SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE NOT t.tgisinternal AND n.nspname = $1 AND t.tgname = $2 ORDER BY t.oid LIMIT 1`, sc, name).Scan(&def)
+		if err != nil {
+			return "", classifyPGErr(err)
+		}
+		return strings.TrimSpace(def), nil
+	case "sequence":
+		insp, err := i.InspectObject(ctx, database, sc, "sequence", name)
+		if err != nil {
+			return "", err
+		}
+		return insp.DDL, nil
 	case "table":
-		// Reconstruct clean CREATE TABLE DDL from catalog inspection
 		insp, err := i.InspectObject(ctx, database, sc, "table", name)
 		if err != nil {
 			return "", err
 		}
-		stmt, extraIdx, err := buildCreateTableSQL(i.dialect, database, sc, insp, false)
-		if err != nil {
-			return "", err
-		}
-		parts := append([]string{stmt + ";"}, extraIdx...)
-		return strings.Join(parts, "\n"), nil
+		return insp.DDL, nil
 	default:
 		return "", rpc.Error("DB_ENGINE_UNSUPPORTED", "暂不支持查看该 PostgreSQL 对象的完整 DDL")
 	}
@@ -1233,7 +1579,7 @@ func (i *pgIntrospector) BuildCompletionIndex(ctx context.Context, connID, datab
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-		WHERE n.nspname = $1 AND c.relkind IN ('r','v','m')
+		WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m')
 		ORDER BY c.relname, a.attnum`, sc)
 	if err != nil {
 		return idx, classifyPGErr(err)

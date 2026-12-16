@@ -33,7 +33,7 @@ type MetaIntrospector interface {
 	Dependencies(ctx context.Context, connectionID, database, schema, objectKind, objectName string) (DependenciesResult, error)
 }
 
-// KVExecutor implements Redis keyspace browsing, mutation, command execution, Pub/Sub, and server INFO.
+// KVExecutor implements Redis keyspace browsing, mutation, command execution, Pub/Sub, memory analysis, snapshots, cross-instance sync, and server INFO.
 type KVExecutor interface {
 	ScanKeys(ctx context.Context, db *int, pattern, keyType, cursor string, count int, includeMeta bool) (RedisScanResult, error)
 	GetKey(ctx context.Context, db *int, key, cursor, match string, count int, start, stop *int64) (RedisKeyValue, error)
@@ -43,9 +43,12 @@ type KVExecutor interface {
 	Subscribe(ctx context.Context, channels, patterns []string, onMessage func(RedisPubSubMessage)) (RedisPubSubSubscribeResult, error)
 	Unsubscribe(ctx context.Context, subscriptionID string) (bool, error)
 	Publish(ctx context.Context, channel, message string, readOnly bool) (int64, error)
+	MemoryAnalyze(ctx context.Context, spec RedisMemoryAnalyzeSpec) (RedisMemoryAnalyzeResult, error)
+	Snapshot(ctx context.Context, spec RedisSnapshotSpec, readOnly bool) (RedisSnapshotResult, error)
+	KeySync(ctx context.Context, target KVExecutor, opts RedisKeySyncOptions, targetReadOnly bool) (RedisKeySyncResult, error)
 }
 
-// DocumentExecutor implements MongoDB document query, aggregation, mutation, indexes, validation, and GridFS.
+// DocumentExecutor implements MongoDB document query, aggregation, mutation, indexes, validation, GridFS, collection creation, diff, transfer, and EJSON backup/restore.
 type DocumentExecutor interface {
 	Find(ctx context.Context, spec MongoFindSpec) (MongoFindResult, error)
 	Aggregate(ctx context.Context, spec MongoAggregateSpec, readOnly bool) (MongoAggregateResult, error)
@@ -56,6 +59,11 @@ type DocumentExecutor interface {
 	GridFSUpload(ctx context.Context, spec MongoGridFSUploadSpec, readOnly bool) (MongoGridFSFile, error)
 	GridFSDownload(ctx context.Context, spec MongoGridFSDownloadSpec) (int64, string, error)
 	GridFSDelete(ctx context.Context, spec MongoGridFSDeleteSpec, readOnly bool) (bool, error)
+	CreateCollection(ctx context.Context, spec MongoCreateCollectionSpec, readOnly bool) (MongoCreateCollectionResult, error)
+	DiffCollection(ctx context.Context, target DocumentExecutor, opts MongoDiffOptions) (MongoDiffResult, error)
+	TransferCollection(ctx context.Context, target DocumentExecutor, opts MongoTransferOptions, targetReadOnly bool) (MongoTransferResult, error)
+	BackupDatabase(ctx context.Context, spec MongoBackupSpec) (MongoBackupResult, error)
+	RestoreDatabase(ctx context.Context, spec MongoRestoreSpec, readOnly bool) (MongoRestoreResult, error)
 }
 
 // RedisRawExecutor is optionally implemented by KVExecutor to run low-level monitor/ACL commands directly.
@@ -109,6 +117,36 @@ type PinnedConn interface {
 	KV() KVExecutor
 	Document() DocumentExecutor
 	Close() error
+}
+
+// BulkInserter is optionally implemented by PinnedConn (PostgreSQL/Kingbase/openGauss via pgx.CopyFrom
+// and MSSQL via mssql.CopyIn) to execute native high-throughput bulk streaming loads.
+type BulkInserter interface {
+	BulkInsert(ctx context.Context, database, schema, table string, columns []string, rows [][]any) (int64, error)
+}
+
+// PinnedUnwrapper is implemented by dialect alias wrappers so callers can unwrap the underlying PinnedConn.
+type PinnedUnwrapper interface {
+	UnwrapPinned() PinnedConn
+}
+
+// AsBulkInserter unwraps dialect alias wrappers and returns the native BulkInserter if supported.
+func AsBulkInserter(c PinnedConn) (BulkInserter, bool) {
+	for c != nil {
+		if bi, ok := c.(BulkInserter); ok {
+			return bi, true
+		}
+		u, ok := c.(PinnedUnwrapper)
+		if !ok {
+			return nil, false
+		}
+		next := u.UnwrapPinned()
+		if next == c {
+			return nil, false
+		}
+		c = next
+	}
+	return nil, false
 }
 
 // Driver is the factory interface implemented by each database engine.

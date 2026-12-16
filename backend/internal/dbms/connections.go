@@ -46,6 +46,9 @@ type testedProbe struct {
 	httpSecret     string
 	httpSecDirty   bool
 	clearHttpSec   bool
+	proxyPassword  string
+	proxyPassDirty bool
+	clearProxyPass bool
 	sshSecret      string
 	sshKeyPath     string
 	sshCredDirty   bool
@@ -109,10 +112,18 @@ func (s *Service) projectConnection(ctx context.Context, c state.DbConnection) C
 		view.FileName = filepath.Base(c.FilePath)
 	}
 	if len(c.OptionsJSON) > 0 {
-		var opts driver.EngineOptions
-		if json.Unmarshal(c.OptionsJSON, &opts) == nil {
-			view.Options = &opts
+		metaOpts := driver.ParseConnectionMetaOptions(c.OptionsJSON)
+		engOpts := metaOpts.EngineOptions
+		view.Options = &engOpts
+		if metaOpts.Proxy != nil {
+			px := *metaOpts.Proxy
+			if c.ID != "" && s.store != nil {
+				px.HasPassword = s.store.HasDbConnectionProxySecret(ctx, c.ID)
+			}
+			view.Proxy = &px
 		}
+		view.HideSystemDatabases = metaOpts.HideSystemDatabases
+		view.CloudPreset = metaOpts.CloudPreset
 	}
 	if len(c.TlsConfigJSON) > 0 || c.TlsKeyPassSet || tlsMode != "disabled" {
 		var stored tlsConfigStored
@@ -141,13 +152,16 @@ func (s *Service) projectConnection(ctx context.Context, c state.DbConnection) C
 			AuthSet:           c.HttpTunnelAuthSet,
 			AllowInsecureHTTP: stored.AllowInsecureHTTP,
 			Headers:           stored.Headers,
+			ScriptType:        stored.ScriptType,
+			Encoding:          stored.Encoding,
+			UseBase64:         stored.UseBase64,
 		}
 	}
 
 	credReady := true
 	switch c.Engine {
 	case "sqlite":
-		credReady = c.FilePath != "" || c.RemoteFilePath != ""
+		credReady = c.FilePath != "" || c.RemoteFilePath != "" || (c.TransportMode == "http_tunnel" && c.HttpTunnelURL != "")
 	case "redis", "dm":
 		credReady = true
 	case "clickhouse", "elasticsearch":
@@ -191,19 +205,24 @@ func (s *Service) resolveSavedConfig(ctx context.Context, connID, databaseOverri
 }
 
 type secretOverrides struct {
-	password   *string
-	tlsKeyPass *string
-	sshTunnel  *sshTunnelDraft
-	sshFP      string
-	sshSecret  string
-	sshKeyPath string
-	tlsStored  *tlsConfigStored
-	httpStored *httpTunnelStored
-	filePath   string
+	password       *string
+	tlsKeyPass     *string
+	httpSecret     *string
+	clearHttpSec   bool
+	proxyPassword  *string
+	clearProxyPass bool
+	sshTunnel      *sshTunnelDraft
+	sshFP          string
+	sshSecret      string
+	sshKeyPath     string
+	tlsStored      *tlsConfigStored
+	httpStored     *httpTunnelStored
+	filePath       string
 }
 
 func (s *Service) resolveConfigFromModel(ctx context.Context, conn state.DbConnection, ov *secretOverrides, databaseOverride, schemaOverride string, forceReadOnly bool) (driver.ResolvedConfig, error) {
-	opts := driver.ParseEngineOptions(conn.OptionsJSON)
+	metaOpts := driver.ParseConnectionMetaOptions(conn.OptionsJSON)
+	opts := metaOpts.EngineOptions
 
 	timeoutSec := 30
 	if settings, err := s.store.Settings(ctx); err == nil && settings.ConnectionTimeoutSeconds > 0 {
@@ -236,6 +255,43 @@ func (s *Service) resolveConfigFromModel(ctx context.Context, conn state.DbConne
 		tlsPass, _ = s.store.ReadSecret(conn.TlsKeyPassRef)
 	}
 
+	// HTTP tunnel config & auth secret
+	var httpStored httpTunnelStored
+	if ov != nil && ov.httpStored != nil {
+		httpStored = *ov.httpStored
+	} else if len(conn.HttpTunnelConfigJSON) > 0 {
+		_ = json.Unmarshal(conn.HttpTunnelConfigJSON, &httpStored)
+	}
+	var httpSecret string
+	if ov != nil && ov.httpSecret != nil {
+		httpSecret = *ov.httpSecret
+	} else if (ov == nil || !ov.clearHttpSec) && conn.HttpTunnelAuthRef != "" {
+		if sec, err := s.store.ReadSecret(conn.HttpTunnelAuthRef); err == nil {
+			httpSecret = sec
+		}
+	}
+
+	// Per-connection proxy config & proxy_password secret slot
+	var netxProxy *netx.ProxyConfig
+	if metaOpts.Proxy != nil && metaOpts.Proxy.Enabled {
+		var proxyPass string
+		if ov != nil && ov.proxyPassword != nil {
+			proxyPass = *ov.proxyPassword
+		} else if (ov == nil || !ov.clearProxyPass) && conn.ID != "" {
+			if sec, ok, err := s.store.ReadDbConnectionProxySecret(ctx, conn.ID); err == nil && ok {
+				proxyPass = sec
+			}
+		}
+		netxProxy = &netx.ProxyConfig{
+			Enabled:  true,
+			Scheme:   metaOpts.Proxy.Scheme,
+			Host:     metaOpts.Proxy.Host,
+			Port:     metaOpts.Proxy.Port,
+			Username: metaOpts.Proxy.Username,
+			Password: proxyPass,
+		}
+	}
+
 	filePath := conn.FilePath
 	if ov != nil && ov.filePath != "" {
 		filePath = ov.filePath
@@ -261,9 +317,9 @@ func (s *Service) resolveConfigFromModel(ctx context.Context, conn state.DbConne
 		managedRemoteSnap = true
 	}
 
-	// Build netx DialerHandle for networked engines
+	// Build netx DialerHandle for networked engines (and SQLite over http_tunnel)
 	var dialerHandle *netx.DialerHandle
-	if conn.Engine != "sqlite" {
+	if conn.Engine != "sqlite" || conn.TransportMode == "http_tunnel" {
 		tcfg := netx.TransportConfig{
 			Mode:           conn.TransportMode,
 			TargetHost:     conn.Host,
@@ -271,6 +327,7 @@ func (s *Service) resolveConfigFromModel(ctx context.Context, conn state.DbConne
 			Timeout:        time.Duration(timeoutSec) * time.Second,
 			KeepAlive:      time.Duration(max(opts.KeepAliveSeconds, 30)) * time.Second,
 			UseGlobalProxy: opts.UseGlobalProxy,
+			Proxy:          netxProxy,
 			TLS: netx.TLSOptions{
 				Mode:           conn.TlsMode,
 				ServerName:     tlsStored.ServerName,
@@ -281,15 +338,19 @@ func (s *Service) resolveConfigFromModel(ctx context.Context, conn state.DbConne
 				KeyPath:        tlsStored.KeyPath,
 				KeyPassphrase:  tlsPass,
 			},
-			HTTPTunnelURL: conn.HttpTunnelURL,
-		}
-		if ov != nil && ov.httpStored != nil {
-			tcfg.AllowInsecureHTTP = ov.httpStored.AllowInsecureHTTP
-		} else if len(conn.HttpTunnelConfigJSON) > 0 {
-			var hs httpTunnelStored
-			if json.Unmarshal(conn.HttpTunnelConfigJSON, &hs) == nil {
-				tcfg.AllowInsecureHTTP = hs.AllowInsecureHTTP
-			}
+			HTTPTunnelURL:     conn.HttpTunnelURL,
+			AllowInsecureHTTP: httpStored.AllowInsecureHTTP,
+			HTTPTunnel: netx.HTTPTunnelConfig{
+				URL:               conn.HttpTunnelURL,
+				AuthMode:          httpStored.AuthMode,
+				Username:          httpStored.Username,
+				Secret:            httpSecret,
+				AllowInsecureHTTP: httpStored.AllowInsecureHTTP,
+				Headers:           httpStored.Headers,
+				ScriptType:        httpStored.ScriptType,
+				Encoding:          httpStored.Encoding,
+				UseBase64:         httpStored.UseBase64,
+			},
 		}
 
 		switch conn.TransportMode {
@@ -360,6 +421,9 @@ func (s *Service) resolveConfigFromModel(ctx context.Context, conn state.DbConne
 		AuthMode:              conn.AuthMode,
 		TLSMode:               conn.TlsMode,
 		Options:               opts,
+		Proxy:                 metaOpts.Proxy,
+		HideSystemDatabases:   metaOpts.HideSystemDatabases,
+		CloudPreset:           metaOpts.CloudPreset,
 		DataDir:               s.dataDir,
 		Dialer:                dialerHandle,
 		TimeoutSeconds:        timeoutSec,
@@ -425,9 +489,14 @@ func (s *Service) probeConnection(ctx context.Context, raw json.RawMessage) (any
 		ConnectionID          string           `json:"connectionId"`
 		AcceptSSHFingerprint  string           `json:"acceptSshFingerprint"`
 		ReplaceSSHFingerprint bool             `json:"replaceSshFingerprint"`
+		ProxyPassword         *string          `json:"proxyPassword"`
+		ClearProxyPassword    bool             `json:"clearProxyPassword"`
 	}
 	if err := rpc.Decode(raw, &p); err != nil {
 		return nil, err
+	}
+	if p.ClearProxyPassword && p.ProxyPassword != nil && *p.ProxyPassword != "" {
+		return nil, rpc.Error("BAD_PARAMS", "proxyPassword 与 clearProxyPassword 不能同时指定")
 	}
 	if (p.Connection == nil) == (p.ConnectionID == "") {
 		return nil, rpc.Error("BAD_PARAMS", "请提供待测试的连接配置或已保存连接 ID")
@@ -466,10 +535,24 @@ func (s *Service) probeConnection(ctx context.Context, raw json.RawMessage) (any
 	}
 
 	isRemoteSQLite := model.Engine == "sqlite" && model.TransportMode == "relaydock_host" && strings.TrimSpace(model.RemoteFilePath) != ""
+	isHTTPTunnelSQLite := model.Engine == "sqlite" && model.TransportMode == "http_tunnel"
 
 	// Enforce SQLite path safety before touching any local file
-	if model.Engine == "sqlite" && !isRemoteSQLite {
+	if model.Engine == "sqlite" && !isRemoteSQLite && !isHTTPTunnelSQLite {
 		if _, err := driver.ValidateSQLitePath(model.FilePath, s.dataDir); err != nil {
+			return nil, err
+		}
+	}
+
+	// Validate per-connection proxy early if enabled
+	if draft.Proxy != nil && draft.Proxy.Enabled {
+		if _, err := netx.ValidateProxyConfig(&netx.ProxyConfig{
+			Enabled:  true,
+			Scheme:   draft.Proxy.Scheme,
+			Host:     draft.Proxy.Host,
+			Port:     draft.Proxy.Port,
+			Username: draft.Proxy.Username,
+		}); err != nil {
 			return nil, err
 		}
 	}
@@ -484,10 +567,15 @@ func (s *Service) probeConnection(ctx context.Context, raw json.RawMessage) (any
 
 	// Prepare overrides for probe
 	ov := &secretOverrides{
-		filePath: model.FilePath,
+		filePath:       model.FilePath,
+		clearProxyPass: p.ClearProxyPassword,
 	}
 	if draft.Password != nil {
 		ov.password = draft.Password
+	}
+	if p.ProxyPassword != nil && *p.ProxyPassword != "" {
+		pp := *p.ProxyPassword
+		ov.proxyPassword = &pp
 	}
 	if draft.Tls != nil {
 		tlsSt := mergeTLSStored(existing, draft.Tls)
@@ -503,8 +591,16 @@ func (s *Service) probeConnection(ctx context.Context, raw json.RawMessage) (any
 			Username:          draft.HttpTunnel.Username,
 			AllowInsecureHTTP: draft.HttpTunnel.AllowInsecureHTTP,
 			Headers:           draft.HttpTunnel.Headers,
+			ScriptType:        draft.HttpTunnel.ScriptType,
+			Encoding:          draft.HttpTunnel.Encoding,
+			UseBase64:         draft.HttpTunnel.UseBase64,
 		}
 		ov.httpStored = &hs
+		if draft.HttpTunnel.Secret != "" {
+			hsSec := draft.HttpTunnel.Secret
+			ov.httpSecret = &hsSec
+		}
+		ov.clearHttpSec = draft.HttpTunnel.ClearSecret
 	}
 
 	// Two-phase TOFU SSH fingerprint verification for standalone_ssh
@@ -654,6 +750,11 @@ func (s *Service) probeConnection(ctx context.Context, raw json.RawMessage) (any
 		}
 		tp.clearHttpSec = draft.HttpTunnel.ClearSecret
 	}
+	if p.ProxyPassword != nil && *p.ProxyPassword != "" {
+		tp.proxyPassword = *p.ProxyPassword
+		tp.proxyPassDirty = true
+	}
+	tp.clearProxyPass = p.ClearProxyPassword
 	if draft.SshTunnel != nil {
 		tp.rememberSSH = draft.SshTunnel.Remember == nil || *draft.SshTunnel.Remember
 		if draft.SshTunnel.Secret != "" || draft.SshTunnel.KeyToken != "" {
@@ -681,6 +782,13 @@ func (s *Service) probeConnection(ctx context.Context, raw json.RawMessage) (any
 		view.PasswordSet = true
 		view.CredentialReady = true
 	}
+	if view.Proxy != nil {
+		if tp.clearProxyPass {
+			view.Proxy.HasPassword = false
+		} else if tp.proxyPassDirty {
+			view.Proxy.HasPassword = true
+		}
+	}
 
 	return probeReadyResult{
 		State:         "ready",
@@ -695,11 +803,16 @@ func (s *Service) probeConnection(ctx context.Context, raw json.RawMessage) (any
 
 func (s *Service) saveConnection(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
-		ProbeID    string           `json:"probeId"`
-		Connection *connectionDraft `json:"connection"`
+		ProbeID            string           `json:"probeId"`
+		Connection         *connectionDraft `json:"connection"`
+		ProxyPassword      *string          `json:"proxyPassword"`
+		ClearProxyPassword bool             `json:"clearProxyPassword"`
 	}
 	if err := rpc.Decode(raw, &p); err != nil {
 		return nil, err
+	}
+	if p.ClearProxyPassword && p.ProxyPassword != nil && *p.ProxyPassword != "" {
+		return nil, rpc.Error("BAD_PARAMS", "proxyPassword 与 clearProxyPassword 不能同时指定")
 	}
 	if p.ProbeID == "" && p.Connection == nil {
 		return nil, rpc.Error("BAD_PARAMS", "请提供测试通过的 probeId 或连接配置")
@@ -747,13 +860,26 @@ func (s *Service) saveConnection(ctx context.Context, raw json.RawMessage) (any,
 	}
 
 	// Enforce SQLite path safety on save
-	if model.Engine == "sqlite" {
+	if model.Engine == "sqlite" && model.TransportMode != "http_tunnel" {
 		if model.FilePath != "" {
 			if _, err := driver.ValidateSQLitePath(model.FilePath, s.dataDir); err != nil {
 				return nil, err
 			}
 		} else if model.RemoteFilePath == "" {
 			return nil, rpc.Error("BAD_PARAMS", "SQLite 连接需要选择本地数据库文件")
+		}
+	}
+
+	// Validate per-connection proxy on save if enabled
+	if draft.Proxy != nil && draft.Proxy.Enabled {
+		if _, err := netx.ValidateProxyConfig(&netx.ProxyConfig{
+			Enabled:  true,
+			Scheme:   draft.Proxy.Scheme,
+			Host:     draft.Proxy.Host,
+			Port:     draft.Proxy.Port,
+			Username: draft.Proxy.Username,
+		}); err != nil {
+			return nil, err
 		}
 	}
 
@@ -869,6 +995,31 @@ func (s *Service) saveConnection(ctx context.Context, raw json.RawMessage) (any,
 			stagedRefs = append(stagedRefs, staged)
 		}
 		secrets.HttpTunnelAuth = patch
+	}
+
+	// 4. Per-connection proxy password (stored strictly in vault/session slot "proxy_password")
+	proxyPass := ""
+	proxyPassDirty := false
+	clearProxyPass := p.ClearProxyPassword || (tested != nil && tested.clearProxyPass)
+	if p.ProxyPassword != nil && *p.ProxyPassword != "" {
+		proxyPass = *p.ProxyPassword
+		proxyPassDirty = true
+	} else if tested != nil && tested.proxyPassDirty {
+		proxyPass = tested.proxyPassword
+		proxyPassDirty = true
+	}
+	if clearProxyPass {
+		secrets.ProxyPassword = state.SecretPatch{Mode: state.SecretClear}
+	} else if proxyPassDirty {
+		patch, staged, err := s.stageOrSessionSecret("db_connection", model.ID, "proxy_password", proxyPass, rememberPass)
+		if err != nil {
+			discardStaged()
+			return nil, err
+		}
+		if staged != "" {
+			stagedRefs = append(stagedRefs, staged)
+		}
+		secrets.ProxyPassword = patch
 	}
 
 	saved, err := s.store.SaveDbConnection(ctx, model, secrets)
@@ -1136,12 +1287,34 @@ func mergeDraftIntoModel(draft connectionDraft, existing *state.DbConnection) (s
 			Username:          draft.HttpTunnel.Username,
 			AllowInsecureHTTP: draft.HttpTunnel.AllowInsecureHTTP,
 			Headers:           draft.HttpTunnel.Headers,
+			ScriptType:        draft.HttpTunnel.ScriptType,
+			Encoding:          draft.HttpTunnel.Encoding,
+			UseBase64:         draft.HttpTunnel.UseBase64,
 		}
 		b, _ := json.Marshal(hs)
 		m.HttpTunnelConfigJSON = b
 	}
-	if draft.Options != nil {
-		b, _ := json.Marshal(draft.Options)
+	if draft.Options != nil || draft.Proxy != nil || draft.HideSystemDatabases != nil || draft.CloudPreset != "" {
+		metaOpts := driver.ParseConnectionMetaOptions(m.OptionsJSON)
+		if draft.Options != nil {
+			metaOpts.EngineOptions = *draft.Options
+		}
+		if draft.Proxy != nil {
+			metaOpts.Proxy = &driver.ProxyConfig{
+				Enabled:  draft.Proxy.Enabled,
+				Scheme:   strings.ToLower(strings.TrimSpace(draft.Proxy.Scheme)),
+				Host:     strings.TrimSpace(draft.Proxy.Host),
+				Port:     draft.Proxy.Port,
+				Username: strings.TrimSpace(draft.Proxy.Username),
+			}
+		}
+		if draft.HideSystemDatabases != nil {
+			metaOpts.HideSystemDatabases = *draft.HideSystemDatabases
+		}
+		if strings.TrimSpace(draft.CloudPreset) != "" {
+			metaOpts.CloudPreset = strings.TrimSpace(draft.CloudPreset)
+		}
+		b, _ := json.Marshal(metaOpts)
 		m.OptionsJSON = b
 	}
 	if draft.SourceHostID != "" {
@@ -1187,9 +1360,36 @@ func draftFromStored(c state.DbConnection) connectionDraft {
 		SortOrder:      c.SortOrder,
 	}
 	if len(c.OptionsJSON) > 0 {
-		var opts driver.EngineOptions
-		if json.Unmarshal(c.OptionsJSON, &opts) == nil {
-			d.Options = &opts
+		metaOpts := driver.ParseConnectionMetaOptions(c.OptionsJSON)
+		engOpts := metaOpts.EngineOptions
+		d.Options = &engOpts
+		if metaOpts.Proxy != nil {
+			d.Proxy = &connectionProxyDraft{
+				Enabled:  metaOpts.Proxy.Enabled,
+				Scheme:   metaOpts.Proxy.Scheme,
+				Host:     metaOpts.Proxy.Host,
+				Port:     metaOpts.Proxy.Port,
+				Username: metaOpts.Proxy.Username,
+			}
+		}
+		if metaOpts.HideSystemDatabases {
+			hs := true
+			d.HideSystemDatabases = &hs
+		}
+		d.CloudPreset = metaOpts.CloudPreset
+	}
+	if c.HttpTunnelURL != "" {
+		var hs httpTunnelStored
+		_ = json.Unmarshal(c.HttpTunnelConfigJSON, &hs)
+		d.HttpTunnel = &httpTunnelDraft{
+			URL:               c.HttpTunnelURL,
+			AuthMode:          hs.AuthMode,
+			Username:          hs.Username,
+			AllowInsecureHTTP: hs.AllowInsecureHTTP,
+			Headers:           hs.Headers,
+			ScriptType:        hs.ScriptType,
+			Encoding:          hs.Encoding,
+			UseBase64:         hs.UseBase64,
 		}
 	}
 	return d
@@ -1216,6 +1416,21 @@ func overlayDraft(dst *connectionDraft, src connectionDraft) {
 	}
 	if src.SafeMode != nil {
 		dst.SafeMode = src.SafeMode
+	}
+	if src.HideSystemDatabases != nil {
+		dst.HideSystemDatabases = src.HideSystemDatabases
+	}
+	if src.CloudPreset != "" {
+		dst.CloudPreset = src.CloudPreset
+	}
+	if src.Proxy != nil {
+		dst.Proxy = src.Proxy
+	}
+	if src.Options != nil {
+		dst.Options = src.Options
+	}
+	if src.RememberPassword != nil {
+		dst.RememberPassword = src.RememberPassword
 	}
 	if src.SortOrder != 0 {
 		dst.SortOrder = src.SortOrder
@@ -1271,7 +1486,7 @@ func isRowReturningSQL(dialect, stmt string) bool {
 	}
 	up := strings.ToUpper(toks[0].Text)
 	switch up {
-	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "TABLE":
+	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "TABLE", "CALL", "EXEC", "EXECUTE":
 		return true
 	case "PRAGMA":
 		// PRAGMA x = y is exec; PRAGMA x or PRAGMA x(...) returns rows

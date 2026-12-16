@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   AlertTriangle, CheckCircle2, Cloud, Download, FileKey2, FolderGit2,
@@ -6,10 +6,12 @@ import {
 } from 'lucide-react';
 import type {
   Bridge,
+  DbConnection,
   DbGroup,
   DbWorkspaceAssetCounts,
   DbWorkspaceConflictPolicy,
   DbWorkspaceExportEncryptedResult,
+  DbWorkspaceExportNcxResult,
   DbWorkspaceExportScope,
   DbWorkspaceImportApplyResult,
   DbWorkspaceImportPreviewResult,
@@ -90,8 +92,9 @@ function AssetCountsStrip({ counts }: { counts: DbWorkspaceAssetCounts }) {
 export interface DbWorkspaceSyncPaneProps {
   api: Bridge;
   groups: DbGroup[];
+  connections?: DbConnection[];
   initialSection?: DbWorkspaceSyncSection;
-  initialAction?: 'export_rdws' | 'import_rdws' | 'import_ncx' | 'sync';
+  initialAction?: 'export_rdws' | 'import_rdws' | 'import_ncx' | 'export_ncx' | 'sync';
   actionNonce?: number;
   onWorkspaceChanged?: () => void;
   onLog?: (level: 'info' | 'warn' | 'error' | 'success', source: string, text: string) => void;
@@ -100,6 +103,7 @@ export interface DbWorkspaceSyncPaneProps {
 export function DbWorkspaceSyncPane({
   api,
   groups,
+  connections,
   initialSection = 'rdws',
   actionNonce = 0,
   onWorkspaceChanged,
@@ -124,7 +128,7 @@ export function DbWorkspaceSyncPane({
   const [importBusy, setImportBusy] = useState(false);
   const [importResult, setImportResult] = useState<DbWorkspaceImportApplyResult>();
 
-  // --- Module 2: Navicat .ncx Import ---
+  // --- Module 2: Navicat .ncx Import & Export ---
   const [ncxFileToken, setNcxFileToken] = useState('');
   const [ncxFileName, setNcxFileName] = useState('');
   const [ncxPreview, setNcxPreview] = useState<DbWorkspaceImportNcxPreviewResult>();
@@ -134,6 +138,22 @@ export function DbWorkspaceSyncPane({
   const [ncxDecryptPasswords, setNcxDecryptPasswords] = useState(true);
   const [ncxBusy, setNcxBusy] = useState(false);
   const [ncxResult, setNcxResult] = useState<DbWorkspaceImportNcxApplyResult>();
+
+  const [fetchedConnections, setFetchedConnections] = useState<DbConnection[]>([]);
+  const exportableConnections = useMemo(
+    () => connections ?? fetchedConnections,
+    [connections, fetchedConnections],
+  );
+  const [ncxExportSelected, setNcxExportSelected] = useState<Set<string>>(
+    () => new Set((connections ?? []).map((c) => c.id)),
+  );
+  const knownExportConnIdsRef = useRef<Set<string>>(
+    new Set((connections ?? []).map((c) => c.id)),
+  );
+  const [ncxExportVersion, setNcxExportVersion] = useState<'12' | '11'>('12');
+  const [ncxExportIncludePasswords, setNcxExportIncludePasswords] = useState(false);
+  const [ncxExportBusy, setNcxExportBusy] = useState(false);
+  const [ncxExportResult, setNcxExportResult] = useState<DbWorkspaceExportNcxResult>();
 
   // --- Module 3: Team Sync (Git Dir / WebDAV / S3) ---
   const [savedSyncConfig, setSavedSyncConfig] = useState<DbWorkspaceSyncConfig>();
@@ -164,6 +184,34 @@ export function DbWorkspaceSyncPane({
       setError('');
     }
   }, [actionNonce, initialSection]);
+
+  useEffect(() => {
+    if (connections !== undefined || section !== 'ncx') return;
+    let live = true;
+    void api.call('db.connection.list', {})
+      .then((list) => {
+        if (live && Array.isArray(list)) setFetchedConnections(list);
+      })
+      .catch(() => { /* Ignore when connections list is unavailable */ });
+    return () => { live = false; };
+  }, [api, connections, section]);
+
+  useEffect(() => {
+    const validIds = new Set(exportableConnections.map((c) => c.id));
+    setNcxExportSelected((prev) => {
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+      }
+      for (const conn of exportableConnections) {
+        if (!knownExportConnIdsRef.current.has(conn.id)) {
+          next.add(conn.id);
+        }
+      }
+      knownExportConnIdsRef.current = validIds;
+      return next;
+    });
+  }, [exportableConnections]);
 
   const loadSyncConfig = useCallback(async () => {
     setSyncLoading(true);
@@ -413,6 +461,51 @@ export function DbWorkspaceSyncPane({
     }
   }
 
+  function toggleNcxExportConn(id: string) {
+    setNcxExportSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function handleExportNcx() {
+    if (ncxExportBusy) return;
+    const connectionIds = exportableConnections
+      .filter((c) => ncxExportSelected.has(c.id))
+      .map((c) => c.id);
+    if (connectionIds.length === 0) {
+      setError('请至少勾选一条要导出的数据库连接。');
+      return;
+    }
+    setNcxExportBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const picked = await api.call('dialog.pick', {
+        purpose: 'dbConnExport',
+        defaultName: 'relaydock-connections.ncx',
+      });
+      if (!picked) return;
+      const res = await api.call('db.workspace.exportNcx', {
+        outputToken: picked.token,
+        connectionIds,
+        includeEncryptedPasswords: ncxExportIncludePasswords,
+        navicatVersion: ncxExportVersion,
+      });
+      setNcxExportResult(res);
+      const versionLabel = ncxExportVersion === '11' ? 'Navicat 11 (Blowfish)' : 'Navicat 12+ (AES-128-CBC)';
+      const msg = `已导出 ${res.exportedCount} 条连接到 ${picked.name}（${bytesLabel(res.bytesWritten)}，${versionLabel}）。`;
+      setNotice(msg);
+      onLog?.('success', 'Navicat 导出', msg);
+    } catch (cause) {
+      setError(faultText(cause));
+    } finally {
+      setNcxExportBusy(false);
+    }
+  }
+
   // --- Module 3: Team Sync Handlers ---
   const webdavUrlIssue = syncDraft.mode === 'webdav' ? validateWorkspaceSyncUrl(syncDraft.webdavUrl ?? '') : undefined;
   const s3EndpointIssue = syncDraft.mode === 's3' ? validateWorkspaceSyncUrl(syncDraft.s3Endpoint ?? '') : undefined;
@@ -556,7 +649,7 @@ export function DbWorkspaceSyncPane({
         <div className="db-toolbar-group" role="tablist" aria-label="协同功能模块">
           {([
             ['rdws', '加密工作区包 (.rdws)', FileKey2],
-            ['ncx', 'Navicat .ncx 导入', Upload],
+            ['ncx', 'Navicat .ncx 导入 / 导出', Upload],
             ['sync', '团队协同同步 (Git / WebDAV / S3)', FolderGit2],
           ] as const).map(([id, label, Icon]) => (
             <button
@@ -825,14 +918,14 @@ export function DbWorkspaceSyncPane({
         </div>
       )}
 
-      {/* Module 2: Navicat .ncx Import */}
+      {/* Module 2: Navicat .ncx Import & Export */}
       {section === 'ncx' && (
         <div className="db-ws-scroll">
           <div className="db-ws-card">
             <div className="db-ws-card-head">
               <div>
                 <h3><Upload size={15} aria-hidden="true" />导入 Navicat 连接文件 (.ncx)</h3>
-                <p>离线解析 Navicat 导出的 XML 连接拓扑与 SSH 跳板配置；密码仅在确认导入时于核心内存安全解密并直入系统凭据库，预览与日志绝不暴露明文。</p>
+                <p>离线解析 Navicat 导出的 XML 连接拓扑与 SSH 跳板配置，已支持 Navicat 11（Blowfish）与 Navicat 12+（AES-128-CBC）密码解密；密码仅在确认导入时于核心内存安全解密并直入系统凭据库，预览与日志绝不暴露明文。</p>
               </div>
               <button
                 type="button"
@@ -856,7 +949,7 @@ export function DbWorkspaceSyncPane({
 
             {!ncxPreview && !ncxResult && (
               <EmptyState icon={<Upload size={22} />} title="尚未选择 .ncx 文件">
-                在 Navicat 中选择「文件 → 导出连接」生成 .ncx 文件，点击上方按钮即可预览并批量迁移至 RelayDock。
+                在 Navicat 中选择「文件 → 导出连接」生成 .ncx 文件（兼容 Navicat 11 Blowfish 与 Navicat 12+ AES-128-CBC 密码格式），点击上方按钮即可预览并批量迁移至 RelayDock。
               </EmptyState>
             )}
 
@@ -978,7 +1071,7 @@ export function DbWorkspaceSyncPane({
                     disabled={ncxBusy}
                     onChange={(e) => setNcxDecryptPasswords(e.currentTarget.checked)}
                   />
-                  安全解密 Navicat 密码并直接存入本机系统凭据库（绝不在日志或界面回显）
+                  安全解密 Navicat 11（Blowfish）/ 12+（AES-128-CBC）密码并直接存入本机系统凭据库（绝不在日志或界面回显）
                 </label>
 
                 <div className="db-ws-actions">
@@ -1004,6 +1097,130 @@ export function DbWorkspaceSyncPane({
                   <Badge tone="info">安全入库凭据 {ncxResult.secretsImported} 项</Badge>
                 </div>
                 {ncxResult.warnings.length > 0 && <Notice tone="warn">{ncxResult.warnings.join('；')}</Notice>}
+              </div>
+            )}
+          </div>
+
+          {/* Export to Navicat .ncx Card */}
+          <div className="db-ws-card" aria-label="导出为 Navicat .ncx 连接文件">
+            <div className="db-ws-card-head">
+              <div>
+                <h3><Download size={15} aria-hidden="true" />导出为 Navicat .ncx 连接文件</h3>
+                <p>将选定的 RelayDock 数据库连接导出为标准 Navicat .ncx XML 文件，便于回迁至 Navicat 11 / 12+ 或跨工具共享拓扑配置。</p>
+              </div>
+              <Badge tone={ncxExportIncludePasswords ? 'warn' : 'good'}>
+                {ncxExportIncludePasswords ? '含 Navicat 加密密码' : '默认不含密码'}
+              </Badge>
+            </div>
+
+            {exportableConnections.length === 0 ? (
+              <EmptyState icon={<Download size={20} />} title="暂无可导出的数据库连接">
+                请先在数据库工作台中创建至少一个连接配置，再导出为 Navicat .ncx 文件。
+              </EmptyState>
+            ) : (
+              <>
+                <div className="db-toolbar-group">
+                  <button
+                    type="button"
+                    className="db-tb-btn"
+                    disabled={ncxExportBusy}
+                    onClick={() => setNcxExportSelected(new Set(exportableConnections.map((c) => c.id)))}
+                  >
+                    全选连接
+                  </button>
+                  <button
+                    type="button"
+                    className="db-tb-btn"
+                    disabled={ncxExportBusy}
+                    onClick={() => setNcxExportSelected(new Set())}
+                  >
+                    取消全选
+                  </button>
+                  <Badge tone="info">已选 {ncxExportSelected.size} / {exportableConnections.length} 条连接</Badge>
+                </div>
+
+                <ul className="db-ncx-export-list" aria-label="可导出的数据库连接列表">
+                  {exportableConnections.map((conn) => {
+                    const checked = ncxExportSelected.has(conn.id);
+                    const meta = getEngineMeta(conn.engine);
+                    return (
+                      <li key={conn.id} className={`db-ncx-export-item${checked ? ' is-checked' : ''}`}>
+                        <label>
+                          <input
+                            type="checkbox"
+                            aria-label={`选择导出连接 ${conn.name}`}
+                            checked={checked}
+                            disabled={ncxExportBusy}
+                            onChange={() => toggleNcxExportConn(conn.id)}
+                          />
+                          <strong>{conn.name}</strong>
+                          <Badge tone="info">{meta.shortLabel}</Badge>
+                          <code>{conn.host ? `${conn.host}${conn.port ? `:${conn.port}` : ''}` : conn.fileName || '本地'}</code>
+                          {conn.passwordSet && <Badge tone="neutral">已存密码</Badge>}
+                        </label>
+                      </li>
+                    );
+                  })}
+                </ul>
+
+                <div className="rd-fields">
+                  <label className="db-span-2">
+                    Navicat 兼容格式版本
+                    <select
+                      aria-label="Navicat 兼容格式版本"
+                      value={ncxExportVersion}
+                      disabled={ncxExportBusy}
+                      onChange={(e) => setNcxExportVersion(e.currentTarget.value as '12' | '11')}
+                    >
+                      <option value="12">Navicat 12+（AES-128-CBC 格式，推荐）</option>
+                      <option value="11">Navicat 11（Blowfish 兼容格式）</option>
+                    </select>
+                  </label>
+                </div>
+
+                <label className="rd-check">
+                  <input
+                    type="checkbox"
+                    aria-label="导出包含 Navicat 加密密码"
+                    checked={ncxExportIncludePasswords}
+                    disabled={ncxExportBusy}
+                    onChange={(e) => setNcxExportIncludePasswords(e.currentTarget.checked)}
+                  />
+                  <Lock size={13} aria-hidden="true" />
+                  包含加密密码（使用所选 Navicat 格式写入 .ncx 文件）
+                </label>
+
+                {ncxExportIncludePasswords && (
+                  <Notice tone="warn">
+                    <AlertTriangle size={14} aria-hidden="true" />
+                    安全提示：Navicat .ncx 使用客户端通用固定密钥算法加密密码，任何持有导出文件的人均可解码还原密码。请仅在可信环境下使用并妥善保管，团队分发建议优先使用端到端加密的「.rdws 工作区包」。
+                  </Notice>
+                )}
+
+                <div className="db-ws-actions">
+                  <button
+                    type="button"
+                    className="rd-button primary"
+                    disabled={ncxExportBusy || ncxExportSelected.size === 0}
+                    onClick={() => void handleExportNcx()}
+                  >
+                    {ncxExportBusy ? <Spinner /> : <Download size={14} aria-hidden="true" />}
+                    导出为 .ncx 文件 ({ncxExportSelected.size})
+                  </button>
+                </div>
+              </>
+            )}
+
+            {ncxExportResult && (
+              <div className="db-ws-result-box">
+                <div className="db-toolbar-group">
+                  <strong>.ncx 导出完成</strong>
+                  <Badge tone="good">导出 {ncxExportResult.exportedCount} 条连接</Badge>
+                  <Badge tone="info">{bytesLabel(ncxExportResult.bytesWritten)}</Badge>
+                </div>
+                {ncxExportResult.warnings && ncxExportResult.warnings.length > 0 && (
+                  <Notice tone="warn">{ncxExportResult.warnings.join('；')}</Notice>
+                )}
               </div>
             )}
           </div>

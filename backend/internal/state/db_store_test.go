@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -819,5 +820,440 @@ func TestListHostDetectedApps(t *testing.T) {
 	_, found, err = s.GetHostDetectedApp(ctx, "host-1", "mariadb")
 	if err != nil || found {
 		t.Fatalf("expected mariadb absent on host-1, found=%v err=%v", found, err)
+	}
+}
+
+func TestDbConnectionProxySecretLifecycleAndGCSafety(t *testing.T) {
+	s, vault := testStore(t)
+	ctx := t.Context()
+
+	// Invalid ID handling.
+	if _, ok, err := s.ReadDbConnectionProxySecret(ctx, "bad/conn/id"); err == nil || ok {
+		t.Fatalf("expected BAD_PARAMS for invalid connID, got ok=%v err=%v", ok, err)
+	} else {
+		assertFault(t, err, "BAD_PARAMS")
+	}
+	if s.HasDbConnectionProxySecret(ctx, "bad/conn/id") {
+		t.Fatal("expected HasDbConnectionProxySecret=false for invalid connID")
+	}
+
+	// Absent proxy secret returns ("", false, nil).
+	if val, ok, err := s.ReadDbConnectionProxySecret(ctx, "conn-proxy-1"); err != nil || ok || val != "" {
+		t.Fatalf("expected empty absent proxy secret, got val=%q ok=%v err=%v", val, ok, err)
+	}
+	if s.HasDbConnectionProxySecret(ctx, "conn-proxy-1") {
+		t.Fatal("expected HasDbConnectionProxySecret=false before binding")
+	}
+
+	// Plaintext proxy password inside options_json MUST be rejected.
+	for name, badOpts := range map[string]string{
+		"nestedProxyPassword": `{"proxy":{"enabled":true,"scheme":"socks5","host":"127.0.0.1","port":1080,"password":"SYNTHETIC-LEAK-PROXY"}}`,
+		"rootProxyPassword":   `{"proxyPassword":"SYNTHETIC-LEAK-PROXY"}`,
+		"proxyHostCreds":      `{"proxy":{"enabled":true,"scheme":"http","host":"alice:SYNTHETIC-LEAK@proxy.example.com","port":8080}}`,
+	} {
+		_, err := s.SaveDbConnection(ctx, DbConnection{
+			ID:            "conn-proxy-bad",
+			Name:          "明文拒绝测试",
+			Engine:        "mysql",
+			Host:          "192.0.2.90",
+			Port:          3306,
+			TransportMode: "direct",
+			OptionsJSON:   json.RawMessage(badOpts),
+		}, DbConnectionSecrets{})
+		if err == nil {
+			t.Fatalf("%s: expected plaintext proxy secret in options_json to be rejected", name)
+		}
+		assertFault(t, err, "BAD_PARAMS")
+	}
+
+	const (
+		dbPass     = "SYNTHETIC-DB-PASS-PROXY-TEST-11a"
+		proxyPass1 = "SYNTHETIC-PROXY-PASS-V1-22b"
+		proxyPass2 = "SYNTHETIC-PROXY-PASS-V2-33c"
+		proxyPass3 = "SYNTHETIC-PROXY-PASS-V3-44d"
+	)
+
+	passRef, err := s.StageSecret(dbPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyRef1, err := s.StageSecret(proxyPass1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	validProxyOpts := json.RawMessage(`{"proxy":{"enabled":true,"scheme":"socks5h","host":"127.0.0.1","port":1080,"username":"proxyuser","hasPassword":true}}`)
+	conn, err := s.SaveDbConnection(ctx, DbConnection{
+		ID:            "conn-proxy-1",
+		Name:          "独立代理连接",
+		Engine:        "postgresql",
+		Host:          "192.0.2.91",
+		Port:          5432,
+		Username:      "pguser",
+		TransportMode: "direct",
+		OptionsJSON:   validProxyOpts,
+	}, DbConnectionSecrets{
+		Password:      SecretPatch{Mode: SecretReplace, Ref: passRef},
+		ProxyPassword: SecretPatch{Mode: SecretReplace, Ref: proxyRef1},
+	})
+	if err != nil {
+		t.Fatalf("SaveDbConnection with ProxyPassword failed: %v", err)
+	}
+
+	// Verify secret_refs entry exists for (db_connection, conn.ID, proxy_password).
+	var boundProxyRef string
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT ref FROM secret_refs WHERE owner_kind=? AND owner_id=? AND slot=?`,
+		secretOwnerDbConnection, conn.ID, secretSlotDbProxyPassword,
+	).Scan(&boundProxyRef); err != nil || boundProxyRef != proxyRef1 {
+		t.Fatalf("secret_refs[proxy_password] mismatch: got=%q want=%q err=%v", boundProxyRef, proxyRef1, err)
+	}
+
+	if !s.HasDbConnectionProxySecret(ctx, conn.ID) {
+		t.Fatal("expected HasDbConnectionProxySecret=true after bind")
+	}
+	gotProxy, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID)
+	if err != nil || !ok || gotProxy != proxyPass1 {
+		t.Fatalf("ReadDbConnectionProxySecret mismatch: got=%q ok=%v err=%v", gotProxy, ok, err)
+	}
+
+	// Verify no plaintext secret or proxy ref leaks into SQLite files or DbConnection JSON.
+	assertNoSecrets(t, s, dbPass, proxyPass1)
+	wire, _ := json.Marshal(conn)
+	for _, forbidden := range []string{dbPass, proxyPass1, passRef, proxyRef1} {
+		if bytes.Contains(wire, []byte(forbidden)) {
+			t.Fatalf("secret or ref leaked into DbConnection JSON: %s", forbidden)
+		}
+	}
+
+	// Saving with SecretKeep (zero DbConnectionSecrets) must preserve proxy_password binding.
+	conn.Name = "独立代理连接-已重命名"
+	conn, err = s.SaveDbConnection(ctx, conn, DbConnectionSecrets{})
+	if err != nil {
+		t.Fatalf("SaveDbConnection with SecretKeep failed: %v", err)
+	}
+	if got, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err != nil || !ok || got != proxyPass1 {
+		t.Fatalf("SecretKeep lost proxy password: got=%q ok=%v err=%v", got, ok, err)
+	}
+
+	// CollectSecrets() protection: force proxyRef1 into vault_gc and clear staged cache.
+	s.DiscardStagedSecret(proxyRef1)
+	if _, err := s.DB.ExecContext(ctx, `INSERT OR IGNORE INTO vault_gc(ref) VALUES(?)`, proxyRef1); err != nil {
+		t.Fatal(err)
+	}
+	s.CollectSecrets(ctx)
+	if got, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err != nil || !ok || got != proxyPass1 {
+		t.Fatalf("CollectSecrets mistakenly deleted active proxy secret: got=%q ok=%v err=%v", got, ok, err)
+	}
+	if val, err := vault.Get(s.service, proxyRef1); err != nil || val != proxyPass1 {
+		t.Fatalf("vault entry for active proxyRef1 lost after GC: val=%q err=%v", val, err)
+	}
+
+	// Reusing another slot's vault ref must fail cleanly without disturbing existing binding.
+	if _, err := s.SaveDbConnection(ctx, conn, DbConnectionSecrets{
+		ProxyPassword: SecretPatch{Mode: SecretReplace, Ref: passRef},
+	}); err == nil {
+		t.Fatal("expected duplicate vault ref across password and proxy_password slots to fail")
+	} else {
+		assertFault(t, err, "BAD_PARAMS")
+	}
+	if got, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err != nil || !ok || got != proxyPass1 {
+		t.Fatalf("failed save disturbed existing proxy secret: got=%q ok=%v err=%v", got, ok, err)
+	}
+
+	// Replace proxy password -> old proxyRef1 must be GC'd, new proxyRef2 protected.
+	proxyRef2, err := s.StageSecret(proxyPass2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err = s.SaveDbConnection(ctx, conn, DbConnectionSecrets{
+		ProxyPassword: SecretPatch{Mode: SecretReplace, Ref: proxyRef2},
+	})
+	if err != nil {
+		t.Fatalf("SaveDbConnection replace ProxyPassword failed: %v", err)
+	}
+	if _, err := vault.Get(s.service, proxyRef1); !errors.Is(err, keyring.ErrNotFound) {
+		t.Fatalf("old replaced proxyRef1 was not GC'd: %v", err)
+	}
+	if got, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err != nil || !ok || got != proxyPass2 {
+		t.Fatalf("replaced proxy password unreadable: got=%q ok=%v err=%v", got, ok, err)
+	}
+	s.DiscardStagedSecret(proxyRef2)
+	if _, err := s.DB.ExecContext(ctx, `INSERT OR IGNORE INTO vault_gc(ref) VALUES(?)`, proxyRef2); err != nil {
+		t.Fatal(err)
+	}
+	s.CollectSecrets(ctx)
+	if got, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err != nil || !ok || got != proxyPass2 {
+		t.Fatalf("CollectSecrets mistakenly deleted replaced proxyRef2: got=%q ok=%v err=%v", got, ok, err)
+	}
+
+	// Clear proxy password -> proxyRef2 GC'd, DB password preserved.
+	conn, err = s.SaveDbConnection(ctx, conn, DbConnectionSecrets{
+		ProxyPassword: SecretPatch{Mode: SecretClear},
+	})
+	if err != nil {
+		t.Fatalf("SaveDbConnection clear ProxyPassword failed: %v", err)
+	}
+	if _, err := vault.Get(s.service, proxyRef2); !errors.Is(err, keyring.ErrNotFound) {
+		t.Fatalf("cleared proxyRef2 was not GC'd: %v", err)
+	}
+	if s.HasDbConnectionProxySecret(ctx, conn.ID) {
+		t.Fatal("expected HasDbConnectionProxySecret=false after SecretClear")
+	}
+	if got, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err != nil || ok || got != "" {
+		t.Fatalf("expected absent proxy secret after SecretClear, got=%q ok=%v err=%v", got, ok, err)
+	}
+	if got, err := s.ReadSecret(conn.PasswordRef); err != nil || got != dbPass {
+		t.Fatalf("clearing proxy password unexpectedly affected DB password: got=%q err=%v", got, err)
+	}
+
+	// Re-bind proxyRef3, then DeleteDbConnection must unbind and GC all connection secrets including proxy_password.
+	proxyRef3, err := s.StageSecret(proxyPass3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err = s.SaveDbConnection(ctx, conn, DbConnectionSecrets{
+		ProxyPassword: SecretPatch{Mode: SecretReplace, Ref: proxyRef3},
+	})
+	if err != nil {
+		t.Fatalf("SaveDbConnection re-bind ProxyPassword failed: %v", err)
+	}
+	if !s.HasDbConnectionProxySecret(ctx, conn.ID) {
+		t.Fatal("expected HasDbConnectionProxySecret=true after re-bind")
+	}
+
+	if err := s.DeleteDbConnection(ctx, conn.ID); err != nil {
+		t.Fatalf("DeleteDbConnection failed: %v", err)
+	}
+	for label, ref := range map[string]string{"password": passRef, "proxy_password": proxyRef3} {
+		if _, err := vault.Get(s.service, ref); !errors.Is(err, keyring.ErrNotFound) {
+			t.Fatalf("deleted connection %s secret %s survived GC: %v", label, ref, err)
+		}
+	}
+	if countRows(t, s.DB, "secret_refs") != 0 {
+		t.Fatalf("expected 0 secret_refs after DeleteDbConnection, got %d", countRows(t, s.DB, "secret_refs"))
+	}
+	if s.HasDbConnectionProxySecret(ctx, conn.ID) {
+		t.Fatal("expected HasDbConnectionProxySecret=false after DeleteDbConnection")
+	}
+	if got, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err != nil || ok || got != "" {
+		t.Fatalf("expected empty proxy secret after DeleteDbConnection, got=%q ok=%v err=%v", got, ok, err)
+	}
+}
+
+func TestDbConnectionProxySecretSessionFallbackAndConcurrency(t *testing.T) {
+	s, vault := testStore(t)
+	ctx := t.Context()
+
+	// 1. OS vault unavailable -> session memory slot fallback works end-to-end.
+	vault.mu.Lock()
+	vault.blocked = true
+	vault.mu.Unlock()
+
+	const (
+		sessConnID     = "conn-proxy-sess-1"
+		sessProxyPass1 = "SYNTHETIC-SESSION-PROXY-PASS-1"
+		sessProxyPass2 = "SYNTHETIC-SESSION-PROXY-PASS-2"
+		vaultProxyPass = "SYNTHETIC-VAULT-PROXY-PASS-9"
+	)
+
+	sessRef1 := s.StoreSessionSecret(secretOwnerDbConnection, sessConnID, secretSlotDbProxyPassword, sessProxyPass1)
+	conn, err := s.SaveDbConnection(ctx, DbConnection{
+		ID:            sessConnID,
+		Name:          "无密钥库代理会话连接",
+		Engine:        "mysql",
+		Host:          "192.0.2.92",
+		Port:          3306,
+		Username:      "myuser",
+		TransportMode: "direct",
+		OptionsJSON:   json.RawMessage(`{"proxy":{"enabled":true,"scheme":"http","host":"127.0.0.1","port":8080,"username":"u"}}`),
+	}, DbConnectionSecrets{
+		ProxyPassword: SecretPatch{Mode: SecretReplace, Ref: sessRef1},
+	})
+	if err != nil {
+		t.Fatalf("SaveDbConnection with session proxy secret while vault blocked failed: %v", err)
+	}
+	if !s.HasDbConnectionProxySecret(ctx, conn.ID) {
+		t.Fatal("expected HasDbConnectionProxySecret=true for session slot")
+	}
+	if got, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err != nil || !ok || got != sessProxyPass1 {
+		t.Fatalf("ReadDbConnectionProxySecret session mismatch: got=%q ok=%v err=%v", got, ok, err)
+	}
+	assertNoSecrets(t, s, sessProxyPass1)
+
+	// Mismatched session ref from another connection must be rejected.
+	otherSessRef := s.StoreSessionSecret(secretOwnerDbConnection, "other-conn-id", secretSlotDbProxyPassword, "SYNTHETIC-OTHER")
+	if _, err := s.SaveDbConnection(ctx, conn, DbConnectionSecrets{
+		ProxyPassword: SecretPatch{Mode: SecretReplace, Ref: otherSessRef},
+	}); err == nil {
+		t.Fatal("expected mismatched session ref to be rejected")
+	} else {
+		assertFault(t, err, "AUTH_REQUIRED")
+	}
+	s.ClearSessionSecrets(secretOwnerDbConnection, "other-conn-id")
+
+	// SecretKeep preserves the active session proxy secret.
+	conn.Name = "无密钥库代理会话连接-更新"
+	if conn, err = s.SaveDbConnection(ctx, conn, DbConnectionSecrets{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err != nil || !ok || got != sessProxyPass1 {
+		t.Fatalf("SecretKeep dropped session proxy secret: got=%q ok=%v err=%v", got, ok, err)
+	}
+
+	// SecretClear clears the session memory slot.
+	if conn, err = s.SaveDbConnection(ctx, conn, DbConnectionSecrets{
+		ProxyPassword: SecretPatch{Mode: SecretClear},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if s.HasDbConnectionProxySecret(ctx, conn.ID) {
+		t.Fatal("expected session proxy secret cleared after SecretClear")
+	}
+	if _, _, ok := s.ReadSessionSecretBySlot(secretOwnerDbConnection, conn.ID, secretSlotDbProxyPassword); ok {
+		t.Fatal("expected session slot removed after SecretClear")
+	}
+
+	// 2. Transitions: session -> vault (clears session slot) and vault -> session (retires vault ref).
+	vault.mu.Lock()
+	vault.blocked = false
+	vault.mu.Unlock()
+
+	sessRef2 := s.StoreSessionSecret(secretOwnerDbConnection, conn.ID, secretSlotDbProxyPassword, sessProxyPass2)
+	if conn, err = s.SaveDbConnection(ctx, conn, DbConnectionSecrets{
+		ProxyPassword: SecretPatch{Mode: SecretReplace, Ref: sessRef2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	vaultRef1, err := s.StageSecret(vaultProxyPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conn, err = s.SaveDbConnection(ctx, conn, DbConnectionSecrets{
+		ProxyPassword: SecretPatch{Mode: SecretReplace, Ref: vaultRef1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := s.ReadSessionSecretBySlot(secretOwnerDbConnection, conn.ID, secretSlotDbProxyPassword); ok {
+		t.Fatal("expected session slot cleared when replaced with vault secret")
+	}
+	if got, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err != nil || !ok || got != vaultProxyPass {
+		t.Fatalf("expected vault proxy secret after session->vault transition: got=%q ok=%v err=%v", got, ok, err)
+	}
+
+	// When vault is blocked while vaultRef1 is bound, Read surfaces CREDENTIAL_STORE_UNAVAILABLE and Has returns false.
+	vault.mu.Lock()
+	vault.blocked = true
+	vault.mu.Unlock()
+	if _, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err == nil || ok {
+		t.Fatalf("expected vault error when vault blocked, got ok=%v err=%v", ok, err)
+	} else {
+		assertFault(t, err, "CREDENTIAL_STORE_UNAVAILABLE")
+	}
+	if s.HasDbConnectionProxySecret(ctx, conn.ID) {
+		t.Fatal("expected HasDbConnectionProxySecret=false while vault blocked")
+	}
+	vault.mu.Lock()
+	vault.blocked = false
+	vault.mu.Unlock()
+
+	// Transition vault -> session retires vaultRef1 from vault_gc & vault.
+	sessRef3 := s.StoreSessionSecret(secretOwnerDbConnection, conn.ID, secretSlotDbProxyPassword, sessProxyPass2)
+	if conn, err = s.SaveDbConnection(ctx, conn, DbConnectionSecrets{
+		ProxyPassword: SecretPatch{Mode: SecretReplace, Ref: sessRef3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vault.Get(s.service, vaultRef1); !errors.Is(err, keyring.ErrNotFound) {
+		t.Fatalf("vaultRef1 was not GC'd after transitioning to session secret: %v", err)
+	}
+	if got, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err != nil || !ok || got != sessProxyPass2 {
+		t.Fatalf("expected session secret after vault->session transition: got=%q ok=%v err=%v", got, ok, err)
+	}
+
+	// 3. Concurrent -race stress: readers, GC, and proxy secret rotations running in parallel.
+	raceRef, err := s.StageSecret("SYNTHETIC-RACE-PROXY-0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceConn, err := s.SaveDbConnection(ctx, DbConnection{
+		ID:            "conn-proxy-race",
+		Name:          "并发代理密钥测试",
+		Engine:        "postgresql",
+		Host:          "192.0.2.93",
+		Port:          5432,
+		TransportMode: "direct",
+	}, DbConnectionSecrets{
+		ProxyPassword: SecretPatch{Mode: SecretReplace, Ref: raceRef},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				val, ok, rErr := s.ReadDbConnectionProxySecret(ctx, raceConn.ID)
+				if rErr != nil || !ok || !strings.HasPrefix(val, "SYNTHETIC-RACE-PROXY-") {
+					errCh <- fmt.Errorf("concurrent read failed: val=%q ok=%v err=%v", val, ok, rErr)
+					return
+				}
+				if !s.HasDbConnectionProxySecret(ctx, raceConn.ID) {
+					errCh <- errors.New("concurrent HasDbConnectionProxySecret returned false")
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			s.CollectSecrets(ctx)
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cur := raceConn
+		for i := 1; i <= 10; i++ {
+			nextRef, sErr := s.StageSecret(fmt.Sprintf("SYNTHETIC-RACE-PROXY-%d", i))
+			if sErr != nil {
+				errCh <- sErr
+				return
+			}
+			updated, saveErr := s.SaveDbConnection(ctx, cur, DbConnectionSecrets{
+				ProxyPassword: SecretPatch{Mode: SecretReplace, Ref: nextRef},
+			})
+			if saveErr != nil {
+				errCh <- saveErr
+				return
+			}
+			cur = updated
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// 4. Close + reopen drops session-only proxy secret on conn while preserving vault proxy secret on raceConn.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = reopen(t, s.Dir, vault)
+	if s.HasDbConnectionProxySecret(ctx, conn.ID) {
+		t.Fatal("session-only proxy secret survived restart")
+	}
+	if val, ok, err := s.ReadDbConnectionProxySecret(ctx, conn.ID); err != nil || ok || val != "" {
+		t.Fatalf("expected empty session proxy secret after restart, got val=%q ok=%v err=%v", val, ok, err)
+	}
+	if got, ok, err := s.ReadDbConnectionProxySecret(ctx, raceConn.ID); err != nil || !ok || got != "SYNTHETIC-RACE-PROXY-10" {
+		t.Fatalf("vault proxy secret lost after restart: got=%q ok=%v err=%v", got, ok, err)
 	}
 }

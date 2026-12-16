@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"strings"
@@ -76,7 +77,7 @@ func BrowseTable(ctx context.Context, conn PinnedConn, spec DataBrowseSpec, reg 
 	}
 	target := d.QuoteTable(dbName, schemaName, spec.Table)
 
-	whereClause, args, err := buildWhereSQL(d, colMeta, spec.Filters, spec.WhereSQL)
+	whereClause, args, err := buildWhereSQL(d, colMeta, spec.Filters, spec.FilterGroup, spec.WhereSQL)
 	if err != nil {
 		return DataBrowseResult{}, err
 	}
@@ -339,7 +340,7 @@ func ApplyChanges(ctx context.Context, conn PinnedConn, spec DataApplySpec) (Dat
 	ops := make([]preparedOp, 0, len(spec.Changes))
 
 	for idx, ch := range spec.Changes {
-		values := make(map[string]any, len(ch.Values)+len(ch.BlobTokens))
+		values := make(map[string]any, len(ch.Values)+len(ch.BlobTokens)+len(ch.HexUpdates))
 		for k, v := range ch.Values {
 			if _, ok := colSet[k]; !ok {
 				return DataApplyResult{}, rpc.Error("BAD_PARAMS", fmt.Sprintf("变更 #%d 引用了不存在的列 %s", idx+1, k))
@@ -362,6 +363,19 @@ func ApplyChanges(ctx context.Context, conn PinnedConn, spec DataApplySpec) (Dat
 				}
 				values[colName] = data
 			}
+		}
+		if ch.Op == "delete" && len(ch.HexUpdates) > 0 {
+			return DataApplyResult{}, rpc.Error("BAD_PARAMS", fmt.Sprintf("变更 #%d 的删除操作不允许携带 hexUpdates", idx+1))
+		}
+		for colName, hexRaw := range ch.HexUpdates {
+			if _, ok := colSet[colName]; !ok {
+				return DataApplyResult{}, rpc.Error("BAD_PARAMS", fmt.Sprintf("变更 #%d 的 Hex 更新引用了不存在的列 %s", idx+1, colName))
+			}
+			decoded, err := decodeEditableHex(hexRaw)
+			if err != nil {
+				return DataApplyResult{}, rpc.Error("BAD_PARAMS", fmt.Sprintf("变更 #%d 列 %s 的十六进制内容无效：%s", idx+1, colName, err.Error()))
+			}
+			values[colName] = decoded
 		}
 
 		switch ch.Op {
@@ -585,9 +599,14 @@ func BuildOracleRownumSQL(d Dialect, innerSelect string, baseArgs []any, limit, 
 
 // DumpOptions configures pure-Go logical SQL dump behavior.
 type DumpOptions struct {
-	IncludeData    bool
-	IncludeDDL     *bool
-	ExtendedInsert *bool
+	IncludeData      bool
+	IncludeDDL       *bool
+	ExtendedInsert   *bool
+	IncludeViews     *bool
+	IncludeRoutines  bool
+	IncludeTriggers  bool
+	IncludeEvents    bool
+	IncludeSequences bool
 }
 
 // DumpSQL writes a pure-Go logical SQL dump (DDL + batched INSERTs) for selected tables to w.
@@ -638,6 +657,37 @@ func DumpSQLWithOptions(ctx context.Context, conn PinnedConn, database, schema s
 		d.Engine(), database, modeLabel, time.Now().UTC().Format(time.RFC3339))
 	if err := writeStr(header); err != nil {
 		return 0, written, err
+	}
+
+	dumpObjectKind := func(kind, label string) error {
+		objs, _, _, err := intro.ListObjects(ctx, database, schema, kind, "", 2000, 0)
+		if err != nil {
+			return nil
+		}
+		for _, o := range objs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			ddl, dErr := intro.GetDDL(ctx, database, schema, kind, o.Name)
+			if dErr != nil || strings.TrimSpace(ddl) == "" {
+				continue
+			}
+			stmt := strings.TrimSpace(ddl)
+			if !strings.HasSuffix(stmt, ";") {
+				stmt += ";"
+			}
+			if err := writeStr(fmt.Sprintf("-- %s: %s\n%s\n\n", label, o.Name, stmt)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Dump sequences BEFORE tables (tables may reference sequence defaults).
+	if includeDDL && opts.IncludeSequences && conn.Capabilities().Sequences {
+		if err := dumpObjectKind("sequence", "Sequence"); err != nil {
+			return 0, written, err
+		}
 	}
 
 	// Determine target tables
@@ -720,7 +770,7 @@ func DumpSQLWithOptions(ctx context.Context, conn PinnedConn, database, schema s
 				_ = stream.Close()
 				return 0, totalRows, err
 			}
-			row, err := stream.ScanRow(nil)
+			row, err := ScanStreamRowRaw(stream)
 			if err != nil {
 				_ = stream.Close()
 				return 0, totalRows, err
@@ -760,98 +810,227 @@ func DumpSQLWithOptions(ctx context.Context, conn PinnedConn, database, schema s
 		}
 	}
 
-	// Dump views if dumping entire database
-	if len(objects) == 0 {
-		if views, _, _, err := intro.ListObjects(ctx, database, schema, "view", "", 1000, 0); err == nil {
-			for _, v := range views {
-				if ddl, err := intro.GetDDL(ctx, database, schema, "view", v.Name); err == nil && strings.TrimSpace(ddl) != "" {
-					stmt := strings.TrimSpace(ddl)
-					if !strings.HasSuffix(stmt, ";") {
-						stmt += ";"
-					}
-					if err := writeStr(fmt.Sprintf("-- View: %s\n%s\n\n", v.Name, stmt)); err != nil {
-						return len(tables), totalRows, err
-					}
-				}
+	// Dump views & materialized views
+	shouldDumpViews := len(objects) == 0
+	if opts.IncludeViews != nil {
+		shouldDumpViews = *opts.IncludeViews
+	}
+	if includeDDL && shouldDumpViews && conn.Capabilities().Views {
+		if err := dumpObjectKind("view", "View"); err != nil {
+			return len(tables), totalRows, err
+		}
+		if conn.Capabilities().MaterializedViews {
+			if err := dumpObjectKind("materialized_view", "Materialized View"); err != nil {
+				return len(tables), totalRows, err
 			}
+		}
+	}
+
+	// Dump functions & procedures
+	if includeDDL && opts.IncludeRoutines && conn.Capabilities().Routines {
+		if err := dumpObjectKind("function", "Function"); err != nil {
+			return len(tables), totalRows, err
+		}
+		if err := dumpObjectKind("procedure", "Procedure"); err != nil {
+			return len(tables), totalRows, err
+		}
+	}
+
+	// Dump triggers (after tables & data so restore does not fire triggers on bulk inserts)
+	if includeDDL && opts.IncludeTriggers && conn.Capabilities().Triggers {
+		if err := dumpObjectKind("trigger", "Trigger"); err != nil {
+			return len(tables), totalRows, err
+		}
+	}
+
+	// Dump scheduled events
+	if includeDDL && opts.IncludeEvents && conn.Capabilities().Events {
+		if err := dumpObjectKind("event", "Event"); err != nil {
+			return len(tables), totalRows, err
 		}
 	}
 
 	return len(tables), totalRows, nil
 }
 
-func buildWhereSQL(d Dialect, colMeta map[string]ColumnDef, filters []DataFilter, rawWhere string) (string, []any, error) {
+const (
+	maxFilterGroupDepth = 8
+	maxFilterConditions = 128
+)
+
+func decodeEditableHex(raw string) ([]byte, error) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") || strings.HasPrefix(s, `\x`) || strings.HasPrefix(s, `\X`) {
+		s = s[2:]
+	}
+	var cleaned strings.Builder
+	cleaned.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			continue
+		}
+		cleaned.WriteByte(ch)
+	}
+	hexStr := cleaned.String()
+	if len(hexStr) > maxBlobUploadBytes*2 {
+		return nil, fmt.Errorf("十六进制数据超出最大限制")
+	}
+	if len(hexStr)%2 != 0 {
+		return nil, fmt.Errorf("十六进制字符长度必须为偶数")
+	}
+	if len(hexStr) == 0 {
+		return []byte{}, nil
+	}
+	return hex.DecodeString(hexStr)
+}
+
+func buildSingleFilterCond(d Dialect, colMeta map[string]ColumnDef, f DataFilter, args *[]any) (string, error) {
+	if _, ok := colMeta[f.Column]; !ok {
+		return "", rpc.Error("BAD_PARAMS", fmt.Sprintf("筛选列 %s 不存在", f.Column))
+	}
+	col := d.QuoteIdent(f.Column)
+	switch f.Operator {
+	case "eq":
+		*args = append(*args, f.Value)
+		return fmt.Sprintf("%s = %s", col, d.Placeholder(len(*args))), nil
+	case "neq":
+		*args = append(*args, f.Value)
+		return fmt.Sprintf("%s <> %s", col, d.Placeholder(len(*args))), nil
+	case "gt":
+		*args = append(*args, f.Value)
+		return fmt.Sprintf("%s > %s", col, d.Placeholder(len(*args))), nil
+	case "gte":
+		*args = append(*args, f.Value)
+		return fmt.Sprintf("%s >= %s", col, d.Placeholder(len(*args))), nil
+	case "lt":
+		*args = append(*args, f.Value)
+		return fmt.Sprintf("%s < %s", col, d.Placeholder(len(*args))), nil
+	case "lte":
+		*args = append(*args, f.Value)
+		return fmt.Sprintf("%s <= %s", col, d.Placeholder(len(*args))), nil
+	case "like":
+		*args = append(*args, f.Value)
+		return fmt.Sprintf("%s LIKE %s", col, d.Placeholder(len(*args))), nil
+	case "not_like":
+		*args = append(*args, f.Value)
+		return fmt.Sprintf("%s NOT LIKE %s", col, d.Placeholder(len(*args))), nil
+	case "is_null":
+		return fmt.Sprintf("%s IS NULL", col), nil
+	case "is_not_null":
+		return fmt.Sprintf("%s IS NOT NULL", col), nil
+	case "in", "not_in":
+		if len(f.Values) == 0 {
+			return "", rpc.Error("BAD_PARAMS", "IN / NOT IN 筛选需要至少提供一个值")
+		}
+		phs := make([]string, len(f.Values))
+		for j, v := range f.Values {
+			*args = append(*args, v)
+			phs[j] = d.Placeholder(len(*args))
+		}
+		op := "IN"
+		if f.Operator == "not_in" {
+			op = "NOT IN"
+		}
+		return fmt.Sprintf("%s %s (%s)", col, op, strings.Join(phs, ", ")), nil
+	case "between":
+		if len(f.Values) != 2 {
+			return "", rpc.Error("BAD_PARAMS", "BETWEEN 筛选需要提供起止两个值")
+		}
+		*args = append(*args, f.Values[0])
+		p1 := d.Placeholder(len(*args))
+		*args = append(*args, f.Values[1])
+		p2 := d.Placeholder(len(*args))
+		return fmt.Sprintf("%s BETWEEN %s AND %s", col, p1, p2), nil
+	default:
+		return "", rpc.Error("BAD_PARAMS", "不支持的筛选运算符")
+	}
+}
+
+func buildFilterGroupExpr(d Dialect, colMeta map[string]ColumnDef, grp *DataFilterGroup, args *[]any, depth int, count *int) (string, error) {
+	if grp == nil || len(grp.Conditions) == 0 {
+		return "", nil
+	}
+	if depth > maxFilterGroupDepth {
+		return "", rpc.Error("BAD_PARAMS", fmt.Sprintf("嵌套筛选条件组层级超过安全限制（最多 %d 层）", maxFilterGroupDepth))
+	}
+	logic := strings.ToUpper(strings.TrimSpace(grp.Logic))
+	if logic == "" {
+		logic = "AND"
+	}
+	if logic != "AND" && logic != "OR" {
+		return "", rpc.Error("BAD_PARAMS", "筛选条件组逻辑运算符仅支持 AND 或 OR")
+	}
+	var sub []string
+	for _, node := range grp.Conditions {
+		*count++
+		if *count > maxFilterConditions {
+			return "", rpc.Error("BAD_PARAMS", "筛选条件数量超出安全限制")
+		}
+		if node.Group != nil {
+			expr, err := buildFilterGroupExpr(d, colMeta, node.Group, args, depth+1, count)
+			if err != nil {
+				return "", err
+			}
+			if expr != "" {
+				sub = append(sub, "("+expr+")")
+			}
+		} else if node.Filter != nil {
+			cond, err := buildSingleFilterCond(d, colMeta, *node.Filter, args)
+			if err != nil {
+				return "", err
+			}
+			sub = append(sub, cond)
+		}
+	}
+	if len(sub) == 0 {
+		return "", nil
+	}
+	return strings.Join(sub, " "+logic+" "), nil
+}
+
+func buildWhereSQL(d Dialect, colMeta map[string]ColumnDef, filters []DataFilter, filterGroup *DataFilterGroup, rawWhere string) (string, []any, error) {
 	var parts []string
 	var args []any
-	for i, f := range filters {
-		if _, ok := colMeta[f.Column]; !ok {
-			return "", nil, rpc.Error("BAD_PARAMS", fmt.Sprintf("筛选列 %s 不存在", f.Column))
+
+	if len(filters) > 0 {
+		var flatParts []string
+		for i, f := range filters {
+			cond, err := buildSingleFilterCond(d, colMeta, f, &args)
+			if err != nil {
+				return "", nil, err
+			}
+			if i > 0 {
+				logic := "AND"
+				if strings.EqualFold(f.Logic, "OR") {
+					logic = "OR"
+				}
+				flatParts = append(flatParts, logic+" "+cond)
+			} else {
+				flatParts = append(flatParts, cond)
+			}
 		}
-		col := d.QuoteIdent(f.Column)
-		var cond string
-		switch f.Operator {
-		case "eq":
-			args = append(args, f.Value)
-			cond = fmt.Sprintf("%s = %s", col, d.Placeholder(len(args)))
-		case "neq":
-			args = append(args, f.Value)
-			cond = fmt.Sprintf("%s <> %s", col, d.Placeholder(len(args)))
-		case "gt":
-			args = append(args, f.Value)
-			cond = fmt.Sprintf("%s > %s", col, d.Placeholder(len(args)))
-		case "gte":
-			args = append(args, f.Value)
-			cond = fmt.Sprintf("%s >= %s", col, d.Placeholder(len(args)))
-		case "lt":
-			args = append(args, f.Value)
-			cond = fmt.Sprintf("%s < %s", col, d.Placeholder(len(args)))
-		case "lte":
-			args = append(args, f.Value)
-			cond = fmt.Sprintf("%s <= %s", col, d.Placeholder(len(args)))
-		case "like":
-			args = append(args, f.Value)
-			cond = fmt.Sprintf("%s LIKE %s", col, d.Placeholder(len(args)))
-		case "not_like":
-			args = append(args, f.Value)
-			cond = fmt.Sprintf("%s NOT LIKE %s", col, d.Placeholder(len(args)))
-		case "is_null":
-			cond = fmt.Sprintf("%s IS NULL", col)
-		case "is_not_null":
-			cond = fmt.Sprintf("%s IS NOT NULL", col)
-		case "in", "not_in":
-			if len(f.Values) == 0 {
-				return "", nil, rpc.Error("BAD_PARAMS", "IN / NOT IN 筛选需要至少提供一个值")
+		if len(flatParts) > 0 {
+			if filterGroup != nil && len(filterGroup.Conditions) > 0 {
+				parts = append(parts, "("+strings.Join(flatParts, " ")+")")
+			} else {
+				parts = append(parts, strings.Join(flatParts, " "))
 			}
-			phs := make([]string, len(f.Values))
-			for j, v := range f.Values {
-				args = append(args, v)
-				phs[j] = d.Placeholder(len(args))
-			}
-			op := "IN"
-			if f.Operator == "not_in" {
-				op = "NOT IN"
-			}
-			cond = fmt.Sprintf("%s %s (%s)", col, op, strings.Join(phs, ", "))
-		case "between":
-			if len(f.Values) != 2 {
-				return "", nil, rpc.Error("BAD_PARAMS", "BETWEEN 筛选需要提供起止两个值")
-			}
-			args = append(args, f.Values[0])
-			p1 := d.Placeholder(len(args))
-			args = append(args, f.Values[1])
-			p2 := d.Placeholder(len(args))
-			cond = fmt.Sprintf("%s BETWEEN %s AND %s", col, p1, p2)
-		default:
-			return "", nil, rpc.Error("BAD_PARAMS", "不支持的筛选运算符")
 		}
-		if i > 0 {
-			logic := "AND"
-			if strings.EqualFold(f.Logic, "OR") {
-				logic = "OR"
+	}
+
+	if filterGroup != nil && len(filterGroup.Conditions) > 0 {
+		cnt := 0
+		grpExpr, err := buildFilterGroupExpr(d, colMeta, filterGroup, &args, 1, &cnt)
+		if err != nil {
+			return "", nil, err
+		}
+		if grpExpr != "" {
+			if len(parts) > 0 {
+				parts = append(parts, "AND ("+grpExpr+")")
+			} else {
+				parts = append(parts, grpExpr)
 			}
-			parts = append(parts, logic+" "+cond)
-		} else {
-			parts = append(parts, cond)
 		}
 	}
 

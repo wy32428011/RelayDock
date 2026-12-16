@@ -555,10 +555,10 @@ func TestRemoteNativeDumpSecurityZeroPasswordInArgvAndOverwriteGuard(t *testing.
 		t.Fatal(err)
 	}
 	var fault *rpc.Fault
-	if _, err := mgr.Validate(context.Background(), JobSpec{
+	if valRes, err := mgr.Validate(context.Background(), JobSpec{
 		Kind: "export", RequestKey: "v-mongo-exp", SourceConnectionID: mongoConn.ID, OutputToken: "/tmp/out.csv",
-	}); !errors.As(err, &fault) || fault.Code != "DB_ENGINE_UNSUPPORTED" {
-		t.Fatalf("expected DB_ENGINE_UNSUPPORTED for mongodb export, got %v", err)
+	}); err != nil || !valRes.OK {
+		t.Fatalf("expected mongodb export allowed in Wave R3 Validate, got val=%+v err=%v", valRes, err)
 	}
 	if _, err := mgr.Validate(context.Background(), JobSpec{
 		Kind: "backup", RequestKey: "v-mongo-bk-local", SourceConnectionID: mongoConn.ID,

@@ -2,17 +2,19 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   AlertTriangle, Archive, Bookmark, CheckCircle2, CloudDownload, CloudUpload,
-  Download, FileCode2, FileSpreadsheet, FolderOpen, HardDrive, Play,
-  RefreshCw, RotateCcw, Save, Server, Trash2, Upload,
+  Download, FileCode2, FileSpreadsheet, FolderOpen, HardDrive, Play, Plus,
+  RefreshCw, RotateCcw, Save, Server, ShieldAlert, Trash2, Upload,
 } from 'lucide-react';
 import type {
   Bridge,
   DbBackupFormat,
+  DbBackupPruneResult,
   DbBackupRecord,
   DbConnection,
   DbDataFileFormat,
   DbImportColumnMapping,
   DbImportInspectFileResult,
+  DbImportSheetMapping,
   DbImportWriteMode,
   DbJobSpec,
   DbJobSummary,
@@ -33,12 +35,130 @@ import {
 
 const IMPORT_DATA_FORMATS: readonly DbDataFileFormat[] = dbDataFileFormats.filter((fmt) => fmt !== 'sql');
 
+interface SafeDataFormatMeta {
+  label: string;
+  ext: string;
+  supportsDelimiter?: boolean;
+  supportsSheet?: boolean;
+}
+
+const FORMAT_FALLBACK_META: Partial<Record<DbDataFileFormat, SafeDataFormatMeta>> = {
+  fixed_width: { label: '固定宽度文本 (TXT)', ext: '.txt' },
+  markdown: { label: 'Markdown 表格 (.md)', ext: '.md' },
+  yaml: { label: 'YAML (.yaml)', ext: '.yaml' },
+  bson: { label: 'BSON 文档流 (.bson)', ext: '.bson' },
+  resp: { label: 'Redis RESP 快照 (.resp)', ext: '.resp' },
+};
+
+function getFormatMeta(fmt: DbDataFileFormat): SafeDataFormatMeta {
+  const fromUtils = (DB_DATA_FORMAT_META as Partial<Record<DbDataFileFormat, SafeDataFormatMeta>>)[fmt];
+  if (fromUtils) return fromUtils;
+  const fallback = FORMAT_FALLBACK_META[fmt];
+  if (fallback) return fallback;
+  return { label: fmt.toUpperCase(), ext: `.${fmt}` };
+}
+
+function sortConnectionsRelationalFirst(connections: DbConnection[]): DbConnection[] {
+  const relational: DbConnection[] = [];
+  const nosql: DbConnection[] = [];
+  for (const conn of connections) {
+    if (getEngineMeta(conn.engine).isRelational) {
+      relational.push(conn);
+    } else {
+      nosql.push(conn);
+    }
+  }
+  return [...relational, ...nosql];
+}
+
+function isNoSqlEngine(engine?: DbConnection['engine']): boolean {
+  return engine === 'mongodb' || engine === 'redis' || engine === 'elasticsearch';
+}
+
+function guessImportFormatFromExt(ext: string, currentFormat: DbDataFileFormat): DbDataFileFormat | undefined {
+  const clean = ext.trim().toLowerCase();
+  if (!clean) return undefined;
+  if (clean === 'md' || clean === 'markdown') return 'markdown';
+  if (clean === 'yml' || clean === 'yaml') return 'yaml';
+  if (clean === 'bson') return 'bson';
+  if (clean === 'resp') return 'resp';
+  if (clean === 'txt' && currentFormat === 'fixed_width') return 'fixed_width';
+  if ((IMPORT_DATA_FORMATS as readonly string[]).includes(clean)) {
+    return clean as DbDataFileFormat;
+  }
+  return undefined;
+}
+
+function sanitizeFixedWidths(widths: readonly number[]): number[] {
+  const result: number[] = [];
+  for (const raw of widths) {
+    const n = Math.floor(Number(raw));
+    if (Number.isFinite(n) && n >= 1) {
+      result.push(Math.min(4096, n));
+      if (result.length >= 256) break;
+    }
+  }
+  return result;
+}
+
+function parseFixedWidthsInput(raw: string): number[] {
+  return sanitizeFixedWidths(
+    raw
+      .split(/[\s,，;；]+/)
+      .map((part) => Number.parseInt(part.trim(), 10))
+      .filter((n) => Number.isFinite(n) && n > 0),
+  );
+}
+
+function sliceFixedWidthLine(line: string, widths: readonly number[]): string[] {
+  const chars = Array.from(line);
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const w of widths) {
+    const safeW = Math.max(1, Math.floor(w));
+    parts.push(chars.slice(cursor, cursor + safeW).join(''));
+    cursor += safeW;
+  }
+  if (cursor < chars.length) {
+    parts.push(chars.slice(cursor).join(''));
+  }
+  return parts;
+}
+
+function sanitizeSheetTableName(sheetName: string, fallback: string): string {
+  const cleaned = sheetName.trim().replace(/\s+/g, '_');
+  return cleaned || fallback;
+}
+
+function parseOptionalIntInRange(raw: string, min: number, max: number): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed)) return undefined;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+interface SheetImportRow {
+  sheet: string;
+  enabled: boolean;
+  targetTable: string;
+  createTable: boolean;
+}
+
 const WRITE_MODE_LABELS: ReadonlyArray<{ value: DbImportWriteMode; label: string; hint: string }> = [
   { value: 'append', label: '追加写入 (Append)', hint: '保留目标表原有记录，仅追加新行' },
   { value: 'update', label: '按主键更新 (Update)', hint: '根据映射的主键列更新已存在记录' },
   { value: 'upsert', label: '插入或更新 (Upsert)', hint: '存在则更新、不存在则插入' },
+  { value: 'replace', label: '替换写入 (REPLACE INTO)', hint: '主键或唯一索引冲突时整行替换写入' },
+  { value: 'insert_ignore', label: '忽略冲突 (INSERT IGNORE)', hint: '跳过主键或唯一索引冲突行，仅插入新记录' },
   { value: 'delete_insert', label: '先删后插 (Delete + Insert)', hint: '先按主键删除冲突行再写入' },
   { value: 'copy', label: '高速批量导入 (Copy)', hint: '大批量流式写入模式' },
+];
+
+const SQL_EXPORT_WRITE_MODES: ReadonlyArray<{ value: 'insert' | 'replace' | 'insert_ignore'; label: string }> = [
+  { value: 'insert', label: 'INSERT INTO（标准插入）' },
+  { value: 'replace', label: 'REPLACE INTO（替换写入）' },
+  { value: 'insert_ignore', label: 'INSERT IGNORE（忽略冲突）' },
 ];
 
 export interface ImportWizardModalProps {
@@ -66,24 +186,31 @@ export function ImportWizardModal({
   onCancel,
   onStarted,
 }: ImportWizardModalProps) {
-  const relationalConns = useMemo(
-    () => connections.filter((c) => getEngineMeta(c.engine).isRelational),
+  const orderedConns = useMemo(
+    () => sortConnectionsRelationalFirst(connections),
     [connections],
   );
   const initialConnId = useMemo(() => {
     const candidate = initialProfile?.targetConnId ?? defaultConnectionId;
-    if (candidate && relationalConns.some((c) => c.id === candidate)) return candidate;
-    return relationalConns[0]?.id ?? '';
-  }, [defaultConnectionId, initialProfile?.targetConnId, relationalConns]);
+    if (candidate && orderedConns.some((c) => c.id === candidate)) return candidate;
+    return orderedConns[0]?.id ?? '';
+  }, [defaultConnectionId, initialProfile?.targetConnId, orderedConns]);
+  const initialConn = useMemo(
+    () => orderedConns.find((c) => c.id === initialConnId),
+    [initialConnId, orderedConns],
+  );
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [fileToken, setFileToken] = useState('');
   const [pickedName, setPickedName] = useState('');
-  const [format, setFormat] = useState<DbDataFileFormat>('csv');
+  const [format, setFormat] = useState<DbDataFileFormat>(initialConn?.engine === 'redis' ? 'resp' : 'csv');
   const [encoding, setEncoding] = useState('UTF-8');
   const [delimiter, setDelimiter] = useState(',');
   const [sheet, setSheet] = useState('');
   const [hasHeader, setHasHeader] = useState(true);
+  const [fixedWidths, setFixedWidths] = useState<number[]>([10, 20, 20]);
+  const [multiSheetImport, setMultiSheetImport] = useState(false);
+  const [sheetRows, setSheetRows] = useState<SheetImportRow[]>([]);
   const [inspectResult, setInspectResult] = useState<DbImportInspectFileResult>();
   const [inspectBusy, setInspectBusy] = useState(false);
 
@@ -92,12 +219,30 @@ export function ImportWizardModal({
   const [schemaName, setSchemaName] = useState(defaultSchema ?? '');
   const [existingTables, setExistingTables] = useState<string[]>([]);
   const [createTable, setCreateTable] = useState(!defaultTable);
-  const [targetTable, setTargetTable] = useState(defaultTable ?? '');
+  const [targetTable, setTargetTable] = useState(
+    initialConn && !isNoSqlEngine(initialConn.engine) ? (defaultTable ?? '') : '',
+  );
+  const [mongoCollection, setMongoCollection] = useState(
+    initialConn?.engine === 'mongodb' ? (defaultTable ?? '') : '',
+  );
+  const [redisDb, setRedisDb] = useState<number>(() => {
+    if (initialConn?.engine === 'redis') {
+      if (typeof initialConn.options?.redis?.db === 'number') return initialConn.options.redis.db;
+      if (defaultDatabase && /^\d+$/.test(defaultDatabase.trim())) return Number.parseInt(defaultDatabase.trim(), 10);
+    }
+    return 0;
+  });
+  const [esIndex, setEsIndex] = useState(
+    initialConn?.engine === 'elasticsearch' ? (defaultTable ?? '') : '',
+  );
   const [mappings, setMappings] = useState<DbImportColumnMapping[]>([]);
 
   const [writeMode, setWriteMode] = useState<DbImportWriteMode>('append');
+  const [useBulkFastPath, setUseBulkFastPath] = useState(false);
   const [batchSize, setBatchSize] = useState(1000);
   const [continueOnError, setContinueOnError] = useState(false);
+  const [errorOutputToken, setErrorOutputToken] = useState('');
+  const [errorPickedName, setErrorPickedName] = useState('');
   const [truncateFirst, setTruncateFirst] = useState(false);
 
   const [profiles, setProfiles] = useState<DbProfile[]>([]);
@@ -108,7 +253,34 @@ export function ImportWizardModal({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  const selectedConn = relationalConns.find((c) => c.id === targetConnectionId);
+  const selectedConn = orderedConns.find((c) => c.id === targetConnectionId);
+  const isMongo = selectedConn?.engine === 'mongodb';
+  const isRedis = selectedConn?.engine === 'redis';
+  const isEs = selectedConn?.engine === 'elasticsearch';
+  const isNoSql = isMongo || isRedis || isEs;
+  const formatMeta = getFormatMeta(format);
+  const hasMultipleSheets = format === 'xlsx' && Boolean(inspectResult?.sheets && inspectResult.sheets.length > 1);
+
+  const handleConnectionChange = useCallback((nextId: string) => {
+    setTargetConnectionId(nextId);
+    setValidation(undefined);
+    const nextConn = orderedConns.find((c) => c.id === nextId);
+    if (!nextConn) return;
+    if (nextConn.engine === 'redis') {
+      setRedisDb(typeof nextConn.options?.redis?.db === 'number' ? nextConn.options.redis.db : 0);
+      if (format !== 'resp' && format !== 'json') {
+        setFormat('resp');
+      }
+    } else if (nextConn.engine === 'mongodb') {
+      if (!mongoCollection.trim() && targetTable.trim()) {
+        setMongoCollection(targetTable.trim());
+      }
+    } else if (nextConn.engine === 'elasticsearch') {
+      if (!esIndex.trim() && targetTable.trim()) {
+        setEsIndex(targetTable.trim());
+      }
+    }
+  }, [esIndex, format, mongoCollection, orderedConns, targetTable]);
 
   const applyProfileJson = useCallback((prof: DbProfile) => {
     try {
@@ -118,17 +290,24 @@ export function ImportWizardModal({
         delimiter: string;
         sheet: string;
         hasHeader: boolean;
+        fixedWidths: number[];
+        multiSheetImport: boolean;
+        sheetMappings: DbImportSheetMapping[];
         databaseName: string;
         schemaName: string;
         createTable: boolean;
         targetTable: string;
+        mongoCollection: string;
+        redisDb: number;
+        esIndex: string;
         writeMode: DbImportWriteMode;
+        useBulkFastPath: boolean;
         batchSize: number;
         continueOnError: boolean;
         truncateFirst: boolean;
         columnMappings: DbImportColumnMapping[];
       }>;
-      if (prof.targetConnId && relationalConns.some((c) => c.id === prof.targetConnId)) {
+      if (prof.targetConnId && orderedConns.some((c) => c.id === prof.targetConnId)) {
         setTargetConnectionId(prof.targetConnId);
       }
       if (parsed.format === 'sql') {
@@ -140,11 +319,28 @@ export function ImportWizardModal({
       if (parsed.delimiter !== undefined) setDelimiter(parsed.delimiter);
       if (parsed.sheet !== undefined) setSheet(parsed.sheet);
       if (parsed.hasHeader !== undefined) setHasHeader(parsed.hasHeader);
+      if (parsed.fixedWidths && parsed.fixedWidths.length > 0) {
+        const clean = sanitizeFixedWidths(parsed.fixedWidths);
+        if (clean.length > 0) setFixedWidths(clean);
+      }
+      if (parsed.multiSheetImport !== undefined) setMultiSheetImport(parsed.multiSheetImport);
+      if (parsed.sheetMappings && parsed.sheetMappings.length > 0) {
+        setSheetRows(parsed.sheetMappings.map((m) => ({
+          sheet: m.sheet,
+          enabled: true,
+          targetTable: m.targetTable,
+          createTable: m.createTable ?? true,
+        })));
+      }
       if (parsed.databaseName !== undefined) setDatabaseName(parsed.databaseName);
       if (parsed.schemaName !== undefined) setSchemaName(parsed.schemaName);
       if (parsed.createTable !== undefined) setCreateTable(parsed.createTable);
       if (parsed.targetTable !== undefined) setTargetTable(parsed.targetTable);
+      if (parsed.mongoCollection !== undefined) setMongoCollection(parsed.mongoCollection);
+      if (typeof parsed.redisDb === 'number') setRedisDb(Math.max(0, Math.floor(parsed.redisDb)));
+      if (parsed.esIndex !== undefined) setEsIndex(parsed.esIndex);
       if (parsed.writeMode) setWriteMode(parsed.writeMode);
+      if (parsed.useBulkFastPath !== undefined) setUseBulkFastPath(parsed.useBulkFastPath);
       if (parsed.batchSize) setBatchSize(parsed.batchSize);
       if (parsed.continueOnError !== undefined) setContinueOnError(parsed.continueOnError);
       if (parsed.truncateFirst !== undefined) setTruncateFirst(parsed.truncateFirst);
@@ -156,7 +352,7 @@ export function ImportWizardModal({
     } catch {
       setError('无法解析所选导入方案的 JSON 配置。');
     }
-  }, [relationalConns]);
+  }, [orderedConns]);
 
   useEffect(() => {
     let live = true;
@@ -168,7 +364,10 @@ export function ImportWizardModal({
   }, [api, applyProfileJson, initialProfile]);
 
   useEffect(() => {
-    if (!targetConnectionId) return;
+    if (!targetConnectionId || selectedConn?.engine === 'redis' || selectedConn?.engine === 'elasticsearch') {
+      setExistingTables([]);
+      return;
+    }
     let live = true;
     api.call('db.meta.listObjects', {
       connectionId: targetConnectionId,
@@ -184,18 +383,30 @@ export function ImportWizardModal({
 
   const inspectPickedFile = useCallback(async (
     token: string,
-    opts?: { fmt?: DbDataFileFormat; enc?: string; delim?: string; sh?: string; header?: boolean },
+    opts?: {
+      fmt?: DbDataFileFormat;
+      enc?: string;
+      delim?: string;
+      sh?: string;
+      header?: boolean;
+      widths?: number[];
+    },
   ) => {
     if (!token) return;
     setInspectBusy(true);
     setError('');
     try {
+      const effectiveFmt = opts?.fmt;
+      const effectiveWidths = effectiveFmt === 'fixed_width'
+        ? sanitizeFixedWidths(opts?.widths ?? fixedWidths)
+        : undefined;
       const res = await api.call('db.import.inspectFile', {
         fileToken: token,
-        ...(opts?.fmt ? { format: opts.fmt } : {}),
+        ...(effectiveFmt ? { format: effectiveFmt } : {}),
         ...(opts?.enc ? { encoding: opts.enc } : {}),
         ...(opts?.delim ? { delimiter: opts.delim } : {}),
         ...(opts?.sh ? { sheet: opts.sh } : {}),
+        ...(effectiveWidths && effectiveWidths.length > 0 ? { fixedWidths: effectiveWidths } : {}),
         hasHeader: opts?.header ?? hasHeader,
         maxPreviewRows: 20,
       });
@@ -209,6 +420,17 @@ export function ImportWizardModal({
       setFormat(res.format);
       setEncoding(res.detectedEncoding || 'UTF-8');
       if (res.selectedSheet) setSheet(res.selectedSheet);
+      if (res.sheets && res.sheets.length > 0) {
+        setSheetRows((prev) => {
+          const prevMap = new Map(prev.map((row) => [row.sheet, row]));
+          return res.sheets!.map((s, idx) => prevMap.get(s) ?? {
+            sheet: s,
+            enabled: true,
+            targetTable: sanitizeSheetTableName(s, `sheet_${idx + 1}`),
+            createTable: true,
+          });
+        });
+      }
       setMappings(
         (res.columns ?? []).map((col) => ({
           sourceIndex: col.index,
@@ -224,7 +446,7 @@ export function ImportWizardModal({
     } finally {
       setInspectBusy(false);
     }
-  }, [api, hasHeader]);
+  }, [api, fixedWidths, hasHeader]);
 
   async function pickImportFile() {
     setError('');
@@ -242,16 +464,35 @@ export function ImportWizardModal({
       }
       setFileToken(picked.token);
       setPickedName(picked.name);
-      if (!targetTable.trim()) {
-        const stem = picked.name.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_]+/g, '_');
-        if (stem) setTargetTable(stem);
+      const stem = picked.name.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_]+/g, '_');
+      if (stem) {
+        if (!targetTable.trim() && !isNoSql) setTargetTable(stem);
+        if (!mongoCollection.trim() && isMongo) setMongoCollection(stem);
+        if (!esIndex.trim() && isEs) setEsIndex(stem.toLowerCase());
       }
-      const guessedFormat = (IMPORT_DATA_FORMATS as readonly string[]).includes(ext) ? (ext as DbDataFileFormat) : undefined;
+      const guessedFormat = guessImportFormatFromExt(ext, format);
       await inspectPickedFile(picked.token, {
         fmt: guessedFormat,
         delim: guessedFormat === 'tsv' ? '\t' : undefined,
         header: hasHeader,
+        widths: guessedFormat === 'fixed_width' ? fixedWidths : undefined,
       });
+    } catch (cause) {
+      setError(faultText(cause));
+    }
+  }
+
+  async function pickErrorOutputFile() {
+    setError('');
+    try {
+      const picked = await api.call('dialog.pick', {
+        purpose: 'dbDataExport',
+        defaultName: 'import-errors.csv',
+      });
+      if (!picked) return;
+      setErrorOutputToken(picked.token);
+      setErrorPickedName(picked.name);
+      setValidation(undefined);
     } catch (cause) {
       setError(faultText(cause));
     }
@@ -259,29 +500,52 @@ export function ImportWizardModal({
 
   function buildImportSpec(): DbJobSpec {
     const activeMappings = mappings.filter((m) => !m.skip && m.targetColumn.trim());
+    const cleanFixedWidths = format === 'fixed_width' ? sanitizeFixedWidths(fixedWidths) : [];
+    const activeSheetMappings: DbImportSheetMapping[] = (hasMultipleSheets && multiSheetImport && !isNoSql)
+      ? sheetRows
+        .filter((row) => row.enabled && row.targetTable.trim())
+        .map((row) => ({
+          sheet: row.sheet,
+          targetTable: row.targetTable.trim(),
+          createTable: row.createTable,
+          ...(row.sheet === sheet && activeMappings.length > 0 ? { columnMappings: activeMappings } : {}),
+        }))
+      : [];
+    const effectiveErrorToken = continueOnError && errorOutputToken ? errorOutputToken : '';
+
     return {
       kind: 'import',
       requestKey: requestKey(),
       ...(selectedProfileId ? { profileId: selectedProfileId } : {}),
       targetConnectionId,
-      ...(databaseName.trim() ? { databaseName: databaseName.trim() } : {}),
-      ...(schemaName.trim() ? { schemaName: schemaName.trim() } : {}),
+      ...(!isRedis && !isEs && databaseName.trim() ? { databaseName: databaseName.trim() } : {}),
+      ...(!isNoSql && schemaName.trim() ? { schemaName: schemaName.trim() } : {}),
       sourceToken: fileToken,
+      ...(effectiveErrorToken ? { errorOutputToken: effectiveErrorToken } : {}),
       executionLocation: 'local',
       continueOnError,
       importOptions: {
         format,
         ...(encoding.trim() ? { encoding: encoding.trim() } : {}),
-        ...(DB_DATA_FORMAT_META[format].supportsDelimiter && delimiter ? { delimiter } : {}),
-        ...(sheet.trim() ? { sheet: sheet.trim() } : {}),
+        ...(formatMeta.supportsDelimiter && delimiter ? { delimiter } : {}),
+        ...(sheet.trim() && !(hasMultipleSheets && multiSheetImport) ? { sheet: sheet.trim() } : {}),
         hasHeader,
-        createTable,
-        ...(targetTable.trim() ? { targetTable: targetTable.trim() } : {}),
-        ...(schemaName.trim() ? { targetSchema: schemaName.trim() } : {}),
-        ...(activeMappings.length > 0 ? { columnMappings: activeMappings } : {}),
+        ...(cleanFixedWidths.length > 0 ? { fixedWidths: cleanFixedWidths } : {}),
+        ...(activeSheetMappings.length > 0 ? { sheetMappings: activeSheetMappings } : {}),
+        ...(!isNoSql ? {
+          ...(activeSheetMappings.length === 0 ? { createTable } : {}),
+          ...(activeSheetMappings.length === 0 && targetTable.trim() ? { targetTable: targetTable.trim() } : {}),
+          ...(schemaName.trim() ? { targetSchema: schemaName.trim() } : {}),
+        } : {}),
+        ...(isMongo && mongoCollection.trim() ? { mongoCollection: mongoCollection.trim() } : {}),
+        ...(isRedis ? { redisDb: Math.max(0, Math.floor(Number.isFinite(redisDb) ? redisDb : 0)) } : {}),
+        ...(isEs && esIndex.trim() ? { esIndex: esIndex.trim() } : {}),
+        ...(activeMappings.length > 0 && activeSheetMappings.length === 0 ? { columnMappings: activeMappings } : {}),
         writeMode,
+        useBulkFastPath,
         batchSize: Math.max(1, Math.min(100000, batchSize || 1000)),
         continueOnError,
+        ...(effectiveErrorToken ? { errorOutputToken: effectiveErrorToken } : {}),
         truncateFirst,
       },
       confirmed: true,
@@ -296,28 +560,49 @@ export function ImportWizardModal({
     setBusy(true);
     setError('');
     try {
+      const activeSheetMappings: DbImportSheetMapping[] = sheetRows
+        .filter((row) => row.enabled && row.targetTable.trim())
+        .map((row) => ({
+          sheet: row.sheet,
+          targetTable: row.targetTable.trim(),
+          createTable: row.createTable,
+        }));
       const specJson = JSON.stringify({
         format,
         encoding,
         delimiter,
         sheet,
         hasHeader,
+        ...(format === 'fixed_width' ? { fixedWidths: sanitizeFixedWidths(fixedWidths) } : {}),
+        multiSheetImport,
+        ...(activeSheetMappings.length > 0 ? { sheetMappings: activeSheetMappings } : {}),
         databaseName,
         schemaName,
         createTable,
         targetTable,
+        ...(isMongo ? { mongoCollection } : {}),
+        ...(isRedis ? { redisDb } : {}),
+        ...(isEs ? { esIndex } : {}),
         writeMode,
+        useBulkFastPath,
         batchSize,
         continueOnError,
         truncateFirst,
         columnMappings: mappings,
       });
+      const targetDesc = isMongo
+        ? (mongoCollection || '目标集合')
+        : isRedis
+          ? `DB ${redisDb}`
+          : isEs
+            ? (esIndex || '目标索引')
+            : (targetTable || '目标表');
       const res = await api.call('db.profile.save', {
         profile: {
           ...(selectedProfileId ? { id: selectedProfileId } : {}),
           kind: 'import',
           name: profileName.trim(),
-          description: `${format.toUpperCase()} → ${targetTable || '目标表'} (${writeMode})`,
+          description: `${format.toUpperCase()} → ${targetDesc} (${writeMode})`,
           ...(targetConnectionId ? { targetConnId: targetConnectionId } : {}),
           specJson,
         },
@@ -337,6 +622,26 @@ export function ImportWizardModal({
   function validateInputs(): string | undefined {
     if (!fileToken) return '请先选择要导入的本地数据文件。';
     if (!targetConnectionId) return '请选择目标数据库连接。';
+    if (format === 'fixed_width' && sanitizeFixedWidths(fixedWidths).length === 0) {
+      return '固定宽度格式至少需要配置 1 个正整数列宽。';
+    }
+    if (isMongo) {
+      if (!mongoCollection.trim()) return '请填写目标 MongoDB 集合名称。';
+      return undefined;
+    }
+    if (isRedis) {
+      if (!Number.isFinite(redisDb) || redisDb < 0) return '目标 Redis DB 必须为非负整数。';
+      return undefined;
+    }
+    if (isEs) {
+      if (!esIndex.trim()) return '请填写目标 Elasticsearch 索引名称。';
+      return undefined;
+    }
+    if (hasMultipleSheets && multiSheetImport) {
+      const enabledCount = sheetRows.filter((row) => row.enabled && row.targetTable.trim()).length;
+      if (enabledCount === 0) return '多工作表批量导入请至少勾选 1 个工作表并填写目标表名。';
+      return undefined;
+    }
     if (!targetTable.trim()) return '请选择或填写目标表名称。';
     return undefined;
   }
@@ -372,10 +677,76 @@ export function ImportWizardModal({
     }
   }
 
+  const renderMultiSheetGrid = () => (
+    <div
+      className="db-sheet-map-grid"
+      style={{ display: 'grid', gap: 8, padding: 10, border: '1px solid var(--line)', borderRadius: 6 }}
+    >
+      <div className="db-designer-bar">
+        <strong>
+          <FileSpreadsheet size={13} aria-hidden="true" /> Excel 多工作表映射（已选 {sheetRows.filter((r) => r.enabled).length} / {sheetRows.length} 个工作表）
+        </strong>
+      </div>
+      <div style={{ display: 'grid', gap: 6 }}>
+        {sheetRows.map((row, idx) => (
+          <div
+            key={row.sheet}
+            style={{ display: 'grid', gridTemplateColumns: 'auto minmax(90px, auto) 1fr auto', gap: 8, alignItems: 'center' }}
+          >
+            <input
+              type="checkbox"
+              aria-label={`启用工作表 ${row.sheet}`}
+              checked={row.enabled}
+              disabled={busy}
+              onChange={(e) => {
+                const checked = e.currentTarget.checked;
+                setSheetRows((prev) => prev.map((item, i) => (i === idx ? { ...item, enabled: checked } : item)));
+              }}
+            />
+            <code>{row.sheet}</code>
+            <input
+              aria-label={`工作表 ${row.sheet} 目标表名`}
+              value={row.targetTable}
+              placeholder="输入目标表名"
+              disabled={busy || !row.enabled}
+              onChange={(e) => {
+                const val = e.currentTarget.value;
+                setSheetRows((prev) => prev.map((item, i) => (i === idx ? { ...item, targetTable: val } : item)));
+              }}
+            />
+            <label className="rd-check">
+              <input
+                type="checkbox"
+                aria-label={`工作表 ${row.sheet} 自动建表`}
+                checked={row.createTable}
+                disabled={busy || !row.enabled}
+                onChange={(e) => {
+                  const checked = e.currentTarget.checked;
+                  setSheetRows((prev) => prev.map((item, i) => (i === idx ? { ...item, createTable: checked } : item)));
+                }}
+              />
+              自动建表
+            </label>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
+  const cumulativeOffsets = useMemo(() => {
+    const offsets: number[] = [];
+    let acc = 0;
+    for (const w of fixedWidths) {
+      acc += Math.max(1, Math.floor(w));
+      offsets.push(acc);
+    }
+    return offsets;
+  }, [fixedWidths]);
+
   return (
     <Modal
       title="数据导入向导"
-      description="支持 CSV / TSV / TXT / Excel (.xlsx) / JSON / NDJSON / XML / HTML 解析预览、字段映射、5 种写入模式与方案保存（SQL 脚本请使用「运行 SQL 文件」）。"
+      description="支持 CSV / TSV / TXT / 定宽文本 / Excel (.xlsx) / JSON / NDJSON / XML / HTML / Markdown / YAML / BSON / RESP 解析预览、多工作表与关系型/NoSQL 目标导入（SQL 脚本请使用「运行 SQL 文件」）。"
       onDismiss={onCancel}
       busy={busy}
       className="db-wizard-modal"
@@ -384,7 +755,7 @@ export function ImportWizardModal({
         <div className="db-wizard-steps" role="tablist" aria-label="导入向导步骤">
           {([
             [1, '1. 文件与解析预览'],
-            [2, '2. 目标表与列映射'],
+            [2, '2. 目标对象与列映射'],
             [3, '3. 写入模式与执行'],
           ] as const).map(([idx, label]) => (
             <button
@@ -428,7 +799,7 @@ export function ImportWizardModal({
                   {inspectBusy ? <Spinner /> : <Upload size={15} aria-hidden="true" />}
                   选择导入文件
                 </button>
-                <span>{pickedName || '支持 CSV / TSV / TXT / XLSX / JSON / NDJSON / XML / HTML（.sql 脚本请用「运行 SQL 文件」）'}</span>
+                <span>{pickedName || '支持 CSV / TSV / TXT / 定宽 / XLSX / JSON / NDJSON / XML / HTML / Markdown / YAML / BSON / RESP（.sql 脚本请用「运行 SQL 文件」）'}</span>
               </div>
 
               <div className="rd-fields">
@@ -443,11 +814,19 @@ export function ImportWizardModal({
                       const nextDelim = nextFmt === 'tsv' ? '\t' : ',';
                       setFormat(nextFmt);
                       setDelimiter(nextDelim);
-                      if (fileToken) void inspectPickedFile(fileToken, { fmt: nextFmt, enc: encoding, delim: nextDelim, header: hasHeader });
+                      if (fileToken) {
+                        void inspectPickedFile(fileToken, {
+                          fmt: nextFmt,
+                          enc: encoding,
+                          delim: getFormatMeta(nextFmt).supportsDelimiter ? nextDelim : undefined,
+                          header: hasHeader,
+                          widths: nextFmt === 'fixed_width' ? fixedWidths : undefined,
+                        });
+                      }
                     }}
                   >
                     {IMPORT_DATA_FORMATS.map((fmt) => (
-                      <option key={fmt} value={fmt}>{DB_DATA_FORMAT_META[fmt].label}</option>
+                      <option key={fmt} value={fmt}>{getFormatMeta(fmt).label}</option>
                     ))}
                   </select>
                 </label>
@@ -460,7 +839,7 @@ export function ImportWizardModal({
                     onChange={(e) => setEncoding(e.currentTarget.value)}
                   />
                 </label>
-                {DB_DATA_FORMAT_META[format].supportsDelimiter && (
+                {formatMeta.supportsDelimiter && (
                   <label>
                     字段分隔符
                     <select
@@ -508,22 +887,200 @@ export function ImportWizardModal({
                     onChange={(e) => {
                       const next = e.currentTarget.checked;
                       setHasHeader(next);
-                      if (fileToken) void inspectPickedFile(fileToken, { fmt: format, enc: encoding, delim: delimiter, sh: sheet, header: next });
+                      if (fileToken) {
+                        void inspectPickedFile(fileToken, {
+                          fmt: format,
+                          enc: encoding,
+                          delim: formatMeta.supportsDelimiter ? delimiter : undefined,
+                          sh: sheet,
+                          header: next,
+                          widths: format === 'fixed_width' ? fixedWidths : undefined,
+                        });
+                      }
                     }}
                   />
                   首行作为字段列名
                 </label>
+                {hasMultipleSheets && (
+                  <label className="rd-check">
+                    <input
+                      type="checkbox"
+                      aria-label="多工作表批量导入"
+                      checked={multiSheetImport}
+                      disabled={busy || inspectBusy}
+                      onChange={(e) => setMultiSheetImport(e.currentTarget.checked)}
+                    />
+                    多工作表批量导入
+                  </label>
+                )}
                 {fileToken && (
                   <button
                     type="button"
                     className="db-tb-btn"
                     disabled={inspectBusy}
-                    onClick={() => void inspectPickedFile(fileToken, { fmt: format, enc: encoding, delim: delimiter, sh: sheet, header: hasHeader })}
+                    onClick={() => void inspectPickedFile(fileToken, {
+                      fmt: format,
+                      enc: encoding,
+                      delim: formatMeta.supportsDelimiter ? delimiter : undefined,
+                      sh: sheet,
+                      header: hasHeader,
+                      widths: format === 'fixed_width' ? fixedWidths : undefined,
+                    })}
                   >
                     <RefreshCw size={12} aria-hidden="true" />重新探测预览
                   </button>
                 )}
               </div>
+
+              {format === 'fixed_width' && (
+                <div
+                  className="db-fw-ruler"
+                  style={{ display: 'grid', gap: 8, padding: 10, border: '1px solid var(--line)', borderRadius: 6 }}
+                >
+                  <div className="db-designer-bar">
+                    <strong>固定宽度列标尺（共 {fixedWidths.length} 列 · 总宽 {cumulativeOffsets[cumulativeOffsets.length - 1] ?? 0} 字符）</strong>
+                    <div className="db-toolbar-group">
+                      <button
+                        type="button"
+                        className="db-tb-btn"
+                        disabled={busy || inspectBusy || fixedWidths.length >= 256}
+                        onClick={() => setFixedWidths((prev) => [...prev, 12])}
+                      >
+                        <Plus size={12} aria-hidden="true" />添加列宽
+                      </button>
+                      <button
+                        type="button"
+                        className="db-tb-btn is-primary"
+                        disabled={!fileToken || busy || inspectBusy || sanitizeFixedWidths(fixedWidths).length === 0}
+                        onClick={() => void inspectPickedFile(fileToken, {
+                          fmt: 'fixed_width',
+                          enc: encoding,
+                          header: hasHeader,
+                          widths: sanitizeFixedWidths(fixedWidths),
+                        })}
+                      >
+                        <RefreshCw size={12} aria-hidden="true" />按当前列宽重新解析
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                    {fixedWidths.map((w, idx) => (
+                      <div
+                        key={idx}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          padding: '3px 6px',
+                          border: '1px solid var(--line)',
+                          borderRadius: 5,
+                          background: 'var(--surface)',
+                        }}
+                      >
+                        <span style={{ fontSize: '0.74rem', color: 'var(--muted)' }}>列 {idx + 1}</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={4096}
+                          aria-label={`第 ${idx + 1} 列宽度`}
+                          value={w}
+                          disabled={busy || inspectBusy}
+                          style={{ width: 58, padding: '2px 4px' }}
+                          onChange={(e) => {
+                            const nextVal = Math.max(1, Math.min(4096, Number.parseInt(e.currentTarget.value, 10) || 1));
+                            setFixedWidths((prev) => prev.map((item, i) => (i === idx ? nextVal : item)));
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="db-tb-btn is-danger"
+                          aria-label={`删除第 ${idx + 1} 列宽`}
+                          disabled={busy || inspectBusy || fixedWidths.length <= 1}
+                          onClick={() => setFixedWidths((prev) => prev.filter((_, i) => i !== idx))}
+                        >
+                          <Trash2 size={11} aria-hidden="true" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Interactive visual column ruler bar */}
+                  <div
+                    aria-label="固定宽度标尺分割条"
+                    style={{
+                      display: 'flex',
+                      overflowX: 'auto',
+                      fontFamily: 'monospace',
+                      fontSize: '0.75rem',
+                      border: '1px solid var(--line)',
+                      borderRadius: 4,
+                      background: 'var(--chrome)',
+                    }}
+                  >
+                    {fixedWidths.map((w, idx) => (
+                      <div
+                        key={idx}
+                        style={{
+                          flex: `0 0 ${Math.max(4, Math.min(40, w))}ch`,
+                          padding: '3px 4px',
+                          borderRight: '2px dashed var(--accent)',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          gap: 4,
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        <span>列{idx + 1}({w})</span>
+                        <small style={{ color: 'var(--muted)' }}>{cumulativeOffsets[idx]}</small>
+                      </div>
+                    ))}
+                  </div>
+
+                  {inspectResult?.sampleLines && inspectResult.sampleLines.length > 0 ? (
+                    <div
+                      aria-label="固定宽度原始样本行预览"
+                      style={{
+                        maxHeight: 160,
+                        overflow: 'auto',
+                        fontFamily: 'monospace',
+                        fontSize: '0.76rem',
+                        lineHeight: 1.5,
+                        padding: 8,
+                        border: '1px solid var(--line)',
+                        borderRadius: 4,
+                        background: 'var(--surface)',
+                        whiteSpace: 'pre',
+                      }}
+                    >
+                      {inspectResult.sampleLines.slice(0, 12).map((line, li) => {
+                        const slices = sliceFixedWidthLine(line, fixedWidths);
+                        return (
+                          <div key={li} style={{ display: 'flex', minWidth: 'max-content' }}>
+                            <span style={{ color: 'var(--muted)', width: '3ch', marginRight: 6, userSelect: 'none' }}>{li + 1}</span>
+                            {slices.map((seg, si) => (
+                              <span
+                                key={si}
+                                style={{
+                                  borderRight: si < fixedWidths.length ? '1px dashed var(--accent)' : undefined,
+                                  background: si % 2 === 1 ? 'color-mix(in srgb, var(--accent) 7%, transparent)' : undefined,
+                                  paddingRight: 2,
+                                }}
+                              >
+                                {seg}
+                              </span>
+                            ))}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="db-muted-pad">选择固定宽度文本文件并探测后，将在此展示原始等宽样本行与列切割预览。</p>
+                  )}
+                </div>
+              )}
+
+              {hasMultipleSheets && multiSheetImport && renderMultiSheetGrid()}
 
               {inspectResult && (
                 <div className="db-inspect-preview">
@@ -564,42 +1121,128 @@ export function ImportWizardModal({
               <div className="rd-fields">
                 <label>
                   目标数据库连接
-                  <select aria-label="导入目标连接" value={targetConnectionId} disabled={busy || relationalConns.length === 0} onChange={(e) => setTargetConnectionId(e.currentTarget.value)}>
-                    {relationalConns.length === 0 && (
-                      <option value="">暂无可用关系型连接（MongoDB 请使用专属工作台）</option>
+                  <select
+                    aria-label="导入目标连接"
+                    value={targetConnectionId}
+                    disabled={busy || orderedConns.length === 0}
+                    onChange={(e) => handleConnectionChange(e.currentTarget.value)}
+                  >
+                    {orderedConns.length === 0 && (
+                      <option value="">暂无可用数据库连接</option>
                     )}
-                    {relationalConns.map((c) => (
+                    {orderedConns.map((c) => (
                       <option key={c.id} value={c.id}>{c.name} ({getEngineMeta(c.engine).shortLabel})</option>
                     ))}
                   </select>
                 </label>
-                <label>
-                  目标数据库（可选）
-                  <input value={databaseName} placeholder={selectedConn?.databaseName || '使用默认库'} disabled={busy} onChange={(e) => setDatabaseName(e.currentTarget.value)} />
-                </label>
-                <label>
-                  目标 Schema（可选）
-                  <input value={schemaName} placeholder="如 public / dbo" disabled={busy} onChange={(e) => setSchemaName(e.currentTarget.value)} />
-                </label>
-                <label className="rd-check db-align-end">
-                  <input type="checkbox" checked={createTable} disabled={busy} onChange={(e) => setCreateTable(e.currentTarget.checked)} />
-                  不存在时自动建表 (Create Table)
-                </label>
+
+                {!isRedis && !isEs && (
+                  <label>
+                    目标数据库（可选）
+                    <input value={databaseName} placeholder={selectedConn?.databaseName || '使用默认库'} disabled={busy} onChange={(e) => setDatabaseName(e.currentTarget.value)} />
+                  </label>
+                )}
+
+                {!isNoSql && (
+                  <>
+                    <label>
+                      目标 Schema（可选）
+                      <input value={schemaName} placeholder="如 public / dbo" disabled={busy} onChange={(e) => setSchemaName(e.currentTarget.value)} />
+                    </label>
+                    {!(hasMultipleSheets && multiSheetImport) && (
+                      <label className="rd-check db-align-end">
+                        <input type="checkbox" checked={createTable} disabled={busy} onChange={(e) => setCreateTable(e.currentTarget.checked)} />
+                        不存在时自动建表 (Create Table)
+                      </label>
+                    )}
+                  </>
+                )}
+
+                {isMongo && (
+                  <label>
+                    目标 MongoDB 集合
+                    <input
+                      aria-label="目标 MongoDB 集合"
+                      value={mongoCollection}
+                      placeholder="如 orders / events"
+                      disabled={busy}
+                      onChange={(e) => setMongoCollection(e.currentTarget.value)}
+                    />
+                  </label>
+                )}
+
+                {isRedis && (
+                  <label>
+                    目标 Redis DB
+                    <input
+                      type="number"
+                      min={0}
+                      max={15}
+                      aria-label="目标 Redis DB"
+                      value={redisDb}
+                      disabled={busy}
+                      onChange={(e) => setRedisDb(Math.max(0, Number.parseInt(e.currentTarget.value, 10) || 0))}
+                    />
+                  </label>
+                )}
+
+                {isEs && (
+                  <label>
+                    目标 Elasticsearch 索引
+                    <input
+                      aria-label="目标 Elasticsearch 索引"
+                      value={esIndex}
+                      placeholder="如 logs-2026"
+                      disabled={busy}
+                      onChange={(e) => setEsIndex(e.currentTarget.value)}
+                    />
+                  </label>
+                )}
               </div>
 
-              <label>
-                目标表名称
-                {!createTable && existingTables.length > 0 ? (
-                  <select aria-label="选择已有目标表" value={targetTable} disabled={busy} onChange={(e) => setTargetTable(e.currentTarget.value)}>
-                    <option value="">选择目标表…</option>
-                    {existingTables.map((t) => <option key={t} value={t}>{t}</option>)}
-                  </select>
-                ) : (
-                  <input aria-label="目标表名称" value={targetTable} placeholder="输入目标表名" disabled={busy} onChange={(e) => setTargetTable(e.currentTarget.value)} />
-                )}
-              </label>
+              {isMongo && existingTables.length > 0 && (
+                <div className="db-export-tables">
+                  <span className="db-field-label">快捷选择已有集合</span>
+                  <div className="db-qb-col-chips">
+                    {existingTables.map((col) => (
+                      <button
+                        key={col}
+                        type="button"
+                        className={`db-tb-btn${mongoCollection === col ? ' is-active' : ''}`}
+                        onClick={() => setMongoCollection(col)}
+                      >
+                        {col}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
-              {mappings.length > 0 ? (
+              {isRedis && (
+                <Notice tone="info">Redis 导入默认推荐使用 RESP 命令流 (.resp) 或 JSON (.json) 格式写入目标 DB {redisDb}。</Notice>
+              )}
+
+              {isEs && (
+                <Notice tone="info">Elasticsearch 导入支持 JSON / NDJSON / CSV 文档批量索引至目标索引。</Notice>
+              )}
+
+              {!isNoSql && (hasMultipleSheets && multiSheetImport ? (
+                renderMultiSheetGrid()
+              ) : (
+                <label>
+                  目标表名称
+                  {!createTable && existingTables.length > 0 ? (
+                    <select aria-label="选择已有目标表" value={targetTable} disabled={busy} onChange={(e) => setTargetTable(e.currentTarget.value)}>
+                      <option value="">选择目标表…</option>
+                      {existingTables.map((t) => <option key={t} value={t}>{t}</option>)}
+                    </select>
+                  ) : (
+                    <input aria-label="目标表名称" value={targetTable} placeholder="输入目标表名" disabled={busy} onChange={(e) => setTargetTable(e.currentTarget.value)} />
+                  )}
+                </label>
+              ))}
+
+              {!isNoSql && (mappings.length > 0 ? (
                 <div className="db-fk-table-wrap">
                   <table className="db-mini-table db-designer-table">
                     <thead>
@@ -659,7 +1302,7 @@ export function ImportWizardModal({
                 </div>
               ) : (
                 <Notice tone="info">在第一步选择并解析文件后，将自动列出源字段与目标列映射表。</Notice>
-              )}
+              ))}
             </div>
           )}
 
@@ -683,7 +1326,29 @@ export function ImportWizardModal({
 
               <div className="db-inline-checks">
                 <label className="rd-check">
-                  <input type="checkbox" checked={continueOnError} disabled={busy} onChange={(e) => setContinueOnError(e.currentTarget.checked)} />
+                  <input
+                    type="checkbox"
+                    aria-label="启用高速批量写入通道"
+                    checked={useBulkFastPath}
+                    disabled={busy}
+                    onChange={(e) => setUseBulkFastPath(e.currentTarget.checked)}
+                  />
+                  启用高速批量写入通道（CopyFrom / CopyIn / 多行批插）
+                </label>
+                <label className="rd-check">
+                  <input
+                    type="checkbox"
+                    checked={continueOnError}
+                    disabled={busy}
+                    onChange={(e) => {
+                      const next = e.currentTarget.checked;
+                      setContinueOnError(next);
+                      if (!next) {
+                        setErrorOutputToken('');
+                        setErrorPickedName('');
+                      }
+                    }}
+                  />
                   遇单行错误继续导入后续记录
                 </label>
                 <label className="rd-check">
@@ -691,6 +1356,25 @@ export function ImportWizardModal({
                   导入前清空目标表 (TRUNCATE)
                 </label>
               </div>
+
+              {continueOnError && (
+                <div className="key-picker">
+                  <button type="button" className="rd-button" disabled={busy} onClick={() => void pickErrorOutputFile()}>
+                    <Download size={14} aria-hidden="true" />选择错误行导出文件…
+                  </button>
+                  <span>{errorPickedName || '可选：将失败行号、错误原因与原始列值独立导出为 CSV'}</span>
+                  {errorOutputToken && (
+                    <button
+                      type="button"
+                      className="db-tb-btn"
+                      disabled={busy}
+                      onClick={() => { setErrorOutputToken(''); setErrorPickedName(''); }}
+                    >
+                      清除
+                    </button>
+                  )}
+                </div>
+              )}
 
               <div className="db-profile-save-row">
                 <input
@@ -771,26 +1455,51 @@ export function ExportWizardModal({
   onCancel,
   onStarted,
 }: ExportWizardModalProps) {
-  const exportableConns = useMemo(
-    () => connections.filter((c) => getEngineMeta(c.engine).isRelational),
+  const orderedConns = useMemo(
+    () => sortConnectionsRelationalFirst(connections),
     [connections],
   );
   const initialExportConnId = useMemo(() => {
     const candidate = initialProfile?.sourceConnId ?? defaultConnectionId;
-    if (candidate && exportableConns.some((c) => c.id === candidate)) return candidate;
-    return exportableConns[0]?.id ?? '';
-  }, [defaultConnectionId, exportableConns, initialProfile?.sourceConnId]);
+    if (candidate && orderedConns.some((c) => c.id === candidate)) return candidate;
+    return orderedConns[0]?.id ?? '';
+  }, [defaultConnectionId, initialProfile?.sourceConnId, orderedConns]);
+  const initialExportConn = useMemo(
+    () => orderedConns.find((c) => c.id === initialExportConnId),
+    [initialExportConnId, orderedConns],
+  );
 
   const [sourceConnectionId, setSourceConnectionId] = useState(initialExportConnId);
   const [databaseName, setDatabaseName] = useState(defaultDatabase ?? '');
   const [schemaName, setSchemaName] = useState(defaultSchema ?? '');
   const [availableTables, setAvailableTables] = useState<string[]>([]);
-  const [selectedTables, setSelectedTables] = useState<string[]>(defaultTable ? [defaultTable] : []);
+  const [selectedTables, setSelectedTables] = useState<string[]>(
+    defaultTable && !(initialExportConn && isNoSqlEngine(initialExportConn.engine)) ? [defaultTable] : [],
+  );
+  const [mongoCollection, setMongoCollection] = useState(
+    initialExportConn?.engine === 'mongodb' ? (defaultTable ?? '') : '',
+  );
+  const [redisDb, setRedisDb] = useState<number>(() => {
+    if (initialExportConn?.engine === 'redis') {
+      if (typeof initialExportConn.options?.redis?.db === 'number') return initialExportConn.options.redis.db;
+      if (defaultDatabase && /^\d+$/.test(defaultDatabase.trim())) return Number.parseInt(defaultDatabase.trim(), 10);
+    }
+    return 0;
+  });
+  const [redisPattern, setRedisPattern] = useState('*');
+  const [esIndex, setEsIndex] = useState(
+    initialExportConn?.engine === 'elasticsearch' ? (defaultTable ?? '') : '',
+  );
   const [whereClause, setWhereClause] = useState('');
-  const [format, setFormat] = useState<DbDataFileFormat>('csv');
+  const [format, setFormat] = useState<DbDataFileFormat>(
+    initialExportConn?.engine === 'redis' ? 'resp' : 'csv',
+  );
   const [encoding, setEncoding] = useState('UTF-8');
   const [delimiter, setDelimiter] = useState(',');
   const [sheet, setSheet] = useState('Sheet1');
+  const [fixedWidthsText, setFixedWidthsText] = useState('12, 24, 24');
+  const [sqlWriteMode, setSqlWriteMode] = useState<'insert' | 'replace' | 'insert_ignore'>('insert');
+  const [multiSheetWorkbook, setMultiSheetWorkbook] = useState(true);
   const [includeHeader, setIncludeHeader] = useState(true);
   const [prettyJson, setPrettyJson] = useState(true);
   const [extendedInsert, setExtendedInsert] = useState(true);
@@ -808,7 +1517,34 @@ export function ExportWizardModal({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  const selectedConn = exportableConns.find((c) => c.id === sourceConnectionId);
+  const selectedConn = orderedConns.find((c) => c.id === sourceConnectionId);
+  const isMongo = selectedConn?.engine === 'mongodb';
+  const isRedis = selectedConn?.engine === 'redis';
+  const isEs = selectedConn?.engine === 'elasticsearch';
+  const isNoSql = isMongo || isRedis || isEs;
+  const formatMeta = getFormatMeta(format);
+  const parsedExportFixedWidths = useMemo(() => parseFixedWidthsInput(fixedWidthsText), [fixedWidthsText]);
+
+  const handleSourceConnectionChange = useCallback((nextId: string) => {
+    setSourceConnectionId(nextId);
+    setValidation(undefined);
+    const nextConn = orderedConns.find((c) => c.id === nextId);
+    if (!nextConn) return;
+    if (nextConn.engine === 'redis') {
+      setRedisDb(typeof nextConn.options?.redis?.db === 'number' ? nextConn.options.redis.db : 0);
+      if (format !== 'resp' && format !== 'json') {
+        setFormat('resp');
+      }
+    } else if (nextConn.engine === 'mongodb') {
+      if (format === 'sql' || format === 'resp') {
+        setFormat('json');
+      }
+    } else if (nextConn.engine === 'elasticsearch') {
+      if (format === 'sql' || format === 'resp') {
+        setFormat('ndjson');
+      }
+    }
+  }, [format, orderedConns]);
 
   const applyProfile = useCallback((prof: DbProfile) => {
     try {
@@ -816,28 +1552,44 @@ export function ExportWizardModal({
         databaseName: string;
         schemaName: string;
         tables: string[];
+        mongoCollection: string;
+        redisDb: number;
+        redisPattern: string;
+        esIndex: string;
         whereClause: string;
         format: DbDataFileFormat;
         encoding: string;
         delimiter: string;
         sheet: string;
+        fixedWidths: number[];
+        sqlWriteMode: 'insert' | 'replace' | 'insert_ignore';
+        multiSheetWorkbook: boolean;
         includeHeader: boolean;
         prettyJson: boolean;
         extendedInsert: boolean;
         includeDdl: boolean;
         nullRepresentation: string;
       }>;
-      if (prof.sourceConnId && exportableConns.some((c) => c.id === prof.sourceConnId)) {
+      if (prof.sourceConnId && orderedConns.some((c) => c.id === prof.sourceConnId)) {
         setSourceConnectionId(prof.sourceConnId);
       }
       if (parsed.databaseName !== undefined) setDatabaseName(parsed.databaseName);
       if (parsed.schemaName !== undefined) setSchemaName(parsed.schemaName);
       if (parsed.tables) setSelectedTables(parsed.tables);
+      if (parsed.mongoCollection !== undefined) setMongoCollection(parsed.mongoCollection);
+      if (typeof parsed.redisDb === 'number') setRedisDb(Math.max(0, Math.floor(parsed.redisDb)));
+      if (parsed.redisPattern !== undefined) setRedisPattern(parsed.redisPattern);
+      if (parsed.esIndex !== undefined) setEsIndex(parsed.esIndex);
       if (parsed.whereClause !== undefined) setWhereClause(parsed.whereClause);
       if (parsed.format) setFormat(parsed.format);
       if (parsed.encoding) setEncoding(parsed.encoding);
       if (parsed.delimiter !== undefined) setDelimiter(parsed.delimiter);
       if (parsed.sheet) setSheet(parsed.sheet);
+      if (parsed.fixedWidths && parsed.fixedWidths.length > 0) {
+        setFixedWidthsText(sanitizeFixedWidths(parsed.fixedWidths).join(', '));
+      }
+      if (parsed.sqlWriteMode) setSqlWriteMode(parsed.sqlWriteMode);
+      if (parsed.multiSheetWorkbook !== undefined) setMultiSheetWorkbook(parsed.multiSheetWorkbook);
       if (parsed.includeHeader !== undefined) setIncludeHeader(parsed.includeHeader);
       if (parsed.prettyJson !== undefined) setPrettyJson(parsed.prettyJson);
       if (parsed.extendedInsert !== undefined) setExtendedInsert(parsed.extendedInsert);
@@ -848,7 +1600,7 @@ export function ExportWizardModal({
     } catch {
       setError('无法解析导出方案 JSON。');
     }
-  }, [exportableConns]);
+  }, [orderedConns]);
 
   useEffect(() => {
     let live = true;
@@ -860,7 +1612,10 @@ export function ExportWizardModal({
   }, [api, applyProfile, initialProfile]);
 
   useEffect(() => {
-    if (!sourceConnectionId) return;
+    if (!sourceConnectionId || selectedConn?.engine === 'redis' || selectedConn?.engine === 'elasticsearch') {
+      setAvailableTables([]);
+      return;
+    }
     let live = true;
     api.call('db.meta.listObjects', {
       connectionId: sourceConnectionId,
@@ -877,8 +1632,14 @@ export function ExportWizardModal({
   async function pickOutputTarget(mode: 'file' | 'dir') {
     setError('');
     try {
-      const ext = DB_DATA_FORMAT_META[format].ext;
-      const stem = selectedTables[0] || databaseName || selectedConn?.name || 'export';
+      const ext = formatMeta.ext;
+      const stem = (isMongo ? mongoCollection.trim() : '')
+        || (isEs ? esIndex.trim() : '')
+        || (isRedis ? `redis_db${redisDb}` : '')
+        || selectedTables[0]
+        || databaseName
+        || selectedConn?.name
+        || 'export';
       const picked = mode === 'dir'
         ? await api.call('dialog.pick', { purpose: 'dbExportDir' })
         : await api.call('dialog.pick', {
@@ -896,27 +1657,37 @@ export function ExportWizardModal({
   }
 
   function buildExportSpec(): DbJobSpec {
+    const isMultiSheetXlsx = format === 'xlsx' && !isNoSql && selectedTables.length > 1;
     return {
       kind: 'export',
       requestKey: requestKey(),
       ...(selectedProfileId ? { profileId: selectedProfileId } : {}),
       sourceConnectionId,
-      ...(databaseName.trim() ? { databaseName: databaseName.trim() } : {}),
-      ...(schemaName.trim() ? { schemaName: schemaName.trim() } : {}),
-      ...(selectedTables.length > 0 ? { objects: selectedTables } : {}),
+      ...(!isRedis && !isEs && databaseName.trim() ? { databaseName: databaseName.trim() } : {}),
+      ...(!isNoSql && schemaName.trim() ? { schemaName: schemaName.trim() } : {}),
+      ...(!isNoSql && selectedTables.length > 0 ? { objects: selectedTables } : {}),
       outputToken,
       executionLocation: 'local',
       exportOptions: {
         format,
         ...(encoding.trim() ? { encoding: encoding.trim() } : {}),
-        ...(DB_DATA_FORMAT_META[format].supportsDelimiter && delimiter ? { delimiter } : {}),
-        ...(format === 'xlsx' && sheet.trim() ? { sheet: sheet.trim() } : {}),
+        ...(formatMeta.supportsDelimiter && delimiter ? { delimiter } : {}),
+        ...(format === 'xlsx' && !isMultiSheetXlsx && sheet.trim() ? { sheet: sheet.trim() } : {}),
+        ...(format === 'fixed_width' && parsedExportFixedWidths.length > 0 ? { fixedWidths: parsedExportFixedWidths } : {}),
+        ...(format === 'sql' ? { sqlWriteMode } : {}),
+        ...(isMultiSheetXlsx ? { multiSheetWorkbook } : {}),
         includeHeader,
         prettyJson,
         extendedInsert,
         includeDdl,
-        ...(selectedTables.length > 0 ? { tables: selectedTables } : {}),
-        ...(whereClause.trim() ? { whereClause: whereClause.trim() } : {}),
+        ...(!isNoSql && selectedTables.length > 0 ? { tables: selectedTables } : {}),
+        ...(!isNoSql && whereClause.trim() ? { whereClause: whereClause.trim() } : {}),
+        ...(isMongo && mongoCollection.trim() ? { mongoCollection: mongoCollection.trim() } : {}),
+        ...(isRedis ? {
+          redisDb: Math.max(0, Math.floor(Number.isFinite(redisDb) ? redisDb : 0)),
+          ...(redisPattern.trim() ? { redisPattern: redisPattern.trim() } : {}),
+        } : {}),
+        ...(isEs && esIndex.trim() ? { esIndex: esIndex.trim() } : {}),
         ...(nullRepresentation ? { nullRepresentation } : {}),
       },
       confirmed: true,
@@ -928,16 +1699,40 @@ export function ExportWizardModal({
     setBusy(true);
     setError('');
     try {
+      const targetDesc = isMongo
+        ? (mongoCollection || 'MongoDB 集合')
+        : isRedis
+          ? `Redis DB ${redisDb} (${redisPattern || '*'})`
+          : isEs
+            ? (esIndex || 'ES 索引')
+            : (selectedTables.join(', ') || databaseName || '全库');
       const res = await api.call('db.profile.save', {
         profile: {
           ...(selectedProfileId ? { id: selectedProfileId } : {}),
           kind: 'export',
           name: profileName.trim(),
-          description: `${selectedTables.join(', ') || databaseName || '全库'} → ${format.toUpperCase()}`,
+          description: `${targetDesc} → ${format.toUpperCase()}`,
           ...(sourceConnectionId ? { sourceConnId: sourceConnectionId } : {}),
           specJson: JSON.stringify({
-            databaseName, schemaName, tables: selectedTables, whereClause, format, encoding, delimiter, sheet,
-            includeHeader, prettyJson, extendedInsert, includeDdl, nullRepresentation,
+            databaseName,
+            schemaName,
+            tables: selectedTables,
+            ...(isMongo ? { mongoCollection } : {}),
+            ...(isRedis ? { redisDb, redisPattern } : {}),
+            ...(isEs ? { esIndex } : {}),
+            whereClause,
+            format,
+            encoding,
+            delimiter,
+            sheet,
+            ...(format === 'fixed_width' ? { fixedWidths: parsedExportFixedWidths } : {}),
+            ...(format === 'sql' ? { sqlWriteMode } : {}),
+            multiSheetWorkbook,
+            includeHeader,
+            prettyJson,
+            extendedInsert,
+            includeDdl,
+            nullRepresentation,
           }),
         },
       });
@@ -955,6 +1750,12 @@ export function ExportWizardModal({
 
   async function runAction(validateOnly: boolean) {
     if (!sourceConnectionId) { setError('请选择源数据库连接。'); return; }
+    if (isMongo && !mongoCollection.trim()) { setError('请填写或选择要导出的 MongoDB 集合名称。'); return; }
+    if (isEs && !esIndex.trim()) { setError('请填写要导出的 Elasticsearch 索引名称。'); return; }
+    if (format === 'fixed_width' && parsedExportFixedWidths.length === 0) {
+      setError('固定宽度导出请至少配置 1 个正整数列宽。');
+      return;
+    }
     if (!outputToken) { setError('请先选择本机导出文件路径或目录。'); return; }
     setBusy(true);
     setError('');
@@ -975,7 +1776,7 @@ export function ExportWizardModal({
   return (
     <Modal
       title="数据导出向导"
-      description="支持 CSV / TSV / TXT / Excel (.xlsx) / JSON / NDJSON / XML / HTML / SQL 多格式流式导出与方案复用。"
+      description="支持 CSV / TSV / TXT / 定宽文本 / Excel (.xlsx 多工作表) / JSON / NDJSON / XML / HTML / SQL / Markdown / YAML / BSON / RESP 多格式流式导出，全面覆盖关系型与 NoSQL 数据源。"
       onDismiss={onCancel}
       busy={busy}
       className="db-wizard-modal"
@@ -1004,19 +1805,26 @@ export function ExportWizardModal({
           <div className="rd-fields">
             <label>
               源数据库连接
-              <select aria-label="导出源连接" value={sourceConnectionId} disabled={busy || exportableConns.length === 0} onChange={(e) => setSourceConnectionId(e.currentTarget.value)}>
-                {exportableConns.length === 0 && (
-                  <option value="">暂无可用关系型连接（MongoDB 请使用专属工作台与远端备份）</option>
+              <select
+                aria-label="导出源连接"
+                value={sourceConnectionId}
+                disabled={busy || orderedConns.length === 0}
+                onChange={(e) => handleSourceConnectionChange(e.currentTarget.value)}
+              >
+                {orderedConns.length === 0 && (
+                  <option value="">暂无可用数据库连接</option>
                 )}
-                {exportableConns.map((c) => (
+                {orderedConns.map((c) => (
                   <option key={c.id} value={c.id}>{c.name} ({getEngineMeta(c.engine).shortLabel})</option>
                 ))}
               </select>
             </label>
-            <label>
-              源数据库（可选）
-              <input value={databaseName} placeholder={selectedConn?.databaseName || '默认库'} disabled={busy} onChange={(e) => setDatabaseName(e.currentTarget.value)} />
-            </label>
+            {!isRedis && !isEs && (
+              <label>
+                源数据库（可选）
+                <input value={databaseName} placeholder={selectedConn?.databaseName || '默认库'} disabled={busy} onChange={(e) => setDatabaseName(e.currentTarget.value)} />
+              </label>
+            )}
             <label>
               导出格式
               <select
@@ -1030,7 +1838,7 @@ export function ExportWizardModal({
                 }}
               >
                 {dbDataFileFormats.map((fmt) => (
-                  <option key={fmt} value={fmt}>{DB_DATA_FORMAT_META[fmt].label}</option>
+                  <option key={fmt} value={fmt}>{getFormatMeta(fmt).label}</option>
                 ))}
               </select>
             </label>
@@ -1044,33 +1852,127 @@ export function ExportWizardModal({
             </label>
           </div>
 
-          <div className="db-export-tables">
-            <span className="db-field-label">选择导出表（已选 {selectedTables.length} 项）</span>
-            {availableTables.length > 0 ? (
-              <div className="db-qb-col-chips">
-                {availableTables.map((tbl) => (
-                  <label key={tbl} className="db-qb-col-chip">
-                    <input
-                      type="checkbox"
-                      checked={selectedTables.includes(tbl)}
-                      onChange={() => setSelectedTables((prev) => (prev.includes(tbl) ? prev.filter((t) => t !== tbl) : [...prev, tbl]))}
-                    />
-                    <span>{tbl}</span>
-                  </label>
+          {isMongo && (
+            <div className="db-subform">
+              <label>
+                源 MongoDB 集合
+                <input
+                  aria-label="导出 MongoDB 集合"
+                  value={mongoCollection}
+                  placeholder="如 orders / events"
+                  disabled={busy}
+                  onChange={(e) => setMongoCollection(e.currentTarget.value)}
+                />
+              </label>
+              {availableTables.length > 0 && (
+                <div className="db-qb-col-chips">
+                  {availableTables.map((col) => (
+                    <button
+                      key={col}
+                      type="button"
+                      className={`db-tb-btn${mongoCollection === col ? ' is-active' : ''}`}
+                      onClick={() => setMongoCollection(col)}
+                    >
+                      {col}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {isRedis && (
+            <div className="rd-fields">
+              <label>
+                源 Redis DB
+                <input
+                  type="number"
+                  min={0}
+                  max={15}
+                  aria-label="导出 Redis DB"
+                  value={redisDb}
+                  disabled={busy}
+                  onChange={(e) => setRedisDb(Math.max(0, Number.parseInt(e.currentTarget.value, 10) || 0))}
+                />
+              </label>
+              <label>
+                键匹配模式 (Pattern)
+                <input
+                  aria-label="导出 Redis 键模式"
+                  value={redisPattern}
+                  placeholder="如 * 或 session:*"
+                  disabled={busy}
+                  onChange={(e) => setRedisPattern(e.currentTarget.value)}
+                />
+              </label>
+            </div>
+          )}
+
+          {isEs && (
+            <label>
+              源 Elasticsearch 索引
+              <input
+                aria-label="导出 Elasticsearch 索引"
+                value={esIndex}
+                placeholder="如 logs-2026"
+                disabled={busy}
+                onChange={(e) => setEsIndex(e.currentTarget.value)}
+              />
+            </label>
+          )}
+
+          {!isNoSql && (
+            <div className="db-export-tables">
+              <span className="db-field-label">选择导出表（已选 {selectedTables.length} 项）</span>
+              {availableTables.length > 0 ? (
+                <div className="db-qb-col-chips">
+                  {availableTables.map((tbl) => (
+                    <label key={tbl} className="db-qb-col-chip">
+                      <input
+                        type="checkbox"
+                        checked={selectedTables.includes(tbl)}
+                        onChange={() => setSelectedTables((prev) => (prev.includes(tbl) ? prev.filter((t) => t !== tbl) : [...prev, tbl]))}
+                      />
+                      <span>{tbl}</span>
+                    </label>
+                  ))}
+                </div>
+              ) : (
+                <input
+                  aria-label="手动输入导出表名"
+                  placeholder="多个表名用逗号分隔，如 users, orders"
+                  value={selectedTables.join(', ')}
+                  onChange={(e) => setSelectedTables(e.currentTarget.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean))}
+                />
+              )}
+            </div>
+          )}
+
+          {format === 'fixed_width' && (
+            <div
+              className="db-fw-ruler"
+              style={{ display: 'grid', gap: 6, padding: 10, border: '1px solid var(--line)', borderRadius: 6 }}
+            >
+              <label>
+                导出固定列宽（逗号分隔正整数字符宽度）
+                <input
+                  aria-label="导出固定列宽"
+                  value={fixedWidthsText}
+                  placeholder="如 10, 24, 16"
+                  disabled={busy}
+                  onChange={(e) => setFixedWidthsText(e.currentTarget.value)}
+                />
+              </label>
+              <div className="db-toolbar-group">
+                {parsedExportFixedWidths.map((w, idx) => (
+                  <Badge key={idx} tone="info">列 {idx + 1}: {w} 字符</Badge>
                 ))}
               </div>
-            ) : (
-              <input
-                aria-label="手动输入导出表名"
-                placeholder="多个表名用逗号分隔，如 users, orders"
-                value={selectedTables.join(', ')}
-                onChange={(e) => setSelectedTables(e.currentTarget.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean))}
-              />
-            )}
-          </div>
+            </div>
+          )}
 
           <div className="rd-fields">
-            {DB_DATA_FORMAT_META[format].supportsDelimiter && (
+            {formatMeta.supportsDelimiter && (
               <label>
                 分隔符
                 <select value={delimiter} disabled={busy} onChange={(e) => setDelimiter(e.currentTarget.value)}>
@@ -1081,16 +1983,33 @@ export function ExportWizardModal({
                 </select>
               </label>
             )}
-            {format === 'xlsx' && (
+            {format === 'xlsx' && !(selectedTables.length > 1 && multiSheetWorkbook) && (
               <label>
                 工作表名 (Sheet)
                 <input value={sheet} disabled={busy} onChange={(e) => setSheet(e.currentTarget.value)} />
               </label>
             )}
-            <label>
-              WHERE 筛选条件（可选）
-              <input value={whereClause} placeholder="如 status = 'active'" disabled={busy} onChange={(e) => setWhereClause(e.currentTarget.value)} />
-            </label>
+            {format === 'sql' && (
+              <label>
+                SQL 写入语句模式
+                <select
+                  aria-label="SQL 写入语句模式"
+                  value={sqlWriteMode}
+                  disabled={busy}
+                  onChange={(e) => setSqlWriteMode(e.currentTarget.value as 'insert' | 'replace' | 'insert_ignore')}
+                >
+                  {SQL_EXPORT_WRITE_MODES.map((opt) => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {!isNoSql && (
+              <label>
+                WHERE 筛选条件（可选）
+                <input value={whereClause} placeholder="如 status = 'active'" disabled={busy} onChange={(e) => setWhereClause(e.currentTarget.value)} />
+              </label>
+            )}
             <label>
               NULL 值表示（可选）
               <input value={nullRepresentation} placeholder="默认留空或 NULL" disabled={busy} onChange={(e) => setNullRepresentation(e.currentTarget.value)} />
@@ -1102,6 +2021,18 @@ export function ExportWizardModal({
               <input type="checkbox" checked={includeHeader} disabled={busy} onChange={(e) => setIncludeHeader(e.currentTarget.checked)} />
               包含列头
             </label>
+            {format === 'xlsx' && !isNoSql && selectedTables.length > 1 && (
+              <label className="rd-check">
+                <input
+                  type="checkbox"
+                  aria-label="多表合并为单 Excel 多工作表"
+                  checked={multiSheetWorkbook}
+                  disabled={busy}
+                  onChange={(e) => setMultiSheetWorkbook(e.currentTarget.checked)}
+                />
+                多表合并为单 Excel 多工作表
+              </label>
+            )}
             {(format === 'json' || format === 'ndjson') && (
               <label className="rd-check">
                 <input type="checkbox" checked={prettyJson} disabled={busy} onChange={(e) => setPrettyJson(e.currentTarget.checked)} />
@@ -1204,9 +2135,16 @@ export function BackupRestoreModal({
   // Backup fields
   const [format, setFormat] = useState<DbBackupFormat>('sql');
   const [includeData, setIncludeData] = useState(true);
+  const [includeViews, setIncludeViews] = useState(true);
+  const [includeRoutines, setIncludeRoutines] = useState(true);
+  const [includeTriggers, setIncludeTriggers] = useState(true);
+  const [includeEvents, setIncludeEvents] = useState(true);
+  const [includeSequences, setIncludeSequences] = useState(true);
   const [compress, setCompress] = useState(false);
   const [singleTransaction, setSingleTransaction] = useState(true);
   const [useNativeTool, setUseNativeTool] = useState(false);
+  const [retentionMaxCountInput, setRetentionMaxCountInput] = useState('');
+  const [retentionMaxDaysInput, setRetentionMaxDaysInput] = useState('');
   const [comment, setComment] = useState('');
   const [executionLocation, setExecutionLocation] = useState<'local' | 'remote_host'>('local');
   const [remoteHostId, setRemoteHostId] = useState(hosts[0]?.id ?? '');
@@ -1215,6 +2153,11 @@ export function BackupRestoreModal({
   const [backupOutputToken, setBackupOutputToken] = useState('');
   const [backupPickedName, setBackupPickedName] = useState('');
   const [profileName, setProfileName] = useState(initialProfile?.name ?? '');
+
+  // Retention prune preview & confirmation
+  const [prunePreview, setPrunePreview] = useState<DbBackupPruneResult>();
+  const [pruneConfirmChecked, setPruneConfirmChecked] = useState(false);
+  const [pruneBusy, setPruneBusy] = useState(false);
 
   // Restore fields
   const [backups, setBackups] = useState<DbBackupRecord[]>([]);
@@ -1268,9 +2211,16 @@ export function BackupRestoreModal({
         databaseName: string;
         format: DbBackupFormat;
         includeData: boolean;
+        includeViews: boolean;
+        includeRoutines: boolean;
+        includeTriggers: boolean;
+        includeEvents: boolean;
+        includeSequences: boolean;
         compress: boolean;
         singleTransaction: boolean;
         useNativeTool: boolean;
+        retentionMaxCount: number;
+        retentionMaxDays: number;
         executionLocation: 'local' | 'remote_host';
         remoteHostId: string;
         remotePath: string;
@@ -1279,9 +2229,16 @@ export function BackupRestoreModal({
       if (parsed.databaseName !== undefined) setDatabaseName(parsed.databaseName);
       if (parsed.format) setFormat(parsed.format);
       if (parsed.includeData !== undefined) setIncludeData(parsed.includeData);
+      if (parsed.includeViews !== undefined) setIncludeViews(parsed.includeViews);
+      if (parsed.includeRoutines !== undefined) setIncludeRoutines(parsed.includeRoutines);
+      if (parsed.includeTriggers !== undefined) setIncludeTriggers(parsed.includeTriggers);
+      if (parsed.includeEvents !== undefined) setIncludeEvents(parsed.includeEvents);
+      if (parsed.includeSequences !== undefined) setIncludeSequences(parsed.includeSequences);
       if (parsed.compress !== undefined) setCompress(parsed.compress);
       if (parsed.singleTransaction !== undefined) setSingleTransaction(parsed.singleTransaction);
       if (parsed.useNativeTool !== undefined) setUseNativeTool(parsed.useNativeTool);
+      if (typeof parsed.retentionMaxCount === 'number') setRetentionMaxCountInput(String(parsed.retentionMaxCount));
+      if (typeof parsed.retentionMaxDays === 'number') setRetentionMaxDaysInput(String(parsed.retentionMaxDays));
       if (parsed.executionLocation) setExecutionLocation(parsed.executionLocation);
       if (parsed.remoteHostId) setRemoteHostId(parsed.remoteHostId);
       if (parsed.remotePath) setRemotePath(parsed.remotePath);
@@ -1386,7 +2343,49 @@ export function BackupRestoreModal({
     }
   }
 
+  async function runPrune(dryRun: boolean) {
+    if (!connectionId) {
+      setError('请选择目标数据库连接。');
+      return;
+    }
+    const keepCount = parseOptionalIntInRange(retentionMaxCountInput, 0, 10000);
+    const keepDays = parseOptionalIntInRange(retentionMaxDaysInput, 0, 3650);
+    if (keepCount === undefined && keepDays === undefined) {
+      setError('请至少填写「最多保留份数」或「最多保留天数」后再执行清理。');
+      return;
+    }
+    setPruneBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api.call('db.backup.prune', {
+        connectionId,
+        ...(databaseName.trim() ? { databaseName: databaseName.trim() } : {}),
+        ...(keepCount !== undefined ? { keepCount } : {}),
+        ...(keepDays !== undefined ? { keepDays } : {}),
+        dryRun,
+        deleteFiles: true,
+      });
+      if (dryRun) {
+        setPrunePreview(res);
+        setPruneConfirmChecked(false);
+      } else {
+        setPrunePreview(undefined);
+        setPruneConfirmChecked(false);
+        setNotice(`已完成旧备份清理：共清理 ${res.prunedCount} 份旧备份，释放空间 ${bytesLabel(res.freedBytes)}。`);
+        await loadBackups();
+        onBackupsChanged?.(connectionId, databaseName || undefined);
+      }
+    } catch (cause) {
+      setError(faultText(cause));
+    } finally {
+      setPruneBusy(false);
+    }
+  }
+
   function buildBackupSpec(): DbJobSpec {
+    const retentionMaxCount = parseOptionalIntInRange(retentionMaxCountInput, 0, 10000);
+    const retentionMaxDays = parseOptionalIntInRange(retentionMaxDaysInput, 0, 3650);
     return {
       kind: 'backup',
       requestKey: requestKey(),
@@ -1403,9 +2402,16 @@ export function BackupRestoreModal({
       backupOptions: {
         format,
         includeData,
+        includeViews,
+        includeRoutines,
+        includeTriggers,
+        includeEvents,
+        includeSequences,
         compress,
         singleTransaction,
         useNativeTool: executionLocation === 'remote_host' ? true : useNativeTool,
+        ...(retentionMaxCount !== undefined && retentionMaxCount > 0 ? { retentionMaxCount } : {}),
+        ...(retentionMaxDays !== undefined && retentionMaxDays > 0 ? { retentionMaxDays } : {}),
         ...(comment.trim() ? { comment: comment.trim() } : {}),
       },
       confirmed: true,
@@ -1447,6 +2453,8 @@ export function BackupRestoreModal({
     setBusy(true);
     setError('');
     try {
+      const retentionMaxCount = parseOptionalIntInRange(retentionMaxCountInput, 0, 10000);
+      const retentionMaxDays = parseOptionalIntInRange(retentionMaxDaysInput, 0, 3650);
       await api.call('db.profile.save', {
         profile: {
           kind: 'backup',
@@ -1454,8 +2462,23 @@ export function BackupRestoreModal({
           description: `${selectedConn?.name ?? ''} · ${format} (${executionLocation === 'remote_host' ? '远端原生加速' : '本机'})`,
           sourceConnId: connectionId,
           specJson: JSON.stringify({
-            databaseName, format, includeData, compress, singleTransaction,
-            useNativeTool, executionLocation, remoteHostId, remotePath, comment,
+            databaseName,
+            format,
+            includeData,
+            includeViews,
+            includeRoutines,
+            includeTriggers,
+            includeEvents,
+            includeSequences,
+            compress,
+            singleTransaction,
+            useNativeTool,
+            ...(retentionMaxCount !== undefined ? { retentionMaxCount } : {}),
+            ...(retentionMaxDays !== undefined ? { retentionMaxDays } : {}),
+            executionLocation,
+            remoteHostId,
+            remotePath,
+            comment,
           }),
         },
       });
@@ -1507,12 +2530,106 @@ export function BackupRestoreModal({
     }
   }
 
+  const renderRetentionPanel = () => (
+    <div
+      className="db-retention-panel"
+      style={{ display: 'grid', gap: 8, padding: 10, border: '1px solid var(--line)', borderRadius: 6 }}
+    >
+      <div className="db-designer-bar">
+        <strong>自动保留策略与旧备份清理</strong>
+        <button
+          type="button"
+          className="db-tb-btn"
+          disabled={busy || pruneBusy || !connectionId}
+          onClick={() => void runPrune(true)}
+        >
+          {pruneBusy ? <Spinner /> : <ShieldAlert size={12} aria-hidden="true" />}预览清理
+        </button>
+      </div>
+      <div className="rd-fields">
+        <label>
+          最多保留份数
+          <input
+            type="number"
+            min={0}
+            max={10000}
+            aria-label="最多保留份数"
+            placeholder="留空不限，如 7"
+            value={retentionMaxCountInput}
+            disabled={busy || pruneBusy}
+            onChange={(e) => {
+              setRetentionMaxCountInput(e.currentTarget.value);
+              setPrunePreview(undefined);
+              setPruneConfirmChecked(false);
+            }}
+          />
+        </label>
+        <label>
+          最多保留天数
+          <input
+            type="number"
+            min={0}
+            max={3650}
+            aria-label="最多保留天数"
+            placeholder="留空不限，如 30"
+            value={retentionMaxDaysInput}
+            disabled={busy || pruneBusy}
+            onChange={(e) => {
+              setRetentionMaxDaysInput(e.currentTarget.value);
+              setPrunePreview(undefined);
+              setPruneConfirmChecked(false);
+            }}
+          />
+        </label>
+      </div>
+
+      {prunePreview && (
+        prunePreview.prunedCount === 0 ? (
+          <Notice tone="info">预览结果：当前没有符合清理条件的旧备份（将清理 0 份，预计释放空间 0 B）。</Notice>
+        ) : (
+          <Notice tone="warn">
+            <div className="db-subform">
+              <strong>
+                预览结果：将清理 {prunePreview.prunedCount} 份旧备份，预计释放空间 {bytesLabel(prunePreview.freedBytes)}
+              </strong>
+              {prunePreview.prunedIds.length > 0 && (
+                <p>
+                  涉及备份 ID：<code>{prunePreview.prunedIds.slice(0, 8).join(', ')}{prunePreview.prunedIds.length > 8 ? ' …' : ''}</code>
+                </p>
+              )}
+              <label className="rd-check">
+                <input
+                  type="checkbox"
+                  aria-label="确认清理旧备份"
+                  checked={pruneConfirmChecked}
+                  disabled={busy || pruneBusy}
+                  onChange={(e) => setPruneConfirmChecked(e.currentTarget.checked)}
+                />
+                我已核对预览清理范围，确认删除上述旧备份记录及受管备份文件
+              </label>
+              <div>
+                <button
+                  type="button"
+                  className="rd-button danger"
+                  disabled={!pruneConfirmChecked || busy || pruneBusy}
+                  onClick={() => void runPrune(false)}
+                >
+                  {pruneBusy ? <Spinner /> : <Trash2 size={13} aria-hidden="true" />}立即清理旧备份
+                </button>
+              </div>
+            </div>
+          </Notice>
+        )
+      )}
+    </div>
+  );
+
   return (
     <Modal
       title="逻辑备份与还原"
-      description="支持本机快照与远端主机原生加速备份，提供直接执行还原与从备份提取 SQL 双模式。"
+      description="支持全对象本机快照、自动保留策略清理与远端主机原生加速备份，提供直接执行还原与从备份提取 SQL 双模式。"
       onDismiss={onCancel}
-      busy={busy}
+      busy={busy || pruneBusy}
       className="db-wizard-modal"
     >
       <div className="rd-dialog-body">
@@ -1528,7 +2645,17 @@ export function BackupRestoreModal({
         <div className="rd-fields">
           <label>
             目标数据库连接
-            <select aria-label="备份连接" value={connectionId} disabled={busy} onChange={(e) => { setConnectionId(e.currentTarget.value); setValidation(undefined); }}>
+            <select
+              aria-label="备份连接"
+              value={connectionId}
+              disabled={busy || pruneBusy}
+              onChange={(e) => {
+                setConnectionId(e.currentTarget.value);
+                setValidation(undefined);
+                setPrunePreview(undefined);
+                setPruneConfirmChecked(false);
+              }}
+            >
               {connections.map((c) => (
                 <option key={c.id} value={c.id}>{c.name} ({getEngineMeta(c.engine).shortLabel})</option>
               ))}
@@ -1536,7 +2663,16 @@ export function BackupRestoreModal({
           </label>
           <label>
             目标数据库（可选）
-            <input value={databaseName} placeholder={selectedConn?.databaseName || '默认库'} disabled={busy} onChange={(e) => setDatabaseName(e.currentTarget.value)} />
+            <input
+              value={databaseName}
+              placeholder={selectedConn?.databaseName || '默认库'}
+              disabled={busy || pruneBusy}
+              onChange={(e) => {
+                setDatabaseName(e.currentTarget.value);
+                setPrunePreview(undefined);
+                setPruneConfirmChecked(false);
+              }}
+            />
           </label>
         </div>
 
@@ -1613,6 +2749,34 @@ export function BackupRestoreModal({
                 优先使用数据库原生工具
               </label>
             </div>
+
+            <div className="db-subform">
+              <span className="db-field-label">全对象逻辑转储范围</span>
+              <div className="db-inline-checks">
+                <label className="rd-check">
+                  <input type="checkbox" aria-label="包含视图" checked={includeViews} disabled={busy} onChange={(e) => setIncludeViews(e.currentTarget.checked)} />
+                  视图 (Views)
+                </label>
+                <label className="rd-check">
+                  <input type="checkbox" aria-label="包含函数与存储过程" checked={includeRoutines} disabled={busy} onChange={(e) => setIncludeRoutines(e.currentTarget.checked)} />
+                  函数与存储过程 (Routines)
+                </label>
+                <label className="rd-check">
+                  <input type="checkbox" aria-label="包含触发器" checked={includeTriggers} disabled={busy} onChange={(e) => setIncludeTriggers(e.currentTarget.checked)} />
+                  触发器 (Triggers)
+                </label>
+                <label className="rd-check">
+                  <input type="checkbox" aria-label="包含事件" checked={includeEvents} disabled={busy} onChange={(e) => setIncludeEvents(e.currentTarget.checked)} />
+                  事件 (Events)
+                </label>
+                <label className="rd-check">
+                  <input type="checkbox" aria-label="包含序列" checked={includeSequences} disabled={busy} onChange={(e) => setIncludeSequences(e.currentTarget.checked)} />
+                  序列 (Sequences)
+                </label>
+              </div>
+            </div>
+
+            {renderRetentionPanel()}
 
             <label>
               备份备注（可选）
@@ -1695,6 +2859,8 @@ export function BackupRestoreModal({
               </div>
             )}
 
+            {renderRetentionPanel()}
+
             {selectedRemoteBackup && (
               <Notice tone="info">
                 已选中远端主机快照（主机 <code>{selectedRemoteBackup.hostId}</code> · 路径 <code>{selectedRemoteBackup.remotePath}</code>），将通过远端原生加速直接执行还原（不支持提取 SQL 到本机）。
@@ -1764,14 +2930,14 @@ export function BackupRestoreModal({
       </div>
 
       <footer className="rd-dialog-footer">
-        <button type="button" className="rd-button" disabled={busy} onClick={onCancel}>取消</button>
-        <button type="button" className="rd-button" disabled={busy} onClick={() => void runSubmit(true)}>
+        <button type="button" className="rd-button" disabled={busy || pruneBusy} onClick={onCancel}>取消</button>
+        <button type="button" className="rd-button" disabled={busy || pruneBusy} onClick={() => void runSubmit(true)}>
           <FileCode2 size={14} aria-hidden="true" />预检
         </button>
         <button
           type="button"
           className={`rd-button ${tab === 'restore' && restoreMode === 'execute' ? 'danger' : 'primary'}`}
-          disabled={busy}
+          disabled={busy || pruneBusy}
           onClick={() => void runSubmit(false)}
         >
           {busy ? <Spinner /> : <Play size={14} aria-hidden="true" />}

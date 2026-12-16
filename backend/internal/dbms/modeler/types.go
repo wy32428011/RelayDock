@@ -49,6 +49,7 @@ type ErTable struct {
 	Checks      []driver.CheckConstraintDef `json:"checks,omitempty"`
 	Color       string                      `json:"color,omitempty"`
 	Group       string                      `json:"group,omitempty"`
+	Shape       string                      `json:"shape,omitempty"`
 }
 
 // ErRelation mirrors DbErRelation in packages/protocol/index.ts.
@@ -88,14 +89,16 @@ type ErNodeLayout struct {
 
 // ErNote mirrors DbErNote in packages/protocol/index.ts.
 type ErNote struct {
-	ID     string  `json:"id"`
-	Text   string  `json:"text"`
-	X      float64 `json:"x"`
-	Y      float64 `json:"y"`
-	Width  float64 `json:"width,omitempty"`
-	Height float64 `json:"height,omitempty"`
-	Color  string  `json:"color,omitempty"`
-	Kind   string  `json:"kind,omitempty"`
+	ID          string  `json:"id"`
+	Text        string  `json:"text"`
+	X           float64 `json:"x"`
+	Y           float64 `json:"y"`
+	Width       float64 `json:"width,omitempty"`
+	Height      float64 `json:"height,omitempty"`
+	Color       string  `json:"color,omitempty"`
+	BorderColor string  `json:"borderColor,omitempty"`
+	Collapsed   bool    `json:"collapsed,omitempty"`
+	Kind        string  `json:"kind,omitempty"`
 }
 
 // ErViewport mirrors DbErDiagram.viewport.
@@ -246,6 +249,72 @@ type ExportDictionaryResult struct {
 	TableCount   int   `json:"tableCount"`
 }
 
+// ValidationIssue mirrors DbModelValidationIssue in packages/protocol/index.ts.
+type ValidationIssue struct {
+	ID         string `json:"id"`
+	Severity   string `json:"severity"` // "error" | "warning" | "info"
+	Code       string `json:"code"`
+	TableName  string `json:"tableName,omitempty"`
+	ColumnName string `json:"columnName,omitempty"`
+	RelationID string `json:"relationId,omitempty"`
+	Message    string `json:"message"`
+	Suggestion string `json:"suggestion,omitempty"`
+}
+
+// ValidateParams mirrors DbModelValidateParams.
+type ValidateParams struct {
+	ModelID      string      `json:"modelId,omitempty"`
+	Model        *ModelDraft `json:"model,omitempty"`
+	TargetEngine string      `json:"targetEngine,omitempty"`
+}
+
+// ValidateResult mirrors DbModelValidateResult.
+type ValidateResult struct {
+	Valid        bool              `json:"valid"`
+	ErrorCount   int               `json:"errorCount"`
+	WarningCount int               `json:"warningCount"`
+	InfoCount    int               `json:"infoCount"`
+	Issues       []ValidationIssue `json:"issues"`
+}
+
+// ConvertParams mirrors DbModelConvertParams.
+type ConvertParams struct {
+	ModelID         string      `json:"modelId,omitempty"`
+	Model           *ModelDraft `json:"model,omitempty"`
+	TargetModelType string      `json:"targetModelType"` // "conceptual" | "logical" | "physical"
+	TargetEngine    string      `json:"targetEngine,omitempty"`
+	SplitManyToMany *bool       `json:"splitManyToMany,omitempty"`
+	SaveAsNew       bool        `json:"saveAsNew,omitempty"`
+	NewName         string      `json:"newName,omitempty"`
+}
+
+// ConvertResult mirrors DbModelConvertResult.
+type ConvertResult struct {
+	Model                 ModelDraft `json:"model"`
+	SavedModel            *Model     `json:"savedModel,omitempty"`
+	CreatedJunctionTables []string   `json:"createdJunctionTables"`
+	TypeMappings          int        `json:"typeMappings"`
+	Warnings              []string   `json:"warnings"`
+}
+
+func normalizeTableShape(shape string) string {
+	switch strings.ToLower(strings.TrimSpace(shape)) {
+	case "table", "entity", "rounded", "diamond", "stadium":
+		return strings.ToLower(strings.TrimSpace(shape))
+	default:
+		return ""
+	}
+}
+
+func normalizeNoteKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "note", "group", "label", "layer":
+		return strings.ToLower(strings.TrimSpace(kind))
+	default:
+		return ""
+	}
+}
+
 func normalizeSchema(s ErSchema) ErSchema {
 	if s.Tables == nil {
 		s.Tables = []ErTable{}
@@ -254,6 +323,9 @@ func normalizeSchema(s ErSchema) ErSchema {
 	for i := range s.Tables {
 		t := &s.Tables[i]
 		t.Name = strings.TrimSpace(t.Name)
+		if t.Shape != "" {
+			t.Shape = normalizeTableShape(t.Shape)
+		}
 		if strings.TrimSpace(t.ID) == "" {
 			base := "tbl-" + sanitizeIdent(t.Name)
 			if cnt := seenIDs[base]; cnt > 0 {
@@ -310,6 +382,16 @@ func normalizeDiagram(d *ErDiagram, schema ErSchema) ErDiagram {
 		}
 		if out.Nodes == nil {
 			out.Nodes = []ErNodeLayout{}
+		}
+		if len(out.Notes) > 0 {
+			notesCopy := make([]ErNote, len(out.Notes))
+			copy(notesCopy, out.Notes)
+			for i := range notesCopy {
+				if notesCopy[i].Kind != "" {
+					notesCopy[i].Kind = normalizeNoteKind(notesCopy[i].Kind)
+				}
+			}
+			out.Notes = notesCopy
 		}
 	}
 	// Ensure every table in schema has a node coordinate in diagram.

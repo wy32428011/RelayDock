@@ -27,7 +27,7 @@ type sessionSecretKey struct {
 
 type sessionSecretEntry struct {
 	key   sessionSecretKey
-	value string
+	value []byte
 }
 
 // SecretPatchMode determines how an existing secret slot is updated during a save transaction.
@@ -334,6 +334,9 @@ func (s *Store) StoreSessionSecret(ownerKind, ownerID, slot, value string) strin
 		s.sessionByKey = make(map[sessionSecretKey]string)
 	}
 	if oldRef, exists := s.sessionByKey[key]; exists {
+		if oldEntry, ok := s.sessionByRef[oldRef]; ok {
+			clear(oldEntry.value)
+		}
 		delete(s.sessionByRef, oldRef)
 		delete(s.sessionByKey, key)
 	}
@@ -341,8 +344,10 @@ func (s *Store) StoreSessionSecret(ownerKind, ownerID, slot, value string) strin
 		return ""
 	}
 	ref := sessionRefPrefix + rpc.ID()
+	buf := make([]byte, len(value))
+	copy(buf, value)
 	s.sessionByKey[key] = ref
-	s.sessionByRef[ref] = sessionSecretEntry{key: key, value: value}
+	s.sessionByRef[ref] = sessionSecretEntry{key: key, value: buf}
 	return ref
 }
 
@@ -357,7 +362,7 @@ func (s *Store) ReadSessionSecret(ref string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return entry.value, true
+	return string(entry.value), true
 }
 
 // ReadSessionSecretBySlot retrieves the current session reference and secret value
@@ -374,7 +379,7 @@ func (s *Store) ReadSessionSecretBySlot(ownerKind, ownerID, slot string) (string
 	if !ok {
 		return "", "", false
 	}
-	return ref, entry.value, true
+	return ref, string(entry.value), true
 }
 
 // ClearSessionSecrets removes all in-memory session secrets for (ownerKind, ownerID).
@@ -384,6 +389,7 @@ func (s *Store) ClearSessionSecrets(ownerKind, ownerID string) {
 	defer s.sessionMu.Unlock()
 	for ref, entry := range s.sessionByRef {
 		if entry.key.ownerKind == ownerKind && (ownerID == "" || entry.key.ownerID == ownerID) {
+			clear(entry.value)
 			delete(s.sessionByRef, ref)
 			delete(s.sessionByKey, entry.key)
 		}
@@ -396,9 +402,61 @@ func (s *Store) ClearSessionSecretSlot(ownerKind, ownerID, slot string) {
 	s.sessionMu.Lock()
 	defer s.sessionMu.Unlock()
 	if ref, exists := s.sessionByKey[key]; exists {
+		if entry, ok := s.sessionByRef[ref]; ok {
+			clear(entry.value)
+		}
 		delete(s.sessionByRef, ref)
 		delete(s.sessionByKey, key)
 	}
+}
+
+// ClearAllSessionSecrets wipes every in-memory session credential/secret held by the store
+// (both DB/workspace/automation session secrets and SSH host session credentials), explicitly
+// zeroing stored secret byte slices before removing map entries, and returns the total count
+// of cleared entries. Intended for immediate memory wipe upon application screen lock.
+func (s *Store) ClearAllSessionSecrets() int {
+	if s == nil {
+		return 0
+	}
+	cleared := 0
+	if s.secretGate != nil {
+		s.secretGate <- struct{}{}
+		defer func() { <-s.secretGate }()
+	}
+	for id := range s.session {
+		s.session[id] = Credential{}
+		delete(s.session, id)
+		cleared++
+	}
+	s.sessionMu.Lock()
+	for ref, entry := range s.sessionByRef {
+		clear(entry.value)
+		delete(s.sessionByRef, ref)
+		cleared++
+	}
+	for key := range s.sessionByKey {
+		delete(s.sessionByKey, key)
+	}
+	s.sessionMu.Unlock()
+	return cleared
+}
+
+// SessionSecretCount returns the number of active in-memory session secrets/credentials
+// without exposing any secret values.
+func (s *Store) SessionSecretCount() int {
+	if s == nil {
+		return 0
+	}
+	count := 0
+	if s.secretGate != nil {
+		s.secretGate <- struct{}{}
+		defer func() { <-s.secretGate }()
+	}
+	count += len(s.session)
+	s.sessionMu.RLock()
+	count += len(s.sessionByRef)
+	s.sessionMu.RUnlock()
+	return count
 }
 
 func (s *Store) applySecretPatchTx(tx *sql.Tx, ownerKind, ownerID, slot, existingRef string, patch SecretPatch) (newRef string, clearSession bool, err error) {

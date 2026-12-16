@@ -283,7 +283,7 @@ test('Phase 4 数据库契约夹具覆盖 ER 逆向建模与正推 DDL、BI 只�
 
 test('Phase 5 数据库契约夹具覆盖加密工作区、NCX 导入预览、协同同步、Elasticsearch 控制台与驱动目录',async()=>{
   const proto=await loadProtocol();
-  assert.equal(fixtures.length,123);
+  assert.ok(fixtures.length>=123);
 
   const exportReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.workspace.exportEncrypted');
   const exportRes=fixtures.find(frame=>frame.type==='response'&&frame.id===exportReq?.id&&frame.ok===true);
@@ -345,11 +345,354 @@ test('Phase 5 数据库契约夹具覆盖加密工作区、NCX 导入预览、�
   }
 });
 
-test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 全部方法、引擎、dialog.pick 用途、错误码与事件主题',async()=>{
+test('Wave R1 数据库契约夹具覆盖 SQL 静态诊断、查询剖析、交互式控制台、慢查询聚合与云库预设',async()=>{
+  const proto=await loadProtocol();
+  assert.ok(fixtures.length>=133);
+
+  const lintReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.query.lint');
+  const lintRes=fixtures.find(frame=>frame.type==='response'&&frame.id===lintReq?.id&&frame.ok===true);
+  const profileReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.query.profile');
+  const profileRes=fixtures.find(frame=>frame.type==='response'&&frame.id===profileReq?.id&&frame.ok===true);
+  const consoleReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.console.exec');
+  const consoleRes=fixtures.find(frame=>frame.type==='response'&&frame.id===consoleReq?.id&&frame.ok===true);
+  const slowReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.monitor.slowQueries');
+  const slowRes=fixtures.find(frame=>frame.type==='response'&&frame.id===slowReq?.id&&frame.ok===true);
+  const presetsReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.connection.presets');
+  const presetsRes=fixtures.find(frame=>frame.type==='response'&&frame.id===presetsReq?.id&&frame.ok===true);
+
+  assert.ok(lintReq&&lintRes&&proto.dbEngines.includes(lintReq.params.engine));
+  assert.ok(Array.isArray(lintRes.result.diagnostics)&&lintRes.result.diagnostics.length===2);
+  for(const diag of lintRes.result.diagnostics){
+    assert.ok(proto.dbSqlDiagnosticSeverities.includes(diag.severity),`unknown diagnostic severity ${diag.severity}`);
+    assert.equal(typeof diag.code,'string');
+    assert.equal(typeof diag.message,'string');
+    assert.equal(typeof diag.startLine,'number');
+    assert.equal(typeof diag.startCol,'number');
+    assert.equal(typeof diag.endLine,'number');
+    assert.equal(typeof diag.endCol,'number');
+  }
+
+  assert.ok(profileReq&&profileRes&&proto.dbEngines.includes(profileRes.result.engine));
+  assert.equal(typeof profileRes.result.elapsedMs,'number');
+  assert.equal(typeof profileRes.result.planningTimeMs,'number');
+  assert.equal(typeof profileRes.result.executionTimeMs,'number');
+  assert.ok(Array.isArray(profileRes.result.stages)&&profileRes.result.stages.length>=2);
+  assert.equal(typeof profileRes.result.stages[0].status,'string');
+  assert.equal(typeof profileRes.result.stages[0].durationSec,'number');
+  assert.equal(typeof profileRes.result.statusDelta.Handler_read_key,'number');
+  assert.ok(Array.isArray(profileRes.result.explainNodes)&&profileRes.result.explainNodes.length>=1);
+  const explainNode=profileRes.result.explainNodes[0];
+  assert.equal(typeof explainNode.actualRows,'number');
+  assert.equal(typeof explainNode.actualTimeMs,'number');
+  assert.equal(typeof explainNode.loops,'number');
+  assert.equal(typeof explainNode.sharedHitBlocks,'number');
+  assert.equal(typeof explainNode.sharedReadBlocks,'number');
+  assert.equal(typeof explainNode.sharedDirtiedBlocks,'number');
+  assert.equal(typeof explainNode.sharedWrittenBlocks,'number');
+  assert.equal(typeof explainNode.tempReadBlocks,'number');
+  assert.equal(typeof explainNode.tempWrittenBlocks,'number');
+  assert.equal(typeof explainNode.filter,'string');
+  assert.equal(typeof explainNode.rowsRemovedByFilter,'number');
+  assert.equal(typeof profileRes.result.rawText,'string');
+
+  assert.ok(consoleReq&&consoleRes&&Array.isArray(consoleRes.result.outputLines)&&consoleRes.result.outputLines.length>=1);
+  assert.equal(consoleRes.result.isMetaCommand,true);
+  assert.equal(consoleRes.result.currentDatabase,'app_prod');
+  assert.equal(typeof consoleRes.result.promptLabel,'string');
+  assert.equal(consoleRes.result.columns.length,3);
+  assert.equal(consoleRes.result.rows.length,2);
+  assert.equal(typeof consoleRes.result.elapsedMs,'number');
+
+  assert.ok(slowReq&&slowRes&&Array.isArray(slowRes.result.items)&&slowRes.result.items.length===1);
+  const slowItem=slowRes.result.items[0];
+  assert.equal(typeof slowItem.digestSql,'string');
+  assert.equal(typeof slowItem.count,'number');
+  assert.equal(typeof slowItem.totalTimeMs,'number');
+  assert.equal(typeof slowItem.avgTimeMs,'number');
+  assert.equal(typeof slowItem.maxTimeMs,'number');
+  assert.equal(typeof slowItem.rowsExaminedAvg,'number');
+  assert.equal(typeof slowItem.rowsSentAvg,'number');
+  assert.equal(typeof slowRes.result.source,'string');
+  assert.equal(typeof slowRes.result.collectedAt,'string');
+
+  assert.ok(presetsReq&&presetsRes&&Array.isArray(presetsRes.result.presets)&&presetsRes.result.presets.length>=3);
+  for(const preset of presetsRes.result.presets){
+    assert.equal(typeof preset.id,'string');
+    assert.equal(typeof preset.provider,'string');
+    assert.equal(typeof preset.label,'string');
+    assert.ok(proto.dbEngines.includes(preset.engine),`unknown preset engine ${preset.engine}`);
+    assert.equal(typeof preset.defaultPort,'number');
+    assert.ok(proto.dbTlsModes.includes(preset.tlsMode),`unknown preset tlsMode ${preset.tlsMode}`);
+    assert.equal(typeof preset.description,'string');
+    assert.equal('password' in preset,false);
+  }
+});
+
+test('Wave R2 数据库契约夹具覆盖存储过程执行器、MongoDB 深度运维与 Redis 内存/快照/跨实例同步',async()=>{
+  const proto=await loadProtocol();
+  assert.ok(fixtures.length>=151);
+
+  const expectedWaveR2OkIds=[
+    'db-routine-exec-1',
+    'db-mongo-create-1',
+    'db-mongo-diff-1',
+    'db-mongo-transfer-1',
+    'db-mongo-backup-1',
+    'db-mongo-restore-1',
+    'db-redis-mem-1',
+    'db-redis-snap-1',
+    'db-redis-keysync-1',
+  ];
+  for(const id of expectedWaveR2OkIds){
+    const req=fixtures.find(frame=>frame.type==='request'&&frame.id===id);
+    const res=fixtures.find(frame=>frame.type==='response'&&frame.id===id&&frame.ok===true);
+    assert.ok(req,`missing Wave R2 request fixture ${id}`);
+    assert.ok(res,`missing Wave R2 ok response fixture ${id}`);
+  }
+
+  const routineReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.routine.execute');
+  const routineRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-routine-exec-1'&&frame.ok===true);
+  assert.ok(routineReq&&routineRes&&routineReq.params.kind==='procedure');
+  assert.equal(routineRes.result.kind,'procedure');
+  assert.equal(routineRes.result.name,'sp_calc_order_stats');
+  assert.equal(routineRes.result.outParams.p_total_amount,1280.5);
+  assert.equal(routineRes.result.resultSets.length,1);
+  assert.equal(routineRes.result.resultSets[0].columns.length,2);
+  assert.equal(routineRes.result.resultSets[0].rows.length,2);
+  assert.equal(typeof routineRes.result.executedSql,'string');
+  assert.equal(typeof routineRes.result.elapsedMs,'number');
+
+  const mongoCreateReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.mongo.createCollection');
+  const mongoCreateRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-mongo-create-1'&&frame.ok===true);
+  assert.ok(mongoCreateReq&&mongoCreateRes&&proto.dbMongoCollectionKinds.includes(mongoCreateReq.params.kind));
+  assert.ok(proto.dbMongoTimeSeriesGranularities.includes(mongoCreateReq.params.granularity));
+  assert.equal(mongoCreateRes.result.ok,true);
+  assert.equal(mongoCreateRes.result.kind,'timeseries');
+
+  const mongoDiffReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.mongo.diff');
+  const mongoDiffRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-mongo-diff-1'&&frame.ok===true);
+  assert.ok(mongoDiffReq&&mongoDiffRes&&Array.isArray(mongoDiffRes.result.indexOnlyInSource));
+  assert.equal(mongoDiffRes.result.indexOnlyInSource.length,1);
+  assert.equal(mongoDiffRes.result.validationDiff?.different,true);
+  assert.equal(mongoDiffRes.result.docStats.inserted,1);
+  assert.equal(mongoDiffRes.result.docStats.updated,1);
+  assert.equal(mongoDiffRes.result.docItems.length,2);
+
+  const mongoTransferReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.mongo.transfer');
+  const mongoTransferRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-mongo-transfer-1'&&frame.ok===true);
+  assert.ok(mongoTransferReq&&mongoTransferRes&&mongoTransferReq.params.mode==='upsert');
+  assert.equal(mongoTransferRes.result.copiedDocs,25);
+  assert.equal(mongoTransferRes.result.copiedIndexes,2);
+  assert.equal(mongoTransferRes.result.validationCopied,true);
+
+  const mongoBackupReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.mongo.backup');
+  const mongoBackupRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-mongo-backup-1'&&frame.ok===true);
+  assert.ok(mongoBackupReq&&mongoBackupRes&&typeof mongoBackupReq.params.outputToken==='string');
+  assert.equal(mongoBackupRes.result.collections,2);
+  assert.equal(mongoBackupRes.result.documents,120);
+  assert.ok(mongoBackupRes.result.bytesWritten>0);
+
+  const mongoRestoreReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.mongo.restore');
+  const mongoRestoreRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-mongo-restore-1'&&frame.ok===true);
+  assert.ok(mongoRestoreReq&&mongoRestoreRes&&typeof mongoRestoreReq.params.fileToken==='string');
+  assert.equal(mongoRestoreRes.result.collections,2);
+  assert.equal(mongoRestoreRes.result.documents,120);
+  assert.equal(mongoRestoreRes.result.indexes,4);
+
+  const redisMemReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.redis.memoryAnalyze');
+  const redisMemRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-redis-mem-1'&&frame.ok===true);
+  assert.ok(redisMemReq&&redisMemRes&&redisMemRes.result.scannedKeys===42);
+  assert.equal(redisMemRes.result.byType.bitmap.count,5);
+  assert.equal(redisMemRes.result.byType.hll.count,1);
+  assert.equal(redisMemRes.result.byType.geo.count,2);
+  assert.ok(Array.isArray(redisMemRes.result.byPrefix)&&redisMemRes.result.byPrefix.length>=2);
+  assert.ok(redisMemRes.result.topKeys.every(item=>proto.dbRedisKeyTypes.includes(item.type)));
+
+  const redisSnapReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.redis.snapshot');
+  const redisSnapRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-redis-snap-1'&&frame.ok===true);
+  assert.ok(redisSnapReq&&redisSnapRes&&proto.dbRedisSnapshotActions.includes(redisSnapReq.params.action));
+  assert.equal(redisSnapRes.result.action,'export_resp');
+  assert.equal(redisSnapRes.result.keyCount,20);
+  assert.ok(redisSnapRes.result.bytesProcessed>0);
+
+  const redisSyncReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.redis.keySync');
+  const redisSyncRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-redis-keysync-1'&&frame.ok===true);
+  assert.ok(redisSyncReq&&redisSyncRes&&proto.dbRedisKeySyncActions.includes(redisSyncReq.params.action));
+  assert.equal(redisSyncRes.result.items.length,2);
+  assert.ok(redisSyncRes.result.items.every(item=>proto.dbRedisKeyDiffStatuses.includes(item.status)));
+  assert.equal(redisSyncRes.result.stats.onlySource,1);
+  assert.equal(redisSyncRes.result.stats.different,1);
+  assert.equal(redisSyncRes.result.stats.same,8);
+});
+
+test('Wave R3 数据库契约夹具覆盖分页行级 Diff、备份保留策略清理与实库数据库文档生成',async()=>{
+  const proto=await loadProtocol();
+  assert.ok(fixtures.length>=157);
+
+  const expectedWaveR3OkIds=[
+    'db-diff-rows-1',
+    'db-backup-prune-1',
+    'db-doc-gen-1',
+  ];
+  for(const id of expectedWaveR3OkIds){
+    const req=fixtures.find(frame=>frame.type==='request'&&frame.id===id);
+    const res=fixtures.find(frame=>frame.type==='response'&&frame.id===id&&frame.ok===true);
+    assert.ok(req,`missing Wave R3 request fixture ${id}`);
+    assert.ok(res,`missing Wave R3 ok response fixture ${id}`);
+  }
+
+  const diffRowsReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.diff.dataRows');
+  const diffRowsRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-diff-rows-1'&&frame.ok===true);
+  assert.ok(diffRowsReq&&diffRowsRes&&diffRowsReq.params.planId==='diff-data-plan-1');
+  assert.equal(diffRowsRes.result.planId,diffRowsReq.params.planId);
+  assert.equal(diffRowsRes.result.table,'orders');
+  assert.equal(diffRowsRes.result.targetTable,'orders_v2');
+  assert.deepEqual(diffRowsRes.result.matchKeys,['id']);
+  assert.equal(diffRowsRes.result.columns.length,4);
+  assert.equal(diffRowsRes.result.total,2);
+  assert.equal(diffRowsRes.result.offset,0);
+  assert.equal(diffRowsRes.result.limit,50);
+  assert.equal(diffRowsRes.result.rows.length,2);
+  assert.equal(diffRowsRes.result.rows[0].rowId,'row-1');
+  assert.equal(diffRowsRes.result.rows[0].direction,'source_to_target');
+  assert.equal(diffRowsRes.result.rows[1].rowId,'row-2');
+  assert.equal(diffRowsRes.result.rows[1].direction,'target_to_source');
+  assert.ok(diffRowsRes.result.rows.every(row=>proto.dbSyncDirections.includes(row.direction)));
+
+  const backupPruneReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.backup.prune');
+  const backupPruneRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-backup-prune-1'&&frame.ok===true);
+  assert.ok(backupPruneReq&&backupPruneRes&&backupPruneReq.params.keepCount===7&&backupPruneReq.params.keepDays===30);
+  assert.equal(backupPruneRes.result.prunedCount,2);
+  assert.ok(backupPruneRes.result.freedBytes>0);
+  assert.deepEqual(backupPruneRes.result.prunedIds,['bk-20261101','bk-20261108']);
+  assert.equal(backupPruneRes.result.dryRun,false);
+
+  const docGenReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.doc.generate');
+  const docGenRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-doc-gen-1'&&frame.ok===true);
+  assert.ok(docGenReq&&docGenRes&&proto.dbDocFormats.includes(docGenReq.params.format));
+  assert.equal(docGenRes.result.format,'docx');
+  assert.equal(docGenRes.result.tableCount,2);
+  assert.equal(docGenRes.result.viewCount,1);
+  assert.equal(docGenRes.result.routineCount,3);
+  assert.ok(docGenRes.result.bytesWritten>0);
+  assert.equal(typeof docGenRes.result.elapsedMs,'number');
+});
+
+test('Wave R4 契约夹具覆盖 ER 验证/转换、监控告警/动态调参、NCX 导出、应用主密码锁屏与分离窗口事件',async()=>{
+  const proto=await loadProtocol();
+  assert.equal(fixtures.length,181);
+
+  const expectedWaveR4OkIds=[
+    'db-model-validate-1',
+    'db-model-convert-1',
+    'db-monitor-setvar-1',
+    'db-monitor-alert-list-1',
+    'db-monitor-alert-save-1',
+    'db-monitor-alert-del-1',
+    'db-ws-export-ncx-1',
+    'sec-lock-status-1',
+    'sec-lock-config-1',
+    'sec-lock-lock-1',
+    'sec-lock-unlock-1',
+  ];
+  for(const id of expectedWaveR4OkIds){
+    const req=fixtures.find(frame=>frame.type==='request'&&frame.id===id);
+    const res=fixtures.find(frame=>frame.type==='response'&&frame.id===id&&frame.ok===true);
+    assert.ok(req,`missing Wave R4 request fixture ${id}`);
+    assert.ok(res,`missing Wave R4 ok response fixture ${id}`);
+  }
+
+  const validateReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.model.validate');
+  const validateRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-model-validate-1'&&frame.ok===true);
+  assert.ok(validateReq&&validateRes&&validateRes.result.valid===false);
+  assert.equal(validateRes.result.errorCount,1);
+  assert.equal(validateRes.result.warningCount,1);
+  assert.equal(validateRes.result.infoCount,0);
+  assert.equal(validateRes.result.issues.length,2);
+  for(const issue of validateRes.result.issues){
+    assert.ok(proto.dbModelValidationSeverities.includes(issue.severity),`unknown severity ${issue.severity}`);
+    assert.equal(typeof issue.id,'string');
+    assert.equal(typeof issue.code,'string');
+    assert.equal(typeof issue.message,'string');
+  }
+
+  const convertReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.model.convert');
+  const convertRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-model-convert-1'&&frame.ok===true);
+  assert.ok(convertReq&&convertRes&&proto.dbModelTypes.includes(convertReq.params.targetModelType));
+  assert.equal(convertRes.result.model.modelType,'physical');
+  assert.ok(proto.dbErTableShapes.includes(convertRes.result.model.schema.tables[0].shape));
+  assert.ok(proto.dbErNoteKinds.includes(convertRes.result.model.diagram.notes[0].kind));
+  assert.equal(convertRes.result.model.diagram.notes[0].kind,'layer');
+  assert.equal(typeof convertRes.result.model.diagram.notes[0].borderColor,'string');
+  assert.equal(convertRes.result.model.diagram.notes[0].collapsed,false);
+  assert.deepEqual(convertRes.result.createdJunctionTables,['orders_tags']);
+  assert.equal(convertRes.result.typeMappings,3);
+
+  const setVarReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.monitor.setVariable');
+  const setVarRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-monitor-setvar-1'&&frame.ok===true);
+  assert.ok(setVarReq&&setVarRes&&setVarRes.result.ok===true);
+  assert.equal(setVarRes.result.name,'max_connections');
+  assert.equal(setVarRes.result.previousValue,'200');
+  assert.equal(setVarRes.result.newValue,'500');
+  assert.equal(typeof setVarRes.result.executedSql,'string');
+
+  const alertListReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.monitor.alertRule.list');
+  const alertListRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-monitor-alert-list-1'&&frame.ok===true);
+  assert.ok(alertListReq&&alertListRes&&Array.isArray(alertListRes.result)&&alertListRes.result.length===1);
+  assert.ok(proto.dbMonitorAlertMetrics.includes(alertListRes.result[0].metric));
+  assert.ok(proto.dbMonitorAlertOperators.includes(alertListRes.result[0].operator));
+
+  const alertSaveReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.monitor.alertRule.save');
+  const alertSaveRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-monitor-alert-save-1'&&frame.ok===true);
+  assert.ok(alertSaveReq&&alertSaveRes&&alertSaveRes.result.id==='mon-rule-1');
+  assert.equal(alertSaveRes.result.threshold,80);
+
+  const alertDelReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.monitor.alertRule.delete');
+  const alertDelRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-monitor-alert-del-1'&&frame.ok===true);
+  assert.ok(alertDelReq&&alertDelRes&&alertDelRes.result.ok===true);
+
+  const alertEvt=fixtures.find(frame=>frame.type==='event'&&frame.topic==='db.monitor.alert');
+  assert.ok(alertEvt&&alertEvt.seq>=1&&typeof alertEvt.sessionId==='string');
+  assert.equal(alertEvt.data.ruleId,'mon-rule-1');
+  assert.ok(proto.dbMonitorAlertMetrics.includes(alertEvt.data.metric));
+  assert.ok(proto.dbMonitorAlertOperators.includes(alertEvt.data.operator));
+  assert.equal(alertEvt.data.value,87.5);
+  assert.equal(alertEvt.data.threshold,80);
+
+  const ncxExportReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.workspace.exportNcx');
+  const ncxExportRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-ws-export-ncx-1'&&frame.ok===true);
+  assert.ok(ncxExportReq&&ncxExportRes&&ncxExportReq.params.navicatVersion==='12');
+  assert.equal(ncxExportRes.result.exportedCount,2);
+  assert.ok(ncxExportRes.result.bytesWritten>0);
+
+  const lockStatusRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='sec-lock-status-1'&&frame.ok===true);
+  const lockConfigRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='sec-lock-config-1'&&frame.ok===true);
+  const lockLockRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='sec-lock-lock-1'&&frame.ok===true);
+  const lockUnlockRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='sec-lock-unlock-1'&&frame.ok===true);
+  assert.equal(lockStatusRes.result.configured,true);
+  assert.equal(lockStatusRes.result.locked,false);
+  assert.equal(lockConfigRes.result.idleTimeoutMin,15);
+  assert.equal(lockLockRes.result.locked,true);
+  assert.equal(lockLockRes.result.clearedSessionSecrets,2);
+  assert.equal(lockUnlockRes.result.unlocked,true);
+  for(const res of [lockStatusRes,lockConfigRes,lockLockRes,lockUnlockRes]){
+    for(const forbidden of ['password','newPassword','currentPassword','passwordHash']){
+      assert.equal(forbidden in res.result,false,`security response ${res.id} must not expose ${forbidden}`);
+    }
+  }
+
+  const detachedEvt=fixtures.find(frame=>frame.type==='event'&&frame.topic==='window.detachedInit');
+  assert.ok(detachedEvt&&detachedEvt.data.windowId===2&&detachedEvt.data.tabKind==='query');
+  assert.equal(detachedEvt.data.connectionId,'db-conn-1');
+  assert.equal(typeof detachedEvt.data.title,'string');
+});
+
+test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 与 Wave R1/R2/R3/R4 全部方法、引擎、dialog.pick 用途、错误码与事件主题',async()=>{
   const proto=await loadProtocol();
   const unique=list=>assert.equal(new Set(list).size,list.length);
   unique(proto.coreMethods);
   unique(proto.electronMethods);
+  unique(proto.desktopMethods);
   unique(proto.dialogPurposes);
   unique(proto.dialogBinaryFormats);
   unique(proto.dialogPdfPageSizes);
@@ -358,12 +701,25 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 全部方
   unique(proto.menuActionIds);
   unique(proto.dbEngines);
   unique(proto.dbErrorCodes);
+  unique(proto.dbObjectKinds);
   unique(proto.dbDataFileFormats);
+  unique(proto.dbImportWriteModes);
+  unique(proto.dbSyncDirections);
+  unique(proto.dbDocFormats);
   unique(proto.dbProfileKinds);
   unique(proto.dbMaintainActions);
   unique(proto.dbDdlActions);
+  unique(proto.dbRedisKeyTypes);
+  unique(proto.dbRedisMutateActions);
+  unique(proto.dbRedisSnapshotActions);
+  unique(proto.dbRedisKeySyncActions);
+  unique(proto.dbRedisKeyDiffStatuses);
+  unique(proto.dbMongoCollectionKinds);
+  unique(proto.dbMongoTimeSeriesGranularities);
   unique(proto.dbSchemaDiffChangeTypes);
   unique(proto.dbDataGenGenerators);
+  unique(proto.dbMonitorAlertMetrics);
+  unique(proto.dbMonitorAlertOperators);
   unique(proto.dbPrivilegeScopes);
   unique(proto.dbAdminChangeActions);
   unique(proto.dbSearchScopes);
@@ -372,6 +728,9 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 全部方
   unique(proto.dbModelTypes);
   unique(proto.dbErNotations);
   unique(proto.dbErCardinalities);
+  unique(proto.dbErTableShapes);
+  unique(proto.dbErNoteKinds);
+  unique(proto.dbModelValidationSeverities);
   unique(proto.dbModelSyncDirections);
   unique(proto.dbModelDictionaryFormats);
   unique(proto.dbBiSourceTypes);
@@ -394,6 +753,9 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 全部方
   unique(proto.dbEsHealthStatuses);
   unique(proto.dbDriverCategories);
   unique(proto.dbDriverSupportLevels);
+  unique(proto.dbConnectionProxySchemes);
+  unique(proto.dbHttpTunnelScriptTypes);
+  unique(proto.dbSqlDiagnosticSeverities);
 
   const expectedEngines=[
     'mysql','mariadb','postgresql','sqlite','redis','mssql','oracle','mongodb',
@@ -401,6 +763,36 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 全部方
   ];
   assert.equal(proto.dbEngines.length,16);
   expectedEngines.forEach(engine=>assert.ok(proto.dbEngines.includes(engine),`missing DbEngine ${engine}`));
+
+  assert.equal(proto.dbObjectKinds.length,17);
+  for(const kind of ['package','synonym','tablespace']){
+    assert.ok(proto.dbObjectKinds.includes(kind),`missing DbObjectKind ${kind}`);
+  }
+
+  assert.equal(proto.dbDdlActions.length,35);
+  for(const action of [
+    'refresh_materialized_view','toggle_trigger','toggle_event','set_sequence_value',
+    'create_package','alter_package','create_synonym','create_tablespace',
+  ]){
+    assert.ok(proto.dbDdlActions.includes(action),`missing DbDdlAction ${action}`);
+  }
+
+  assert.equal(proto.dbMaintainActions.length,12);
+  for(const action of [
+    'refresh_mview','refresh_mview_concurrent','enable_trigger','disable_trigger','enable_event','disable_event',
+  ]){
+    assert.ok(proto.dbMaintainActions.includes(action),`missing DbMaintainAction ${action}`);
+  }
+
+  assert.equal(proto.dbRedisKeyTypes.length,12);
+  for(const keyType of ['bitmap','hll','geo']){
+    assert.ok(proto.dbRedisKeyTypes.includes(keyType),`missing DbRedisKeyType ${keyType}`);
+  }
+
+  assert.equal(proto.dbRedisMutateActions.length,22);
+  for(const action of ['bit_set','hll_add','geo_add','geo_rem','json_set','json_del']){
+    assert.ok(proto.dbRedisMutateActions.includes(action),`missing DbRedisMutateAction ${action}`);
+  }
 
   const readSet=new Set(proto.dialogReadPurposes);
   const writeSet=new Set(proto.dialogWritePurposes);
@@ -427,10 +819,15 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 全部方
   expectedDirDb.forEach(p=>assert.ok(dirSet.has(p),`missing dir purpose ${p}`));
   assert.equal(proto.dialogPurposes.length,12+23);
 
-  assert.equal(proto.electronMethods.length,14);
+  assert.equal(proto.electronMethods.length,17);
+  assert.equal(proto.desktopMethods.length,17);
+  assert.deepEqual([...proto.desktopMethods],[...proto.electronMethods]);
   assert.ok(proto.electronMethods.includes('notify.show'));
   assert.ok(proto.electronMethods.includes('dialog.exportBinary'));
   assert.ok(proto.electronMethods.includes('dialog.printPdf'));
+  for(const method of ['window.openDetached','window.list','window.focus']){
+    assert.ok(proto.desktopMethods.includes(method),`missing desktopMethod ${method}`);
+  }
 
   const expectedPhase1DbMethods=[
     'db.group.list','db.group.save','db.group.delete',
@@ -485,20 +882,57 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 全部方
     'db.es.clusterHealth','db.es.listIndices','db.es.getMapping','db.es.search','db.es.request',
     'db.driver.catalog',
   ];
+  const expectedWaveR1DbMethods=[
+    'db.connection.presets',
+    'db.query.lint','db.query.profile',
+    'db.console.exec',
+    'db.monitor.slowQueries',
+  ];
+  const expectedWaveR2DbMethods=[
+    'db.routine.execute',
+    'db.mongo.createCollection','db.mongo.diff','db.mongo.transfer','db.mongo.backup','db.mongo.restore',
+    'db.redis.memoryAnalyze','db.redis.snapshot','db.redis.keySync',
+  ];
+  const expectedWaveR3DbMethods=[
+    'db.diff.dataRows',
+    'db.backup.prune',
+    'db.doc.generate',
+  ];
+  const expectedWaveR4DbMethods=[
+    'db.model.validate','db.model.convert',
+    'db.monitor.setVariable',
+    'db.monitor.alertRule.list','db.monitor.alertRule.save','db.monitor.alertRule.delete',
+    'db.workspace.exportNcx',
+  ];
+  const expectedWaveR4SecurityMethods=[
+    'security.lock.status','security.lock.configure','security.lock.lock','security.lock.unlock',
+  ];
   const coreMethodSet=new Set(proto.coreMethods);
   assert.equal(expectedPhase1DbMethods.length,59);
   assert.equal(expectedPhase2DbMethods.length,21);
   assert.equal(expectedPhase3DbMethods.length,17);
   assert.equal(expectedPhase4DbMethods.length,32);
   assert.equal(expectedPhase5DbMethods.length,14);
-  assert.equal(proto.coreMethods.filter(method=>method.startsWith('db.')).length,143);
-  assert.equal(proto.coreMethods.length,203);
+  assert.equal(expectedWaveR1DbMethods.length,5);
+  assert.equal(expectedWaveR2DbMethods.length,9);
+  assert.equal(expectedWaveR3DbMethods.length,3);
+  assert.equal(expectedWaveR4DbMethods.length,7);
+  assert.equal(expectedWaveR4SecurityMethods.length,4);
+  assert.equal(proto.coreMethods.filter(method=>method.startsWith('db.')).length,167);
+  assert.equal(proto.coreMethods.filter(method=>method.startsWith('security.')).length,4);
+  assert.equal(proto.coreMethods.length,231);
+  assert.equal(proto.coreMethods.length+proto.desktopMethods.length,248);
   for(const method of [
     ...expectedPhase1DbMethods,
     ...expectedPhase2DbMethods,
     ...expectedPhase3DbMethods,
     ...expectedPhase4DbMethods,
     ...expectedPhase5DbMethods,
+    ...expectedWaveR1DbMethods,
+    ...expectedWaveR2DbMethods,
+    ...expectedWaveR3DbMethods,
+    ...expectedWaveR4DbMethods,
+    ...expectedWaveR4SecurityMethods,
   ]){
     assert.ok(coreMethodSet.has(method),`missing coreMethod ${method}`);
   }
@@ -530,31 +964,64 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 全部方
     'db.diff.progress','db.diff.done','db.monitor.metrics','db.search.hit','db.search.done',
   ];
   const expectedPhase4Topics=['db.automation.run'];
+  const expectedWaveR4CoreTopics=['db.monitor.alert'];
   const expectedNewTopics=[
     'db.query.meta','db.query.chunk','db.query.notice','db.query.done',
     'db.session.state','db.job.state','db.job.progress','db.job.log','db.redis.pubsub.message','menu.action',
+    'window.detachedInit',
     ...expectedPhase3Topics,
     ...expectedPhase4Topics,
+    ...expectedWaveR4CoreTopics,
   ];
   const topicSet=new Set(proto.eventTopics);
-  assert.equal(proto.eventTopics.length,28);
+  assert.equal(proto.eventTopics.length,30);
+  assert.equal(proto.mainProcessEventTopics.length,4);
   for(const topic of expectedNewTopics){
     assert.ok(topicSet.has(topic),`missing eventTopic ${topic}`);
   }
   assert.ok(proto.mainProcessEventTopics.includes('menu.action'));
+  assert.ok(proto.mainProcessEventTopics.includes('window.detachedInit'));
   assert.equal(proto.mainProcessEventTopics.includes('db.redis.pubsub.message'),false);
-  for(const topic of [...expectedPhase3Topics,...expectedPhase4Topics]){
+  for(const topic of [...expectedPhase3Topics,...expectedPhase4Topics,...expectedWaveR4CoreTopics]){
     assert.equal(proto.mainProcessEventTopics.includes(topic),false,`unexpected mainProcessEventTopic ${topic}`);
   }
 
+  assert.equal(proto.dbDataFileFormats.length,14);
+  for(const fmt of ['fixed_width','markdown','yaml','bson','resp']){
+    assert.ok(proto.dbDataFileFormats.includes(fmt),`missing DbDataFileFormat ${fmt}`);
+  }
+  assert.deepEqual([...proto.dbImportWriteModes],['append','update','upsert','delete_insert','copy','replace','insert_ignore']);
+  assert.deepEqual([...proto.dbSyncDirections],['source_to_target','target_to_source','bidirectional']);
+  assert.deepEqual([...proto.dbDocFormats],['docx','markdown','html','xlsx','pdf']);
+
   assert.equal(proto.dbDataGenGenerators.length,20);
-  assert.equal(proto.dbAdminChangeActions.length,10);
-  assert.equal(proto.dbBiChartTypes.length,13);
+  assert.equal(proto.dbAdminChangeActions.length,11);
+  assert.ok(proto.dbAdminChangeActions.includes('clone_user'));
+  assert.equal(proto.dbBiChartTypes.length,17);
+  for(const chartType of ['boxplot','bubble','gauge','combo']){
+    assert.ok(proto.dbBiChartTypes.includes(chartType),`missing DbBiChartType ${chartType}`);
+  }
+  assert.deepEqual([...proto.dbErTableShapes],['table','entity','rounded','diamond','stadium']);
+  assert.deepEqual([...proto.dbErNoteKinds],['note','group','label','layer']);
+  assert.deepEqual([...proto.dbModelValidationSeverities],['error','warning','info']);
+  assert.deepEqual([...proto.dbMonitorAlertMetrics],[
+    'cpu_pct','qps','connections_active','connections_usage_pct','buffer_hit_pct',
+    'replication_lag_sec','slow_queries','lock_waits','memory_used_mb',
+  ]);
+  assert.deepEqual([...proto.dbMonitorAlertOperators],['>','>=','<','<=','==']);
   assert.equal(proto.dbWorkspaceConflictPolicies.length,3);
   assert.equal(proto.dbWorkspaceSyncModes.length,4);
   assert.equal(proto.dbEsMethods.length,5);
   assert.equal(proto.dbDriverCategories.length,4);
   assert.equal(proto.dbDriverSupportLevels.length,3);
+  assert.deepEqual([...proto.dbConnectionProxySchemes],['http','https','socks5','socks5h']);
+  assert.deepEqual([...proto.dbHttpTunnelScriptTypes],['php','asp','jsp','generic']);
+  assert.deepEqual([...proto.dbSqlDiagnosticSeverities],['error','warning','info']);
+  assert.deepEqual([...proto.dbMongoCollectionKinds],['standard','capped','timeseries','view']);
+  assert.deepEqual([...proto.dbMongoTimeSeriesGranularities],['seconds','minutes','hours']);
+  assert.deepEqual([...proto.dbRedisSnapshotActions],['bgsave','bgrewriteaof','export_resp','import_resp']);
+  assert.deepEqual([...proto.dbRedisKeySyncActions],['diff','transfer']);
+  assert.deepEqual([...proto.dbRedisKeyDiffStatuses],['only_source','only_target','different','same']);
 
   for(const frame of fixtures){
     if(frame.type==='request'&&frame.method!=='hello'){
@@ -634,6 +1101,33 @@ test('拒绝数据库与菜单坏消息反例（非法 seq、未知顶层字段�
   const wsBadPassErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_WORKSPACE_BAD_PASSPHRASE');
   const syncFailedErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_SYNC_REMOTE_FAILED');
   const esReqFailedErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_ES_REQUEST_FAILED');
+  const lintReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.query.lint');
+  const profileReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.query.profile');
+  const consoleRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-console-exec-1'&&frame.ok===true);
+  const slowReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.monitor.slowQueries');
+  const presetsRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-conn-presets-1'&&frame.ok===true);
+  const routineExecReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.routine.execute');
+  const mongoCreateReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.mongo.createCollection');
+  const mongoDiffRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-mongo-diff-1'&&frame.ok===true);
+  const mongoBackupReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.mongo.backup');
+  const redisMemReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.redis.memoryAnalyze');
+  const redisSnapReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.redis.snapshot');
+  const redisKeySyncRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-redis-keysync-1'&&frame.ok===true);
+  const diffRowsReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.diff.dataRows');
+  const diffRowsRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-diff-rows-1'&&frame.ok===true);
+  const backupPruneReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.backup.prune');
+  const backupPruneRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-backup-prune-1'&&frame.ok===true);
+  const docGenReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.doc.generate');
+  const docGenRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-doc-gen-1'&&frame.ok===true);
+  const modelValidateReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.model.validate');
+  const modelConvertRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-model-convert-1'&&frame.ok===true);
+  const setVarReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.monitor.setVariable');
+  const alertRuleSaveReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.monitor.alertRule.save');
+  const monAlertEvt=fixtures.find(frame=>frame.type==='event'&&frame.topic==='db.monitor.alert');
+  const exportNcxReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.workspace.exportNcx');
+  const lockStatusRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='sec-lock-status-1'&&frame.ok===true);
+  const lockUnlockReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='security.lock.unlock');
+  const detachedInitEvt=fixtures.find(frame=>frame.type==='event'&&frame.topic==='window.detachedInit');
 
   for(const frame of [
     {...queryMetaEvt,seq:0},
@@ -647,22 +1141,30 @@ test('拒绝数据库与菜单坏消息反例（非法 seq、未知顶层字段�
     {...diffProgressEvt,seq:0},
     {...diffDoneEvt,seq:-1},
     {...monMetricsEvt,seq:0},
+    {...monAlertEvt,seq:0},
+    {...monAlertEvt,seq:-1},
     {...searchHitEvt,seq:0},
     {...searchDoneEvt,seq:-2},
     {...autoRunEvt,seq:0},
     {...autoRunEvt,seq:-1},
-    // executionId / subscriptionId / planId / searchId / runId 必须落在 data 内，禁止污染 v1 顶层信封
+    // executionId / subscriptionId / planId / searchId / runId / ruleId / windowId 必须落在 data 内，禁止污染 v1 顶层信封
     {...queryChunkEvt,executionId:'exec-1'},
     {...pubsubMsgEvt,subscriptionId:'pubsub-1'},
     {...diffDoneEvt,planId:'diff-plan-1'},
     {...monMetricsEvt,subscriptionId:'mon-sub-1'},
+    {...monAlertEvt,ruleId:'mon-rule-1'},
+    {...detachedInitEvt,windowId:2},
     {...searchHitEvt,searchId:'search-1'},
     {...autoRunEvt,runId:'auto-run-1'},
     {...pubsubMsgEvt,sessionId:''},
     {...monMetricsEvt,sessionId:''},
+    {...monAlertEvt,sessionId:''},
     {...autoRunEvt,taskId:''},
     omit(pubsubMsgEvt,'data'),
     omit(monMetricsEvt,'data'),
+    omit(monAlertEvt,'data'),
+    omit(detachedInitEvt,'data'),
+    {...detachedInitEvt,v:2},
     omit(autoRunEvt,'data'),
     {...queryDoneEvt,unknownField:true},
     {...queryExecReq,extra:1},
@@ -673,6 +1175,32 @@ test('拒绝数据库与菜单坏消息反例（非法 seq、未知顶层字段�
     {...wsExportReq,params:[]},
     {...esSearchReq,extra:true},
     omit(driverCatRes,'result'),
+    {...lintReq,params:[]},
+    {...profileReq,extra:true},
+    {...consoleRes,error:{code:'DB_QUERY_FAILED',message:'err',retryable:false}},
+    {...slowReq,id:''},
+    omit(presetsRes,'result'),
+    {...routineExecReq,params:[]},
+    {...mongoCreateReq,extra:true},
+    {...mongoDiffRes,error:{code:'DB_MONGO_INVALID_QUERY',message:'err',retryable:false}},
+    {...mongoBackupReq,id:''},
+    {...redisMemReq,params:[]},
+    omit(redisSnapReq,'method'),
+    omit(redisKeySyncRes,'result'),
+    {...diffRowsReq,params:[]},
+    {...diffRowsReq,extra:true},
+    {...diffRowsRes,error:{code:'DB_DIFF_CANCELLED',message:'err',retryable:false}},
+    {...backupPruneReq,id:''},
+    omit(backupPruneRes,'result'),
+    omit(docGenReq,'method'),
+    {...docGenRes,extra:true},
+    {...modelValidateReq,params:[]},
+    {...modelConvertRes,error:{code:'DB_MODEL_CONFLICT',message:'err',retryable:false}},
+    {...setVarReq,extra:true},
+    {...alertRuleSaveReq,params:[]},
+    {...exportNcxReq,id:''},
+    omit(lockStatusRes,'result'),
+    omit(lockUnlockReq,'method'),
     {...queryExecRes,extra:1},
     {...readOnlyErr,error:{...readOnlyErr.error,detail:'unexpected'}},
     {...readOnlyErr,error:omit(readOnlyErr.error,'retryable')},

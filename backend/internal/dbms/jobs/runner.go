@@ -34,22 +34,36 @@ type ImportColumnMapping struct {
 	DateFormat   string   `json:"dateFormat,omitempty"`
 }
 
+type ImportSheetMapping struct {
+	Sheet          string                `json:"sheet"`
+	TargetTable    string                `json:"targetTable"`
+	CreateTable    bool                  `json:"createTable,omitempty"`
+	ColumnMappings []ImportColumnMapping `json:"columnMappings,omitempty"`
+}
+
 type ImportJobOptions struct {
-	Format          string                `json:"format"`
-	Encoding        string                `json:"encoding,omitempty"`
-	Delimiter       string                `json:"delimiter,omitempty"`
-	QuoteChar       string                `json:"quoteChar,omitempty"`
-	Sheet           string                `json:"sheet,omitempty"`
-	HasHeader       *bool                 `json:"hasHeader,omitempty"`
-	StartRow        int                   `json:"startRow,omitempty"`
-	CreateTable     bool                  `json:"createTable,omitempty"`
-	TargetTable     string                `json:"targetTable,omitempty"`
-	TargetSchema    string                `json:"targetSchema,omitempty"`
-	ColumnMappings  []ImportColumnMapping `json:"columnMappings,omitempty"`
-	WriteMode       string                `json:"writeMode,omitempty"`
-	BatchSize       int                   `json:"batchSize,omitempty"`
-	ContinueOnError bool                  `json:"continueOnError,omitempty"`
-	TruncateFirst   bool                  `json:"truncateFirst,omitempty"`
+	Format           string                `json:"format"`
+	Encoding         string                `json:"encoding,omitempty"`
+	Delimiter        string                `json:"delimiter,omitempty"`
+	QuoteChar        string                `json:"quoteChar,omitempty"`
+	Sheet            string                `json:"sheet,omitempty"`
+	HasHeader        *bool                 `json:"hasHeader,omitempty"`
+	StartRow         int                   `json:"startRow,omitempty"`
+	CreateTable      bool                  `json:"createTable,omitempty"`
+	TargetTable      string                `json:"targetTable,omitempty"`
+	TargetSchema     string                `json:"targetSchema,omitempty"`
+	ColumnMappings   []ImportColumnMapping `json:"columnMappings,omitempty"`
+	WriteMode        string                `json:"writeMode,omitempty"`
+	BatchSize        int                   `json:"batchSize,omitempty"`
+	ContinueOnError  bool                  `json:"continueOnError,omitempty"`
+	TruncateFirst    bool                  `json:"truncateFirst,omitempty"`
+	FixedWidths      []int                 `json:"fixedWidths,omitempty"`
+	SheetMappings    []ImportSheetMapping  `json:"sheetMappings,omitempty"`
+	UseBulkFastPath  bool                  `json:"useBulkFastPath,omitempty"`
+	ErrorOutputToken string                `json:"errorOutputToken,omitempty"`
+	MongoCollection  string                `json:"mongoCollection,omitempty"`
+	RedisDB          *int                  `json:"redisDb,omitempty"`
+	ESIndex          string                `json:"esIndex,omitempty"`
 }
 
 type ExportJobOptions struct {
@@ -66,6 +80,13 @@ type ExportJobOptions struct {
 	QuerySQL           string   `json:"querySql,omitempty"`
 	NullRepresentation string   `json:"nullRepresentation,omitempty"`
 	BatchSize          int      `json:"batchSize,omitempty"`
+	FixedWidths        []int    `json:"fixedWidths,omitempty"`
+	SQLWriteMode       string   `json:"sqlWriteMode,omitempty"`
+	MultiSheetWorkbook bool     `json:"multiSheetWorkbook,omitempty"`
+	MongoCollection    string   `json:"mongoCollection,omitempty"`
+	RedisDB            *int     `json:"redisDb,omitempty"`
+	RedisPattern       string   `json:"redisPattern,omitempty"`
+	ESIndex            string   `json:"esIndex,omitempty"`
 }
 
 type BackupJobOptions struct {
@@ -76,6 +97,13 @@ type BackupJobOptions struct {
 	Comment           string   `json:"comment,omitempty"`
 	UseNativeTool     bool     `json:"useNativeTool,omitempty"`
 	SingleTransaction *bool    `json:"singleTransaction,omitempty"`
+	IncludeViews      *bool    `json:"includeViews,omitempty"`
+	IncludeRoutines   bool     `json:"includeRoutines,omitempty"`
+	IncludeTriggers   bool     `json:"includeTriggers,omitempty"`
+	IncludeEvents     bool     `json:"includeEvents,omitempty"`
+	IncludeSequences  bool     `json:"includeSequences,omitempty"`
+	RetentionMaxCount *int     `json:"retentionMaxCount,omitempty"`
+	RetentionMaxDays  *int     `json:"retentionMaxDays,omitempty"`
 }
 
 type RestoreJobOptions struct {
@@ -99,6 +127,7 @@ type JobSpec struct {
 	Objects            []string                         `json:"objects,omitempty"`
 	SourceToken        string                           `json:"sourceToken,omitempty"`
 	OutputToken        string                           `json:"outputToken,omitempty"`
+	ErrorOutputToken   string                           `json:"errorOutputToken,omitempty"`
 	ExecutionLocation  string                           `json:"executionLocation,omitempty"`
 	RemoteHostID       string                           `json:"remoteHostId,omitempty"`
 	RemotePath         string                           `json:"remotePath,omitempty"`
@@ -186,6 +215,7 @@ type Manager struct {
 	dataDir      string
 	remoteRunner RemoteSSHRunner
 	plans        *syncengine.PlanRegistry
+	closeConn    func(connectionID string)
 
 	lifeCtx context.Context
 	lifeEnd context.CancelFunc
@@ -219,6 +249,12 @@ func (m *Manager) SetDataDir(dir string) {
 // SetPlanRegistry attaches the syncengine.PlanRegistry for schema_sync and data_sync jobs.
 func (m *Manager) SetPlanRegistry(plans *syncengine.PlanRegistry) {
 	m.plans = plans
+}
+
+// SetConnectionCloser registers a hook that closes active PinnedSessions and evicts MetaPool
+// entries for connectionID (required before replacing a SQLite database file on disk).
+func (m *Manager) SetConnectionCloser(fn func(connectionID string)) {
+	m.closeConn = fn
 }
 
 // SetSSHDialer binds a remote.Service (implementing DialSSHClient) for remote native dump/restore.
@@ -361,9 +397,6 @@ func (m *Manager) Validate(ctx context.Context, spec JobSpec) (ValidateResult, e
 		if conn.ReadOnly {
 			return ValidateResult{}, rpc.Error("DB_READ_ONLY", "目标数据库连接处于只读模式，禁止执行数据导入")
 		}
-		if conn.Engine == "redis" || conn.Engine == "mongodb" {
-			return ValidateResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "该引擎暂不支持关系表文件导入")
-		}
 		if strings.TrimSpace(spec.SourceToken) == "" {
 			return ValidateResult{}, rpc.Error("BAD_PARAMS", "请先选择要导入的本地数据文件")
 		}
@@ -382,15 +415,20 @@ func (m *Manager) Validate(ctx context.Context, spec JobSpec) (ValidateResult, e
 		}
 		mode := "append"
 		if spec.ImportOptions != nil && spec.ImportOptions.WriteMode != "" {
-			mode = spec.ImportOptions.WriteMode
+			mode = strings.ToLower(strings.TrimSpace(spec.ImportOptions.WriteMode))
+		}
+		switch mode {
+		case "append", "update", "upsert", "delete_insert", "copy", "replace", "insert_ignore":
+		default:
+			return ValidateResult{}, rpc.Error("BAD_PARAMS", "不支持的导入写入模式："+mode)
 		}
 		if conn.EnvTag == "prod" {
-			warnings = append(warnings, "目标连接已标记为生产环境（prod），导入将直接写入线上表")
+			warnings = append(warnings, "目标连接已标记为生产环境（prod），导入将直接写入线上数据")
 		}
 		if mode == "copy" || (spec.ImportOptions != nil && spec.ImportOptions.TruncateFirst) {
-			warnings = append(warnings, "写入前将清空目标表原有数据")
+			warnings = append(warnings, "写入前将清空目标原有数据")
 		}
-		summary := fmt.Sprintf("将流式导入 %s 到连接「%s」（模式：%s）", filepath.Base(spec.SourceToken), conn.Name, mode)
+		summary := fmt.Sprintf("将流式导入 %s 到连接「%s」（%s，模式：%s）", filepath.Base(spec.SourceToken), conn.Name, conn.Engine, mode)
 		return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: true}, nil
 
 	case "export":
@@ -402,9 +440,6 @@ func (m *Manager) Validate(ctx context.Context, spec JobSpec) (ValidateResult, e
 		if err != nil {
 			return ValidateResult{}, err
 		}
-		if conn.Engine == "redis" || conn.Engine == "mongodb" {
-			return ValidateResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "该引擎暂不支持关系表文件导出（MongoDB 请使用集合工作台或远端主机原生备份）")
-		}
 		if strings.TrimSpace(spec.OutputToken) == "" {
 			return ValidateResult{}, rpc.Error("BAD_PARAMS", "请先选择导出输出文件或目标目录")
 		}
@@ -412,7 +447,7 @@ func (m *Manager) Validate(ctx context.Context, spec JobSpec) (ValidateResult, e
 		if spec.ExportOptions != nil && spec.ExportOptions.Format != "" {
 			fmtName = spec.ExportOptions.Format
 		}
-		summary := fmt.Sprintf("将从连接「%s」流式导出数据为 %s 到 %s", conn.Name, strings.ToUpper(fmtName), filepath.Base(spec.OutputToken))
+		summary := fmt.Sprintf("将从连接「%s」（%s）流式导出数据为 %s 到 %s", conn.Name, conn.Engine, strings.ToUpper(fmtName), filepath.Base(spec.OutputToken))
 		return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: false}, nil
 
 	case "backup":
@@ -480,11 +515,12 @@ func (m *Manager) Validate(ctx context.Context, spec JobSpec) (ValidateResult, e
 		if err != nil {
 			return ValidateResult{}, err
 		}
-		if srcConn.Engine == "redis" || srcConn.Engine == "mongodb" {
-			return ValidateResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "跨库数据传输仅支持关系型 SQL 引擎")
-		}
+		srcIsNoSQL := srcConn.Engine == "redis" || srcConn.Engine == "mongodb" || srcConn.Engine == "elasticsearch"
 		toFile := spec.TransferOptions != nil && spec.TransferOptions.ToSQLFile
 		if toFile {
+			if srcIsNoSQL {
+				return ValidateResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "NoSQL 引擎不支持导出 SQL 迁移脚本（请使用数据导出或直连传输）")
+			}
 			if strings.TrimSpace(spec.OutputToken) == "" {
 				return ValidateResult{}, rpc.Error("BAD_PARAMS", "导出传输 SQL 脚本需要指定输出文件 outputToken")
 			}
@@ -501,20 +537,23 @@ func (m *Manager) Validate(ctx context.Context, spec JobSpec) (ValidateResult, e
 		if tgtConn.ReadOnly {
 			return ValidateResult{}, rpc.Error("DB_READ_ONLY", "目标数据库连接处于只读模式，禁止执行数据传输")
 		}
-		if tgtConn.Engine == "redis" || tgtConn.Engine == "mongodb" {
-			return ValidateResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "跨库数据传输仅支持关系型 SQL 引擎")
+		tgtIsNoSQL := tgtConn.Engine == "redis" || tgtConn.Engine == "mongodb" || tgtConn.Engine == "elasticsearch"
+		if srcIsNoSQL || tgtIsNoSQL {
+			if !((srcConn.Engine == "mongodb" && tgtConn.Engine == "mongodb") || (srcConn.Engine == "redis" && tgtConn.Engine == "redis")) {
+				return ValidateResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "跨库数据传输仅支持 SQL→SQL、MongoDB→MongoDB 或 Redis→Redis")
+			}
 		}
 		if tgtConn.EnvTag == "prod" {
 			warnings = append(warnings, "目标连接已标记为生产环境（prod），数据传输将直接写入目标库")
 		}
 		if spec.TransferOptions != nil && spec.TransferOptions.DropTarget {
-			warnings = append(warnings, "已启用 dropTarget：传输前将删除目标库同名表")
+			warnings = append(warnings, "已启用 dropTarget：传输前将覆盖/删除目标库同名对象")
 		}
-		summary := fmt.Sprintf("将从「%s」（%s）传输表结构与数据到「%s」（%s）", srcConn.Name, srcConn.Engine, tgtConn.Name, tgtConn.Engine)
+		summary := fmt.Sprintf("将从「%s」（%s）传输对象与数据到「%s」（%s）", srcConn.Name, srcConn.Engine, tgtConn.Name, tgtConn.Engine)
 		return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: true}, nil
 
 	case "schema_sync":
-		stmts, tgtID, _, _, err := m.resolveSchemaSyncStatements(spec)
+		plan, err := m.resolveSchemaSyncPlan(spec)
 		if err != nil {
 			return ValidateResult{}, err
 		}
@@ -523,23 +562,43 @@ func (m *Manager) Validate(ctx context.Context, spec JobSpec) (ValidateResult, e
 			if strings.TrimSpace(spec.OutputToken) == "" {
 				return ValidateResult{}, rpc.Error("BAD_PARAMS", "导出结构同步脚本需要指定输出文件 outputToken")
 			}
-			summary := fmt.Sprintf("将导出 %d 条结构同步 DDL 到 %s（不修改目标库）", len(stmts), filepath.Base(spec.OutputToken))
+			summary := fmt.Sprintf("将导出 %d 条结构同步 DDL 到 %s（不修改数据库）", len(plan.steps), filepath.Base(spec.OutputToken))
 			return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: false}, nil
 		}
-		if tgtID == "" {
-			return ValidateResult{}, rpc.Error("BAD_PARAMS", "结构同步需要指定目标数据库连接")
+		var targetLabels []string
+		if plan.writesTarget || (!plan.writesSource && !plan.writesTarget) {
+			if plan.targetConnID == "" {
+				return ValidateResult{}, rpc.Error("BAD_PARAMS", "结构同步需要指定目标数据库连接")
+			}
+			tgtConn, cErr := m.store.GetDbConnection(ctx, plan.targetConnID)
+			if cErr != nil {
+				return ValidateResult{}, cErr
+			}
+			if tgtConn.ReadOnly {
+				return ValidateResult{}, rpc.Error("DB_READ_ONLY", "目标数据库连接处于只读模式，禁止执行结构同步")
+			}
+			if tgtConn.EnvTag == "prod" {
+				warnings = append(warnings, "目标连接已标记为生产环境（prod），结构同步将直接变更线上表结构")
+			}
+			targetLabels = append(targetLabels, fmt.Sprintf("目标「%s」（%s）", tgtConn.Name, tgtConn.Engine))
 		}
-		tgtConn, err := m.store.GetDbConnection(ctx, tgtID)
-		if err != nil {
-			return ValidateResult{}, err
+		if plan.writesSource {
+			if plan.sourceConnID == "" {
+				return ValidateResult{}, rpc.Error("BAD_PARAMS", "反向/双向结构同步需要指定源数据库连接")
+			}
+			srcConn, cErr := m.store.GetDbConnection(ctx, plan.sourceConnID)
+			if cErr != nil {
+				return ValidateResult{}, cErr
+			}
+			if srcConn.ReadOnly {
+				return ValidateResult{}, rpc.Error("DB_READ_ONLY", "源数据库连接处于只读模式，禁止执行反向/双向结构同步")
+			}
+			if srcConn.EnvTag == "prod" {
+				warnings = append(warnings, "源连接已标记为生产环境（prod），反向/双向结构同步将直接变更源库线上表结构")
+			}
+			targetLabels = append(targetLabels, fmt.Sprintf("源「%s」（%s）", srcConn.Name, srcConn.Engine))
 		}
-		if tgtConn.ReadOnly {
-			return ValidateResult{}, rpc.Error("DB_READ_ONLY", "目标数据库连接处于只读模式，禁止执行结构同步")
-		}
-		if tgtConn.EnvTag == "prod" {
-			warnings = append(warnings, "目标连接已标记为生产环境（prod），结构同步将直接变更线上表结构")
-		}
-		summary := fmt.Sprintf("将在连接「%s」（%s）上按序执行 %d 条结构同步 DDL", tgtConn.Name, tgtConn.Engine, len(stmts))
+		summary := fmt.Sprintf("将在%s上按序执行 %d 条结构同步 DDL", strings.Join(targetLabels, " 与 "), len(plan.steps))
 		return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: true}, nil
 
 	case "data_sync":
@@ -548,8 +607,10 @@ func (m *Manager) Validate(ctx context.Context, spec JobSpec) (ValidateResult, e
 		}
 		srcID := spec.SourceConnectionID
 		tgtID := spec.TargetConnectionID
+		var cachedPlan *syncengine.CachedPlan
 		if strings.TrimSpace(spec.DataSyncOptions.PlanID) != "" && m.plans != nil {
 			if cp, ok := m.plans.Get(strings.TrimSpace(spec.DataSyncOptions.PlanID)); ok {
+				cachedPlan = cp
 				if srcID == "" {
 					srcID = cp.SourceConnectionID
 				}
@@ -579,13 +640,24 @@ func (m *Manager) Validate(ctx context.Context, spec JobSpec) (ValidateResult, e
 			summary := fmt.Sprintf("将生成 %d 张表的增量数据同步 SQL 到 %s", len(spec.DataSyncOptions.Tables), filepath.Base(spec.OutputToken))
 			return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: false}, nil
 		}
-		if tgtConn.ReadOnly {
-			return ValidateResult{}, rpc.Error("DB_READ_ONLY", "目标数据库连接处于只读模式，禁止执行数据同步")
+		writesTarget, writesSource := dataSyncWriteSides(*spec.DataSyncOptions, cachedPlan)
+		if writesTarget {
+			if tgtConn.ReadOnly {
+				return ValidateResult{}, rpc.Error("DB_READ_ONLY", "目标数据库连接处于只读模式，禁止执行数据同步")
+			}
+			if tgtConn.EnvTag == "prod" {
+				warnings = append(warnings, "目标连接已标记为生产环境（prod），数据同步将直接增改删目标数据")
+			}
 		}
-		if tgtConn.EnvTag == "prod" {
-			warnings = append(warnings, "目标连接已标记为生产环境（prod），数据同步将直接增改删目标数据")
+		if writesSource {
+			if srcConn.ReadOnly {
+				return ValidateResult{}, rpc.Error("DB_READ_ONLY", "源数据库连接处于只读模式，禁止执行反向/双向数据同步")
+			}
+			if srcConn.EnvTag == "prod" {
+				warnings = append(warnings, "源连接已标记为生产环境（prod），反向/双向数据同步将直接增改删源库数据")
+			}
 		}
-		summary := fmt.Sprintf("将从「%s」流式同步 %d 张表数据到「%s」", srcConn.Name, len(spec.DataSyncOptions.Tables), tgtConn.Name)
+		summary := fmt.Sprintf("将在「%s」与「%s」之间流式同步 %d 张表数据", srcConn.Name, tgtConn.Name, len(spec.DataSyncOptions.Tables))
 		return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: true}, nil
 
 	case "data_gen":
@@ -723,6 +795,13 @@ func (m *Manager) Start(ctx context.Context, spec JobSpec) (state.DbJob, error) 
 	if spec.OutputToken != "" {
 		sanitizedSpec["outputName"] = filepath.Base(spec.OutputToken)
 	}
+	errOut := strings.TrimSpace(spec.ErrorOutputToken)
+	if errOut == "" && spec.ImportOptions != nil {
+		errOut = strings.TrimSpace(spec.ImportOptions.ErrorOutputToken)
+	}
+	if errOut != "" {
+		sanitizedSpec["errorOutputName"] = filepath.Base(errOut)
+	}
 	specBytes, _ := json.Marshal(sanitizedSpec)
 
 	jobRecord := state.DbJob{
@@ -788,7 +867,7 @@ func (m *Manager) runJob(ctx context.Context, rj *runningJob, initial state.DbJo
 	case "import":
 		summary, warnings, err = m.executeImport(ctx, rj, initial, spec)
 	case "export":
-		summary, err = m.executeExport(ctx, rj, initial, spec)
+		summary, warnings, err = m.executeExport(ctx, rj, initial, spec)
 	case "backup":
 		summary, err = m.executeBackup(ctx, rj, initial, spec)
 	case "restore":

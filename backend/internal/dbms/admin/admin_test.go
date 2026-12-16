@@ -181,3 +181,77 @@ func TestBuildPlanAllDialectsAndStrictPasswordRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnLevelGrantAndRevoke(t *testing.T) {
+	cases := []struct {
+		engine string
+		spec   ChangeSpec
+		want   string
+	}{
+		{
+			engine: "mysql",
+			spec: ChangeSpec{
+				Action: "grant", PrincipalName: "analyst", Host: "%",
+				Scope: "column", Database: "crm", ObjectName: "users",
+				Privileges: []string{"SELECT", "UPDATE"}, Columns: []string{"email", "phone"},
+			},
+			want: "GRANT SELECT (`email`, `phone`), UPDATE (`email`, `phone`) ON `crm`.`users` TO 'analyst'@'%'",
+		},
+		{
+			engine: "tidb",
+			spec: ChangeSpec{
+				Action: "revoke", PrincipalName: "analyst", Host: "%",
+				Scope: "column", Database: "crm", ObjectName: "users",
+				Privileges: []string{"UPDATE"}, Columns: []string{"phone"},
+			},
+			want: "REVOKE UPDATE (`phone`) ON `crm`.`users` FROM 'analyst'@'%'",
+		},
+		{
+			engine: "postgresql",
+			spec: ChangeSpec{
+				Action: "grant", PrincipalName: "analyst",
+				Scope: "column", Schema: "public", ObjectName: "users",
+				Privileges: []string{"SELECT"}, Columns: []string{"email", "phone"},
+			},
+			want: `GRANT SELECT ("email", "phone") ON TABLE "public"."users" TO "analyst"`,
+		},
+		{
+			engine: "kingbase",
+			spec: ChangeSpec{
+				Action: "revoke", PrincipalName: "analyst",
+				Scope: "column", Schema: "public", ObjectName: "users",
+				Privileges: []string{"SELECT"}, Columns: []string{"email"},
+			},
+			want: `REVOKE SELECT ("email") ON TABLE "public"."users" FROM "analyst"`,
+		},
+		{
+			engine: "mssql",
+			spec: ChangeSpec{
+				Action: "grant", PrincipalName: "analyst",
+				Scope: "column", Schema: "dbo", ObjectName: "users",
+				Privileges: []string{"SELECT"}, Columns: []string{"email"},
+			},
+			want: `GRANT SELECT ([email]) ON [dbo].[users] TO [analyst]`,
+		},
+		{
+			engine: "oracle",
+			spec: ChangeSpec{
+				Action: "grant", PrincipalName: "ANALYST",
+				Scope: "column", Schema: "CRM", ObjectName: "USERS",
+				Privileges: []string{"UPDATE"}, Columns: []string{"EMAIL"},
+			},
+			want: `GRANT UPDATE ("EMAIL") ON "CRM"."USERS" TO "ANALYST"`,
+		},
+	}
+
+	for _, tc := range cases {
+		plan, err := BuildPlan(tc.engine, tc.spec, "")
+		if err != nil {
+			t.Fatalf("%s column-level %s failed: %v", tc.engine, tc.spec.Action, err)
+		}
+		got := strings.Join(plan.PreviewStatements, "\n")
+		if got != tc.want {
+			t.Fatalf("%s column-level %s mismatch:\ngot:  %s\nwant: %s", tc.engine, tc.spec.Action, got, tc.want)
+		}
+	}
+}

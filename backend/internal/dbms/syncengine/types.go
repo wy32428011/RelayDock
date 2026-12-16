@@ -12,15 +12,24 @@ import (
 // ConnResolver resolves a saved connection ID into a driver.ResolvedConfig.
 type ConnResolver func(ctx context.Context, connectionID, databaseOverride, schemaOverride string, forceReadOnly bool) (driver.ResolvedConfig, error)
 
+// SchemaTableMapping mirrors DbSchemaTableMapping in packages/protocol/index.ts.
+type SchemaTableMapping struct {
+	SourceTable    string            `json:"sourceTable"`
+	TargetTable    string            `json:"targetTable"`
+	ColumnMappings map[string]string `json:"columnMappings,omitempty"`
+}
+
 // SchemaDiffOptions mirrors DbSchemaDiffOptions in packages/protocol/index.ts.
 type SchemaDiffOptions struct {
-	IgnoreComments      bool `json:"ignoreComments,omitempty"`
-	IgnoreAutoIncrement bool `json:"ignoreAutoIncrement,omitempty"`
-	IgnoreCollation     bool `json:"ignoreCollation,omitempty"`
-	IgnoreForeignKeys   bool `json:"ignoreForeignKeys,omitempty"`
-	IgnoreTriggers      bool `json:"ignoreTriggers,omitempty"`
-	IgnoreViews         bool `json:"ignoreViews,omitempty"`
-	IncludeDrops        bool `json:"includeDrops,omitempty"`
+	IgnoreComments      bool                 `json:"ignoreComments,omitempty"`
+	IgnoreAutoIncrement bool                 `json:"ignoreAutoIncrement,omitempty"`
+	IgnoreCollation     bool                 `json:"ignoreCollation,omitempty"`
+	IgnoreForeignKeys   bool                 `json:"ignoreForeignKeys,omitempty"`
+	IgnoreTriggers      bool                 `json:"ignoreTriggers,omitempty"`
+	IgnoreViews         bool                 `json:"ignoreViews,omitempty"`
+	IncludeDrops        bool                 `json:"includeDrops,omitempty"`
+	Direction           string               `json:"direction,omitempty"`
+	TableMappings       []SchemaTableMapping `json:"tableMappings,omitempty"`
 }
 
 // SchemaDiffPlanParams mirrors DbSchemaDiffPlanParams.
@@ -42,7 +51,10 @@ type SchemaDiffItem struct {
 	Database          string   `json:"database,omitempty"`
 	Schema            string   `json:"schema,omitempty"`
 	ObjectName        string   `json:"objectName"`
+	TargetObjectName  string   `json:"targetObjectName,omitempty"`
 	ChangeType        string   `json:"changeType"`
+	Direction         string   `json:"direction,omitempty"`
+	ApplyTarget       string   `json:"applyTarget,omitempty"`
 	Destructive       bool     `json:"destructive"`
 	SelectedByDefault bool     `json:"selectedByDefault"`
 	Summary           string   `json:"summary"`
@@ -63,21 +75,23 @@ type SchemaDiffPlanResult struct {
 
 // DataDiffTableSpec mirrors DbDataDiffTableSpec.
 type DataDiffTableSpec struct {
-	Table       string   `json:"table"`
-	TargetTable string   `json:"targetTable,omitempty"`
-	MatchKeys   []string `json:"matchKeys,omitempty"`
-	Columns     []string `json:"columns,omitempty"`
-	WhereClause string   `json:"whereClause,omitempty"`
+	Table          string            `json:"table"`
+	TargetTable    string            `json:"targetTable,omitempty"`
+	MatchKeys      []string          `json:"matchKeys,omitempty"`
+	Columns        []string          `json:"columns,omitempty"`
+	ColumnMappings map[string]string `json:"columnMappings,omitempty"`
+	WhereClause    string            `json:"whereClause,omitempty"`
 }
 
 // DataDiffOptions mirrors DbDataDiffOptions.
 type DataDiffOptions struct {
-	ChunkSize              int   `json:"chunkSize,omitempty"`
-	MaxDiffSamplesPerTable int   `json:"maxDiffSamplesPerTable,omitempty"`
-	CompareDeletes         *bool `json:"compareDeletes,omitempty"`
-	CompareUpdates         *bool `json:"compareUpdates,omitempty"`
-	CompareInserts         *bool `json:"compareInserts,omitempty"`
-	ThrottleMs             int   `json:"throttleMs,omitempty"`
+	ChunkSize              int    `json:"chunkSize,omitempty"`
+	MaxDiffSamplesPerTable int    `json:"maxDiffSamplesPerTable,omitempty"`
+	CompareDeletes         *bool  `json:"compareDeletes,omitempty"`
+	CompareUpdates         *bool  `json:"compareUpdates,omitempty"`
+	CompareInserts         *bool  `json:"compareInserts,omitempty"`
+	ThrottleMs             int    `json:"throttleMs,omitempty"`
+	Direction              string `json:"direction,omitempty"`
 }
 
 // DataDiffPlanParams mirrors DbDataDiffPlanParams.
@@ -94,7 +108,9 @@ type DataDiffPlanParams struct {
 
 // DataDiffRowSample mirrors DbDataDiffRowSample.
 type DataDiffRowSample struct {
+	RowID          string         `json:"rowId,omitempty"`
 	Action         string         `json:"action"`
+	Direction      string         `json:"direction,omitempty"`
 	Key            map[string]any `json:"key"`
 	SourceRow      map[string]any `json:"sourceRow,omitempty"`
 	TargetRow      map[string]any `json:"targetRow,omitempty"`
@@ -123,6 +139,29 @@ type DataDiffPlanResult struct {
 	ElapsedMs int64                  `json:"elapsedMs"`
 }
 
+// DataDiffRowsParams mirrors DbDataDiffRowsParams.
+type DataDiffRowsParams struct {
+	PlanID       string `json:"planId"`
+	Table        string `json:"table"`
+	ActionFilter string `json:"actionFilter,omitempty"`
+	Search       string `json:"search,omitempty"`
+	Offset       int    `json:"offset,omitempty"`
+	Limit        int    `json:"limit,omitempty"`
+}
+
+// DataDiffRowsResult mirrors DbDataDiffRowsResult.
+type DataDiffRowsResult struct {
+	PlanID      string              `json:"planId"`
+	Table       string              `json:"table"`
+	TargetTable string              `json:"targetTable,omitempty"`
+	MatchKeys   []string            `json:"matchKeys"`
+	Columns     []string            `json:"columns"`
+	Total       int                 `json:"total"`
+	Offset      int                 `json:"offset"`
+	Limit       int                 `json:"limit"`
+	Rows        []DataDiffRowSample `json:"rows"`
+}
+
 // DiffProgressEventData mirrors DbDiffProgressEventData.
 type DiffProgressEventData struct {
 	PlanID           string  `json:"planId"`
@@ -149,38 +188,56 @@ type DiffDoneEventData struct {
 
 // TransferJobOptions mirrors DbTransferJobOptions.
 type TransferJobOptions struct {
-	Tables           []string          `json:"tables,omitempty"`
-	TargetDatabase   string            `json:"targetDatabase,omitempty"`
-	TargetSchema     string            `json:"targetSchema,omitempty"`
-	IncludeStructure *bool             `json:"includeStructure,omitempty"`
-	IncludeData      *bool             `json:"includeData,omitempty"`
-	DropTarget       bool              `json:"dropTarget,omitempty"`
-	DeferIndexes     bool              `json:"deferIndexes,omitempty"`
-	BatchSize        int               `json:"batchSize,omitempty"`
-	TypeOverrides    map[string]string `json:"typeOverrides,omitempty"`
-	ContinueOnError  bool              `json:"continueOnError,omitempty"`
-	ToSQLFile        bool              `json:"toSqlFile,omitempty"`
+	Tables                  []string          `json:"tables,omitempty"`
+	ObjectKinds             []string          `json:"objectKinds,omitempty"`
+	Views                   []string          `json:"views,omitempty"`
+	Routines                []string          `json:"routines,omitempty"`
+	Triggers                []string          `json:"triggers,omitempty"`
+	Events                  []string          `json:"events,omitempty"`
+	Sequences               []string          `json:"sequences,omitempty"`
+	TargetDatabase          string            `json:"targetDatabase,omitempty"`
+	TargetSchema            string            `json:"targetSchema,omitempty"`
+	IncludeStructure        *bool             `json:"includeStructure,omitempty"`
+	IncludeData             *bool             `json:"includeData,omitempty"`
+	DropTarget              bool              `json:"dropTarget,omitempty"`
+	DeferIndexes            bool              `json:"deferIndexes,omitempty"`
+	LockSourceTables        bool              `json:"lockSourceTables,omitempty"`
+	DisableForeignKeyChecks bool              `json:"disableForeignKeyChecks,omitempty"`
+	EnableIdentityInsert    bool              `json:"enableIdentityInsert,omitempty"`
+	ResetSequences          bool              `json:"resetSequences,omitempty"`
+	UseBulkFastPath         bool              `json:"useBulkFastPath,omitempty"`
+	BatchSize               int               `json:"batchSize,omitempty"`
+	TypeOverrides           map[string]string `json:"typeOverrides,omitempty"`
+	ContinueOnError         bool              `json:"continueOnError,omitempty"`
+	ToSQLFile               bool              `json:"toSqlFile,omitempty"`
 }
 
 // SchemaSyncJobOptions mirrors DbSchemaSyncJobOptions.
 type SchemaSyncJobOptions struct {
-	PlanID          string   `json:"planId,omitempty"`
-	TargetDatabase  string   `json:"targetDatabase,omitempty"`
-	TargetSchema    string   `json:"targetSchema,omitempty"`
-	ItemIDs         []string `json:"itemIds,omitempty"`
-	Statements      []string `json:"statements,omitempty"`
-	ContinueOnError bool     `json:"continueOnError,omitempty"`
-	ToSQLFile       bool     `json:"toSqlFile,omitempty"`
+	PlanID          string            `json:"planId,omitempty"`
+	TargetDatabase  string            `json:"targetDatabase,omitempty"`
+	TargetSchema    string            `json:"targetSchema,omitempty"`
+	ItemIDs         []string          `json:"itemIds,omitempty"`
+	Statements      []string          `json:"statements,omitempty"`
+	Direction       string            `json:"direction,omitempty"`
+	ItemDirections  map[string]string `json:"itemDirections,omitempty"`
+	ContinueOnError bool              `json:"continueOnError,omitempty"`
+	ToSQLFile       bool              `json:"toSqlFile,omitempty"`
 }
 
 // DataSyncTableOption mirrors DbDataSyncTableOption.
 type DataSyncTableOption struct {
-	Table        string   `json:"table"`
-	TargetTable  string   `json:"targetTable,omitempty"`
-	MatchKeys    []string `json:"matchKeys,omitempty"`
-	ApplyInserts bool     `json:"applyInserts"`
-	ApplyUpdates bool     `json:"applyUpdates"`
-	ApplyDeletes bool     `json:"applyDeletes"`
+	Table          string            `json:"table"`
+	TargetTable    string            `json:"targetTable,omitempty"`
+	MatchKeys      []string          `json:"matchKeys,omitempty"`
+	ColumnMappings map[string]string `json:"columnMappings,omitempty"`
+	Direction      string            `json:"direction,omitempty"`
+	ApplyInserts   bool              `json:"applyInserts"`
+	ApplyUpdates   bool              `json:"applyUpdates"`
+	ApplyDeletes   bool              `json:"applyDeletes"`
+	SelectedRowIDs []string          `json:"selectedRowIds,omitempty"`
+	ExcludedRowIDs []string          `json:"excludedRowIds,omitempty"`
+	RowDirections  map[string]string `json:"rowDirections,omitempty"`
 }
 
 // DataSyncJobOptions mirrors DbDataSyncJobOptions.

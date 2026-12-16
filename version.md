@@ -4,6 +4,30 @@
 
 ---
 
+## v0.1.20（2026-12-16）
+
+### 变更内容：完整复刻 Navicat Premium 17 全功能（Wave R1–R4：底座与经典工作台、对象全生命周期与画布查询、高速导入导出与双向行级同步、ER/BI/监控/安全锁屏与多窗口）
+
+1. **Wave R1：底座连接治理与经典数据库工作台升级**
+   - 在 `backend/internal/dbms/netx/`（`http_tunnel.go`、`proxy.go`、`tls.go`、`dialer.go`）、`connections.go`、`presets.go` 与 `apps/desktop/src/renderer/widgets/database/connection-modal.tsx`、`utils.ts` 补齐 HTTP 隧道、单连接代理凭据策略（`rememberPassword: false` 写入会话内存槽且支持清空数据库黑白名单 `options: {}`）与连接预设。
+   - 在 `backend/internal/dbms/console.go`、`query_exec.go`、`sqlutil/linter.go`、`driver/data_sql.go` 与 `console-pane.tsx`、`info-inspector.tsx`、`data-grid.tsx`、`data-grid-editors.tsx`、`sql-editor.tsx` 新增右侧信息检查器、交互式命令行 Console（`F6` / `Ctrl+Shift+K`）、SQL 剖析写/DDL 拦截（`DB_PROFILE_WRITE_FORBIDDEN`）与静态 SQL Linter、数据网格高级编辑器与 8 层嵌套筛选组护栏；修复 SQLite 物理还原前会话释放与 `.xlsx` 超 32,767 字符截断显式告警（`succeeded_with_warning`）。
+2. **Wave R2：对象全生命周期设计器、可视化查询画布与 NoSQL 全特性**
+   - 在 `backend/internal/dbms/driver/`（`ddl_r2.go`、`introspect_r2.go`、`maintain_deps.go`、`postgres.go`）、`routine.go` 与 `designer.tsx`、`routine-runner-modal.tsx`、`query-builder.tsx` 补齐可视化表设计器与 MySQL/PostgreSQL/Oracle 分区 DDL 智能规整（零双重包裹）、函数/存储过程/触发器/视图/物化视图/依赖分析与表维护、可视化 Query Builder 以及 PostgreSQL 分区表自动补全索引。
+   - 在 `backend/internal/dbms/driver/`（`mongo_r2.go`、`redis_r2.go`、`redis.go`）与 `mongo-pane.tsx`、`redis-pane.tsx` 完善 MongoDB 与 Redis 全特性：支持 Redis `Bitmap`/`HLL`/`Geo` 原生类型视图切换与 `MapRedisScanType` 映射、`BGSAVE`/`BGREWRITEAOF` 二次确认与只读模式禁用，以及跨实例同步覆盖确认。
+3. **Wave R3：14 格式高速导入导出、双向行级同步、受管备份与数据库文档生成**
+   - 在 `backend/internal/dbms/ioengine/`（`formats_r3.go`、`inspect.go`、`reader.go`、`writer.go`）、`jobs/`（`bulk_writer.go`、`exec_import.go`、`exec_export.go`、`exec_nosql_io.go`）与 `import-export-wizard.tsx` 扩展至 14 格式流式导入导出，支持多工作表独立 `createTable` 策略与多表导出单 `.sql` 全写模式原子写入。
+   - 在 `backend/internal/dbms/jobs/`（`exec_transfer.go`、`exec_data_sync.go`、`exec_schema_sync.go`、`backup_prune.go`、`exec_backup.go`）、`syncengine/`、`docgen/` 与 `sync-transfer.tsx`、`doc-generator-modal.tsx` 补齐跨库数据传输（含 Redis → Redis 跨 DB 多键/通配符传输、`toSqlFile` 外键禁用/恢复语句配对）、双向结构与行级数据同步（逐行白名单优先于表级开关、反向 Diff 字段高亮）、受管备份防同秒碰撞（毫秒 + 8 位随机十六进制）与 `db.backup.prune` 留存策略，以及 HTML/Markdown/DOCX/XLSX 数据库文档生成器。
+4. **Wave R4：ER 建模完全体、BI 多页仪表板、监控告警、列级权限、安全锁屏与独立多窗口**
+   - 在 `backend/internal/dbms/modeler/`（`convert.go`、`validate.go`、`types.go`）、`bi/`（`pushdown.go`、`calc.go`、`query.go`、`service.go`）与 `modeler.tsx`、`bi-dashboard.tsx` 补齐 ER 建模概念→逻辑→物理转换、模型验证器、图层分组框、8 模式多选对齐/分布、5 种形状与列级连线，以及 BI 多页仪表板（支持 52,000 行 SQL 下推聚合、计算字段含 `nullif(a, b)` 与利润率模板、17 种图表与透视汇总）。
+   - 在 `backend/internal/dbms/monitor/`（`alerts.go`、`slow_queries.go`、`variables_set.go`）、`admin/clone.go`、`workspace/navicat11.go`、`security_lock.go`、`state/db_r4_store.go` 与 `monitor.tsx`、`user-admin.tsx`、`workspace-sync.tsx`、`security-lock-modal.tsx`、`shortcuts.ts`、`App.tsx` 补齐服务器监控多实例对比/慢查询/在线变量/告警规则 `desktopNotify` 桌面通知、列级权限矩阵与克隆用户、Navicat 11 Blowfish & 12+ AES `.ncx` 导入导出、全窗口壳层主密码锁屏重启恢复与全应用闲置锁定、自定义快捷键录制，以及独立多窗口标签分离（含 Preload 早期 `'window.detachedInit'` 有界缓冲与冷启动 DDL 自动拉取）。
+5. **跨进程协议契约扩展、安全边界加固与全量验收记录**
+   - 同步更新 `packages/protocol/index.ts`、`testdata/protocol.jsonl`（181 行夹具）、`tests/protocol.test.mjs`、`backend/internal/rpc/rpc_test.go` 与 Electron 主进程边界校验/文件授权/原生菜单/独立窗口生命周期（`apps/desktop/src/main/`、`preload/index.ts`），扩展至 231 项 `coreMethods`（含 167 项 `db.*`、4 项 `security.*`）、17 项 `desktopMethods` 与 30 项 `eventTopics`，全程零新增 npm/Go 外部依赖。
+   - 在 `docs/VERIFICATION.md` 补充 Wave R1 → Wave R4 四波次全量验收实测数据、Windows `CGO_ENABLED=0` 交叉编译核心体积与未测边界说明。
+6. **同步升级版本号至 `0.1.20`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 版本号为 `0.1.20`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.19（2026-12-16）
 
 ### 变更内容：「数据库」工作台 Phase 5 收官：开放协同工作区、16 引擎扩展、Elasticsearch 轻量化工作台与 PostgreSQL/MongoDB 远端部署补齐

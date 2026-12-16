@@ -10,6 +10,7 @@ import (
 	"remoteinstaller.local/core/internal/dbms/admin"
 	"remoteinstaller.local/core/internal/dbms/automation"
 	"remoteinstaller.local/core/internal/dbms/bi"
+	"remoteinstaller.local/core/internal/dbms/docgen"
 	"remoteinstaller.local/core/internal/dbms/driver"
 	"remoteinstaller.local/core/internal/dbms/es"
 	"remoteinstaller.local/core/internal/dbms/jobs"
@@ -58,6 +59,7 @@ type Service struct {
 	automation    *automation.Service
 	es            *es.Service
 	workspace     *workspace.Service
+	docgen        *docgen.Service
 
 	lifeCtx context.Context
 	lifeEnd context.CancelFunc
@@ -69,6 +71,9 @@ type Service struct {
 
 	compMu    sync.Mutex
 	compCache map[completionCacheKey]completionCacheEntry
+
+	consoleMu     sync.Mutex
+	consoleTiming map[string]bool
 
 	sftpOpener func(ctx context.Context, host state.Host) (remoteSFTPFS, error)
 }
@@ -103,6 +108,7 @@ func New(store *state.Store, rem *remote.Service, dataDir string, emit rpc.Emit)
 		probes:        make(map[string]testedProbe),
 		sshChallenges: make(map[sshChallengeKey]pendingSSHChallenge),
 		compCache:     make(map[completionCacheKey]completionCacheEntry),
+		consoleTiming: make(map[string]bool),
 	}
 	s.syncEngine = syncengine.New(store, s.resolveSavedConfig, emitter)
 	s.monitor = monitor.New(store, s.resolveSavedConfig, emitter)
@@ -111,6 +117,10 @@ func New(store *state.Store, rem *remote.Service, dataDir string, emit rpc.Emit)
 	s.jobs = jobs.NewManager(store, s.resolveSavedConfig, emitter)
 	s.jobs.SetDataDir(dataDir)
 	s.jobs.SetPlanRegistry(s.syncEngine.Plans())
+	s.jobs.SetConnectionCloser(func(connID string) {
+		s.sessions.CloseByConnection(connID)
+		s.invalidateCompletion(connID)
+	})
 	if rem != nil {
 		s.jobs.SetSSHDialer(rem)
 	}
@@ -119,12 +129,18 @@ func New(store *state.Store, rem *remote.Service, dataDir string, emit rpc.Emit)
 	s.automation = automation.New(store, s.resolveSavedConfig, s.jobs, emitter, sshDialer)
 	s.es = es.New(s.resolveSavedConfig)
 	s.workspace = workspace.New(store, dataDir)
+	s.docgen = docgen.New(s.resolveSavedConfig)
 	return s, nil
 }
 
 // Automation returns the Phase 4 automation service (useful for injecting test mocks).
 func (s *Service) Automation() *automation.Service {
 	return s.automation
+}
+
+// Monitor returns the Phase 3/Wave R4 monitor service (useful for testing alert evaluation).
+func (s *Service) Monitor() *monitor.Service {
+	return s.monitor
 }
 
 // Close gracefully terminates cron scheduler & automation runs, running queries,
@@ -158,10 +174,16 @@ func (s *Service) Close() {
 	clear(s.probes)
 	clear(s.sshChallenges)
 	s.probeMu.Unlock()
+	s.consoleMu.Lock()
+	clear(s.consoleTiming)
+	s.consoleMu.Unlock()
 }
 
-// Handle dispatches all 129 Phase-1/2/3/4 db.* RPC methods defined in packages/protocol/index.ts.
+// Handle dispatches all 167 db.* RPC methods defined in packages/protocol/index.ts.
 func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	if s.store != nil && s.store.IsAppLocked() {
+		return nil, ErrAppLocked()
+	}
 	switch {
 	// --- db.group.* ---
 	case method == "db.group.list":
@@ -276,6 +298,20 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		}
 		return s.discoverHost(ctx, p.HostID, p.IncludeDocker)
 
+	case method == "db.connection.presets":
+		var empty struct{}
+		if err := rpc.Decode(raw, &empty); err != nil {
+			return nil, err
+		}
+		return ConnectionPresetsResult{Presets: BuiltinCloudPresets()}, nil
+
+	// --- db.console.* & db.routine.* ---
+	case method == "db.console.exec":
+		return s.execConsole(ctx, raw)
+
+	case method == "db.routine.execute":
+		return s.executeRoutine(ctx, raw)
+
 	// --- db.session.* ---
 	case strings.HasPrefix(method, "db.session."):
 		return s.handleSession(ctx, method, raw)
@@ -368,6 +404,14 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 	case method == "db.driver.catalog":
 		return s.handleDriverCatalog(raw)
 
+	// --- db.doc.generate ---
+	case method == "db.doc.generate":
+		var p docgen.GenerateParams
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.docgen.Generate(ctx, p)
+
 	default:
 		return nil, rpc.Error("UNKNOWN_METHOD", "不受支持的数据库操作")
 	}
@@ -408,6 +452,7 @@ func (s *Service) handleSession(ctx context.Context, method string, raw json.Raw
 		if err := rpc.Decode(raw, &p); err != nil {
 			return nil, err
 		}
+		s.setConsoleTiming(p.SessionID, false)
 		rolledBack, err := s.sessions.CloseSession(p.SessionID, p.ForceRollback, "")
 		if err != nil {
 			return nil, err
@@ -612,6 +657,29 @@ func (s *Service) handleQuery(ctx context.Context, method string, raw json.RawMe
 			return nil, rpc.Error("DB_READ_ONLY", "只读模式下禁止对写入语句运行 EXPLAIN ANALYZE")
 		}
 		return sess.Conn.Explain(ctx, stmts[0].Text, p.Analyze, p.Format)
+
+	case "db.query.profile":
+		return s.profileQuery(ctx, raw)
+
+	case "db.query.lint":
+		var p struct {
+			Engine       string `json:"engine"`
+			SQL          string `json:"sql"`
+			Database     string `json:"database"`
+			ConnectionID string `json:"connectionId"`
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		engine := strings.TrimSpace(p.Engine)
+		if engine == "" && p.ConnectionID != "" {
+			if c, err := s.store.GetDbConnection(ctx, p.ConnectionID); err == nil {
+				engine = c.Engine
+			}
+		}
+		return map[string]any{
+			"diagnostics": sqlutil.Lint(engine, p.SQL),
+		}, nil
 
 	case "db.query.history.list":
 		var p struct {

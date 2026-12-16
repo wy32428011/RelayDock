@@ -187,25 +187,49 @@ func (s *Service) GetDashboard(ctx context.Context, id string) (Dashboard, error
 	return dashboardFromState(row), nil
 }
 
-// SaveDashboard creates or updates a BI dashboard (ensuring layout is a valid DbBiDashboardLayout object).
+// SaveDashboard creates or updates a BI dashboard (ensuring layout is a valid DbBiDashboardLayout object
+// and preserving multi-page workbooks losslessly).
 func (s *Service) SaveDashboard(ctx context.Context, draft DashboardDraft) (Dashboard, error) {
+	pages := normalizeDashboardPages(draft.Pages)
+
 	layout := DashboardLayout{Items: []LayoutItem{}}
 	if draft.Layout != nil {
 		layout = *draft.Layout
 		if layout.Items == nil {
 			layout.Items = []LayoutItem{}
 		}
+	} else if len(pages) > 0 {
+		layout = pages[0].Layout
+		if layout.Items == nil {
+			layout.Items = []LayoutItem{}
+		}
 	}
+
 	charts := draft.Charts
 	if charts == nil {
-		charts = []ChartConfig{}
+		if len(pages) > 0 {
+			charts = pages[0].Charts
+		} else {
+			charts = []ChartConfig{}
+		}
 	}
 	filters := draft.Filters
 	if filters == nil {
-		filters = []Filter{}
+		if len(pages) > 0 && pages[0].Filters != nil {
+			filters = pages[0].Filters
+		} else {
+			filters = []Filter{}
+		}
 	}
 
-	layoutBytes, err := json.Marshal(layout)
+	storedLayout := storedDashboardLayout{
+		Columns:   layout.Columns,
+		RowHeight: layout.RowHeight,
+		Items:     layout.Items,
+		Pages:     pages,
+	}
+
+	layoutBytes, err := json.Marshal(storedLayout)
 	if err != nil {
 		return Dashboard{}, rpc.Error("BAD_PARAMS", "无法序列化 BI 仪表板 layout")
 	}

@@ -237,10 +237,51 @@ func (m *Manager) executeDumpSQL(ctx context.Context, rj *runningJob, job state.
 	_ = tmp.Chmod(0600)
 
 	includeData := true
+	var includeViews *bool
+	includeRoutines := false
+	includeTriggers := false
+	includeEvents := false
+	includeSequences := false
+	if spec.BackupOptions != nil {
+		if spec.BackupOptions.IncludeData != nil {
+			includeData = *spec.BackupOptions.IncludeData
+		}
+		includeViews = spec.BackupOptions.IncludeViews
+		includeRoutines = spec.BackupOptions.IncludeRoutines
+		includeTriggers = spec.BackupOptions.IncludeTriggers
+		includeEvents = spec.BackupOptions.IncludeEvents
+		includeSequences = spec.BackupOptions.IncludeSequences
+	}
 	if spec.Options != nil {
 		if rawVal, ok := spec.Options["includeData"]; ok {
 			if b, ok := rawVal.(bool); ok {
 				includeData = b
+			}
+		}
+		if rawVal, ok := spec.Options["includeViews"]; ok {
+			if b, ok := rawVal.(bool); ok {
+				v := b
+				includeViews = &v
+			}
+		}
+		if rawVal, ok := spec.Options["includeRoutines"]; ok {
+			if b, ok := rawVal.(bool); ok {
+				includeRoutines = b
+			}
+		}
+		if rawVal, ok := spec.Options["includeTriggers"]; ok {
+			if b, ok := rawVal.(bool); ok {
+				includeTriggers = b
+			}
+		}
+		if rawVal, ok := spec.Options["includeEvents"]; ok {
+			if b, ok := rawVal.(bool); ok {
+				includeEvents = b
+			}
+		}
+		if rawVal, ok := spec.Options["includeSequences"]; ok {
+			if b, ok := rawVal.(bool); ok {
+				includeSequences = b
 			}
 		}
 	}
@@ -248,7 +289,7 @@ func (m *Manager) executeDumpSQL(ctx context.Context, rj *runningJob, job state.
 	dumpStageMsg := "正在流式导出表结构与数据..."
 	dumpModeLabel := "结构与数据"
 	if !includeData {
-		dumpStageMsg = "正在导出表与视图 DDL 结构（不含数据）..."
+		dumpStageMsg = "正在导出表与对象 DDL 结构（不含数据）..."
 		dumpModeLabel = "仅 DDL 结构"
 	}
 	if _, ok := m.transition(job.ID, state.DbJobStateRunning, "dumping", dumpStageMsg, 10); !ok {
@@ -263,7 +304,14 @@ func (m *Manager) executeDumpSQL(ctx context.Context, rj *runningJob, job state.
 
 	var lastProgress = time.Now()
 	var totalBytes int64
-	tablesCount, totalRows, dumpErr := driver.DumpSQLWithOptions(ctx, conn, spec.DatabaseName, spec.SchemaName, spec.Objects, driver.DumpOptions{IncludeData: includeData}, mw, func(table string, rows int64, bytesWritten int64) {
+	tablesCount, totalRows, dumpErr := driver.DumpSQLWithOptions(ctx, conn, spec.DatabaseName, spec.SchemaName, spec.Objects, driver.DumpOptions{
+		IncludeData:      includeData,
+		IncludeViews:     includeViews,
+		IncludeRoutines:  includeRoutines,
+		IncludeTriggers:  includeTriggers,
+		IncludeEvents:    includeEvents,
+		IncludeSequences: includeSequences,
+	}, mw, func(table string, rows int64, bytesWritten int64) {
 		totalBytes = bytesWritten
 		if time.Since(lastProgress) >= 250*time.Millisecond {
 			lastProgress = time.Now()

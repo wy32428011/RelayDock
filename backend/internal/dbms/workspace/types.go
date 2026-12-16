@@ -168,6 +168,21 @@ type ImportNcxApplyResult struct {
 	Warnings        []string `json:"warnings"`
 }
 
+// ExportNcxParams mirrors DbWorkspaceExportNcxParams in packages/protocol/index.ts.
+type ExportNcxParams struct {
+	OutputToken               string   `json:"outputToken"`
+	ConnectionIDs             []string `json:"connectionIds,omitempty"`
+	IncludeEncryptedPasswords bool     `json:"includeEncryptedPasswords,omitempty"`
+	NavicatVersion            string   `json:"navicatVersion,omitempty"` // "12" | "11"
+}
+
+// ExportNcxResult mirrors DbWorkspaceExportNcxResult in packages/protocol/index.ts.
+type ExportNcxResult struct {
+	ExportedCount int      `json:"exportedCount"`
+	BytesWritten  int64    `json:"bytesWritten"`
+	Warnings      []string `json:"warnings,omitempty"`
+}
+
 // SyncConfigDraft mirrors DbWorkspaceSyncConfigDraft.
 // Local Git directory selection is strictly accepted via top-level DirToken (translated by Electron FileGrants).
 type SyncConfigDraft struct {

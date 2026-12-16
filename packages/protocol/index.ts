@@ -552,6 +552,9 @@ export interface DbTlsDraft {
   clearKeyPassphrase?: boolean;
 }
 
+export const dbHttpTunnelScriptTypes = ['php', 'asp', 'jsp', 'generic'] as const;
+export type DbHttpTunnelScriptType = typeof dbHttpTunnelScriptTypes[number];
+
 export interface DbHttpTunnelConfig {
   url: string;
   authMode?: 'none' | 'basic' | 'bearer' | 'shared_secret';
@@ -559,6 +562,9 @@ export interface DbHttpTunnelConfig {
   authSet?: boolean;
   allowInsecureHttp?: boolean;
   headers?: Record<string, string>;
+  scriptType?: DbHttpTunnelScriptType;
+  encoding?: string;
+  useBase64?: boolean;
 }
 export interface DbHttpTunnelDraft {
   url: string;
@@ -568,6 +574,28 @@ export interface DbHttpTunnelDraft {
   allowInsecureHttp?: boolean;
   headers?: Record<string, string>;
   clearSecret?: boolean;
+  scriptType?: DbHttpTunnelScriptType;
+  encoding?: string;
+  useBase64?: boolean;
+}
+
+export const dbConnectionProxySchemes = ['http', 'https', 'socks5', 'socks5h'] as const;
+export type DbConnectionProxyScheme = typeof dbConnectionProxySchemes[number];
+
+export interface DbConnectionProxyConfig {
+  enabled: boolean;
+  scheme: DbConnectionProxyScheme;
+  host: string;
+  port: number;
+  username?: string;
+  hasPassword?: boolean;
+}
+export interface DbConnectionProxyDraft {
+  enabled: boolean;
+  scheme: DbConnectionProxyScheme;
+  host: string;
+  port: number;
+  username?: string;
 }
 
 export interface DbConnectionCapabilities {
@@ -617,7 +645,10 @@ export interface DbConnection {
   tlsMode: DbTlsMode;
   tls?: DbTlsConfig;
   httpTunnel?: DbHttpTunnelConfig;
+  proxy?: DbConnectionProxyConfig;
   options?: DbEngineOptions;
+  hideSystemDatabases?: boolean;
+  cloudPreset?: string;
   sourceHostId?: string;
   sourceAppId?: string;
   sortOrder: number;
@@ -653,10 +684,29 @@ export interface DbConnectionDraft {
   tlsMode?: DbTlsMode;
   tls?: DbTlsDraft;
   httpTunnel?: DbHttpTunnelDraft;
+  proxy?: DbConnectionProxyDraft;
   options?: DbEngineOptions;
+  hideSystemDatabases?: boolean;
+  cloudPreset?: string;
   sourceHostId?: string;
   sourceAppId?: string;
   sortOrder?: number;
+}
+
+export interface DbConnectionProbeParams {
+  connection?: DbConnectionDraft;
+  connectionId?: string;
+  acceptSshFingerprint?: string;
+  replaceSshFingerprint?: boolean;
+  proxyPassword?: string;
+  clearProxyPassword?: boolean;
+}
+
+export interface DbConnectionSaveParams {
+  probeId?: string;
+  connection?: DbConnectionDraft;
+  proxyPassword?: string;
+  clearProxyPassword?: boolean;
 }
 
 export type DbConnectionProbeResult =
@@ -718,6 +768,22 @@ export interface DbDiscoverHostResult {
   warnings?: string[];
 }
 
+export interface DbCloudPreset {
+  id: string;
+  provider: string;
+  label: string;
+  engine: DbEngine;
+  defaultPort: number;
+  tlsMode: DbTlsMode;
+  defaultUsername?: string;
+  description: string;
+  options?: DbEngineOptions;
+}
+
+export interface DbConnectionPresetsResult {
+  presets: DbCloudPreset[];
+}
+
 export type DbSessionState = 'connected' | 'busy' | 'reconnecting' | 'disconnected' | 'closed';
 export interface DbSessionSummary {
   sessionId: string;
@@ -750,21 +816,26 @@ export interface DbSessionStateEventData {
   reason?: string;
 }
 
-export type DbObjectKind =
-  | 'database'
-  | 'schema'
-  | 'table'
-  | 'view'
-  | 'materialized_view'
-  | 'function'
-  | 'procedure'
-  | 'trigger'
-  | 'event'
-  | 'sequence'
-  | 'index'
-  | 'collection'
-  | 'redis_db'
-  | 'redis_key';
+export const dbObjectKinds = [
+  'database',
+  'schema',
+  'table',
+  'view',
+  'materialized_view',
+  'function',
+  'procedure',
+  'trigger',
+  'event',
+  'sequence',
+  'index',
+  'collection',
+  'redis_db',
+  'redis_key',
+  'package',
+  'synonym',
+  'tablespace',
+] as const;
+export type DbObjectKind = typeof dbObjectKinds[number];
 
 export interface DbObjectRef {
   connectionId?: string;
@@ -922,7 +993,21 @@ export interface DbSequenceDef {
   cycle?: boolean;
   ownedBy?: string;
   restartWith?: number;
+  currentValue?: number;
+  isCalled?: boolean;
   comment?: string;
+}
+
+export interface DbPartitionDef {
+  name: string;
+  method?: string;
+  expression?: string;
+  values?: string;
+  tablespace?: string;
+  comment?: string;
+  subpartitions?: DbPartitionDef[];
+  rowCountEstimate?: number;
+  dataBytes?: number;
 }
 
 export interface DbTableInspect {
@@ -938,6 +1023,18 @@ export interface DbTableInspect {
   dataBytes?: number;
   indexBytes?: number;
   autoIncrement?: number;
+  rowFormat?: string;
+  tablespace?: string;
+  compression?: string;
+  fillfactor?: number;
+  unlogged?: boolean;
+  withoutRowId?: boolean;
+  strict?: boolean;
+  partitionStrategy?: string;
+  partitionExpression?: string;
+  subpartitionStrategy?: string;
+  subpartitionExpression?: string;
+  partitions?: DbPartitionDef[];
   columns: DbColumnDef[];
   primaryKey: string[];
   indexes: DbIndexDef[];
@@ -962,6 +1059,7 @@ export const dbDdlActions = [
   'alter_view',
   'create_materialized_view',
   'alter_materialized_view',
+  'refresh_materialized_view',
   'create_index',
   'drop_index',
   'create_foreign_key',
@@ -971,14 +1069,21 @@ export const dbDdlActions = [
   'create_trigger',
   'alter_trigger',
   'drop_trigger',
+  'toggle_trigger',
   'create_function',
   'alter_function',
   'create_procedure',
   'alter_procedure',
   'create_event',
   'alter_event',
+  'toggle_event',
   'create_sequence',
   'alter_sequence',
+  'set_sequence_value',
+  'create_package',
+  'alter_package',
+  'create_synonym',
+  'create_tablespace',
   'raw_ddl',
 ] as const;
 export type DbDdlAction = typeof dbDdlActions[number];
@@ -1008,6 +1113,27 @@ export interface DbDdlChangeSpec {
   comment?: string;
   storageEngine?: string;
   autoIncrement?: number;
+  rowFormat?: string;
+  tablespace?: string;
+  compression?: string;
+  fillfactor?: number;
+  unlogged?: boolean;
+  withoutRowId?: boolean;
+  strict?: boolean;
+  partitionStrategy?: string;
+  partitionExpression?: string;
+  subpartitionStrategy?: string;
+  subpartitionExpression?: string;
+  partitions?: DbPartitionDef[];
+  concurrently?: boolean;
+  withData?: boolean;
+  enabled?: boolean;
+  sequenceValue?: number;
+  sequenceIsCalled?: boolean;
+  packageSpec?: string;
+  packageBody?: string;
+  synonymTarget?: string;
+  isPublic?: boolean;
   index?: DbIndexDef;
   foreignKey?: DbForeignKeyDef;
   checkConstraint?: DbCheckConstraintDef;
@@ -1035,6 +1161,12 @@ export const dbMaintainActions = [
   'reindex',
   'check',
   'repair',
+  'refresh_mview',
+  'refresh_mview_concurrent',
+  'enable_trigger',
+  'disable_trigger',
+  'enable_event',
+  'disable_event',
 ] as const;
 export type DbMaintainAction = typeof dbMaintainActions[number];
 
@@ -1211,6 +1343,15 @@ export interface DbExplainNode {
   actualRows?: number;
   cost?: number;
   actualTimeMs?: number;
+  loops?: number;
+  sharedHitBlocks?: number;
+  sharedReadBlocks?: number;
+  sharedDirtiedBlocks?: number;
+  sharedWrittenBlocks?: number;
+  tempReadBlocks?: number;
+  tempWrittenBlocks?: number;
+  filter?: string;
+  rowsRemovedByFilter?: number;
   fullTableScan?: boolean;
   extra?: string;
   children?: DbExplainNode[];
@@ -1223,6 +1364,113 @@ export interface DbQueryExplainResult {
   columns?: DbQueryColumn[];
   rows?: DbCellValue[][];
   planNodes?: DbExplainNode[];
+  warnings?: string[];
+}
+
+export interface DbQueryProfileStage {
+  status: string;
+  durationSec: number;
+  cpuUserSec?: number;
+  cpuSystemSec?: number;
+  contextVoluntary?: number;
+  contextInvoluntary?: number;
+  blockOpsIn?: number;
+  blockOpsOut?: number;
+  sourceFunction?: string;
+}
+
+export interface DbQueryProfileParams {
+  sessionId: string;
+  sql: string;
+  analyze?: boolean;
+}
+
+export interface DbQueryProfileResult {
+  engine: DbEngine;
+  elapsedMs: number;
+  planningTimeMs?: number;
+  executionTimeMs?: number;
+  stages: DbQueryProfileStage[];
+  statusDelta: Record<string, number>;
+  explainNodes?: DbExplainNode[];
+  rawText?: string;
+}
+
+export const dbSqlDiagnosticSeverities = ['error', 'warning', 'info'] as const;
+export type DbSqlDiagnosticSeverity = typeof dbSqlDiagnosticSeverities[number];
+
+export interface DbSqlDiagnostic {
+  severity: DbSqlDiagnosticSeverity;
+  code: string;
+  message: string;
+  suggestion?: string;
+  startLine: number;
+  startCol: number;
+  endLine: number;
+  endCol: number;
+}
+
+export interface DbQueryLintParams {
+  engine: DbEngine;
+  sql: string;
+  database?: string;
+  connectionId?: string;
+}
+
+export interface DbQueryLintResult {
+  diagnostics: DbSqlDiagnostic[];
+}
+
+export interface DbConsoleExecParams {
+  sessionId: string;
+  input: string;
+  confirmed?: boolean;
+}
+
+export interface DbConsoleExecResult {
+  outputLines: string[];
+  columns?: DbQueryColumn[];
+  rows?: unknown[][];
+  affectedRows?: number;
+  elapsedMs: number;
+  currentDatabase?: string;
+  isMetaCommand?: boolean;
+  promptLabel?: string;
+}
+
+export interface DbRoutineExecuteArg {
+  name: string;
+  mode?: 'IN' | 'OUT' | 'INOUT';
+  type?: string;
+  value?: DbCellValue;
+  isNull?: boolean;
+}
+
+export interface DbRoutineExecuteParams {
+  sessionId: string;
+  database?: string;
+  schema?: string;
+  kind: 'function' | 'procedure';
+  name: string;
+  args?: DbRoutineExecuteArg[];
+  confirmed?: boolean;
+}
+
+export interface DbRoutineResultSet {
+  columns: DbQueryColumn[];
+  rows: DbCellValue[][];
+  truncated?: boolean;
+}
+
+export interface DbRoutineExecuteResult {
+  kind: 'function' | 'procedure';
+  name: string;
+  returnValue?: DbCellValue;
+  outParams: Record<string, DbCellValue>;
+  resultSets: DbRoutineResultSet[];
+  affectedRows?: number;
+  elapsedMs: number;
+  executedSql: string;
   warnings?: string[];
 }
 
@@ -1329,6 +1577,10 @@ export interface DbDataFilter {
   values?: DbCellValue[];
   logic?: 'AND' | 'OR';
 }
+export interface DbDataFilterGroup {
+  logic: 'AND' | 'OR';
+  conditions: Array<DbDataFilter | DbDataFilterGroup>;
+}
 export interface DbDataSort {
   column: string;
   direction: 'asc' | 'desc';
@@ -1340,6 +1592,7 @@ export interface DbDataBrowseParams {
   table: string;
   columns?: string[];
   filters?: DbDataFilter[];
+  filterGroup?: DbDataFilterGroup;
   whereSql?: string;
   sorts?: DbDataSort[];
   limit?: number;
@@ -1383,6 +1636,7 @@ export interface DbDataChange {
   original?: Record<string, DbCellValue>;
   values?: Record<string, DbCellValue>;
   blobTokens?: Record<string, string>;
+  hexUpdates?: Record<string, string>;
 }
 export interface DbDataApplyChangesParams {
   sessionId: string;
@@ -1404,7 +1658,10 @@ export interface DbDataApplyChangesResult {
   warnings?: string[];
 }
 
-export type DbRedisKeyType = 'string' | 'hash' | 'list' | 'set' | 'zset' | 'stream' | 'json' | 'none' | 'unknown';
+export const dbRedisKeyTypes = [
+  'string', 'hash', 'list', 'set', 'zset', 'stream', 'json', 'bitmap', 'hll', 'geo', 'none', 'unknown',
+] as const;
+export type DbRedisKeyType = typeof dbRedisKeyTypes[number];
 export interface DbRedisKeySummary {
   key: string;
   type: DbRedisKeyType;
@@ -1415,6 +1672,8 @@ export interface DbRedisKeySummary {
 export interface DbRedisHashEntry { field: string; value: string }
 export interface DbRedisZSetMember { member: string; score: number }
 export interface DbRedisStreamEntry { id: string; fields: Record<string, string> }
+export interface DbRedisBitSample { offset: number; bit: 0 | 1 }
+export interface DbRedisGeoMember { member: string; longitude: number; latitude: number; geohash?: string }
 export interface DbRedisKeyValue {
   key: string;
   db: number;
@@ -1432,26 +1691,39 @@ export interface DbRedisKeyValue {
   zsetMembers?: DbRedisZSetMember[];
   streamEntries?: DbRedisStreamEntry[];
   jsonValue?: string;
+  bitCount?: number;
+  bitLength?: number;
+  bitSamples?: DbRedisBitSample[];
+  hllCount?: number;
+  geoMembers?: DbRedisGeoMember[];
   cursor?: string;
   hasMore?: boolean;
 }
-export type DbRedisMutateAction =
-  | 'set_string'
-  | 'rename'
-  | 'delete'
-  | 'expire'
-  | 'persist'
-  | 'hash_set'
-  | 'hash_del'
-  | 'list_push'
-  | 'list_set'
-  | 'list_rem'
-  | 'set_add'
-  | 'set_rem'
-  | 'zset_add'
-  | 'zset_rem'
-  | 'stream_add'
-  | 'stream_del';
+export const dbRedisMutateActions = [
+  'set_string',
+  'rename',
+  'delete',
+  'expire',
+  'persist',
+  'hash_set',
+  'hash_del',
+  'list_push',
+  'list_set',
+  'list_rem',
+  'set_add',
+  'set_rem',
+  'zset_add',
+  'zset_rem',
+  'stream_add',
+  'stream_del',
+  'bit_set',
+  'hll_add',
+  'geo_add',
+  'geo_rem',
+  'json_set',
+  'json_del',
+] as const;
+export type DbRedisMutateAction = typeof dbRedisMutateActions[number];
 export interface DbRedisMutateParams {
   sessionId: string;
   db?: number;
@@ -1466,6 +1738,12 @@ export interface DbRedisMutateParams {
   direction?: 'left' | 'right';
   streamId?: string;
   fields?: Record<string, string>;
+  bitOffset?: number;
+  bitValue?: 0 | 1;
+  members?: string[];
+  longitude?: number;
+  latitude?: number;
+  jsonPath?: string;
   confirmed?: boolean;
 }
 export interface DbRedisExecResult {
@@ -1506,6 +1784,84 @@ export interface DbRedisPubSubMessageEventData {
   pattern?: string;
   payload: string;
   receivedAt: string;
+}
+export interface DbRedisMemoryAnalyzeParams {
+  sessionId: string;
+  db?: number;
+  pattern?: string;
+  maxKeys?: number;
+  topN?: number;
+}
+export interface DbRedisMemoryPrefixStat {
+  prefix: string;
+  keyCount: number;
+  totalBytes: number;
+}
+export interface DbRedisMemoryAnalyzeResult {
+  scannedKeys: number;
+  totalBytes: number;
+  byType: Record<string, { count: number; bytes: number }>;
+  byPrefix: DbRedisMemoryPrefixStat[];
+  topKeys: DbRedisKeySummary[];
+  elapsedMs: number;
+}
+export const dbRedisSnapshotActions = ['bgsave', 'bgrewriteaof', 'export_resp', 'import_resp'] as const;
+export type DbRedisSnapshotAction = typeof dbRedisSnapshotActions[number];
+export interface DbRedisSnapshotParams {
+  sessionId: string;
+  db?: number;
+  action: DbRedisSnapshotAction;
+  pattern?: string;
+  outputToken?: string;
+  fileToken?: string;
+  replaceExisting?: boolean;
+  confirmed?: boolean;
+}
+export interface DbRedisSnapshotResult {
+  action: DbRedisSnapshotAction;
+  summary: string;
+  keyCount?: number;
+  bytesProcessed?: number;
+  elapsedMs: number;
+}
+export const dbRedisKeySyncActions = ['diff', 'transfer'] as const;
+export type DbRedisKeySyncAction = typeof dbRedisKeySyncActions[number];
+export const dbRedisKeyDiffStatuses = ['only_source', 'only_target', 'different', 'same'] as const;
+export type DbRedisKeyDiffStatus = typeof dbRedisKeyDiffStatuses[number];
+export interface DbRedisKeySyncParams {
+  sourceConnectionId: string;
+  sourceDb?: number;
+  targetConnectionId: string;
+  targetDb?: number;
+  action: DbRedisKeySyncAction;
+  pattern?: string;
+  keys?: string[];
+  replaceExisting?: boolean;
+  preserveTtl?: boolean;
+  maxKeys?: number;
+  confirmed?: boolean;
+}
+export interface DbRedisKeyDiffItem {
+  key: string;
+  status: DbRedisKeyDiffStatus;
+  sourceType?: DbRedisKeyType;
+  targetType?: DbRedisKeyType;
+  sourceTtl?: number;
+  targetTtl?: number;
+}
+export interface DbRedisKeySyncStats {
+  onlySource: number;
+  onlyTarget: number;
+  different: number;
+  same: number;
+}
+export interface DbRedisKeySyncResult {
+  action: DbRedisKeySyncAction;
+  items: DbRedisKeyDiffItem[];
+  transferred?: number;
+  skipped?: number;
+  stats: DbRedisKeySyncStats;
+  elapsedMs: number;
 }
 
 export interface DbMongoFindParams {
@@ -1644,6 +2000,123 @@ export interface DbMongoGridFsDeleteParams {
   fileId: string;
   confirmed?: boolean;
 }
+export const dbMongoCollectionKinds = ['standard', 'capped', 'timeseries', 'view'] as const;
+export type DbMongoCollectionKind = typeof dbMongoCollectionKinds[number];
+export const dbMongoTimeSeriesGranularities = ['seconds', 'minutes', 'hours'] as const;
+export type DbMongoTimeSeriesGranularity = typeof dbMongoTimeSeriesGranularities[number];
+export interface DbMongoCreateCollectionParams {
+  sessionId: string;
+  database: string;
+  name: string;
+  kind?: DbMongoCollectionKind;
+  cappedSizeBytes?: number;
+  cappedMaxDocs?: number;
+  timeField?: string;
+  metaField?: string;
+  granularity?: DbMongoTimeSeriesGranularity;
+  expireAfterSeconds?: number;
+  viewOn?: string;
+  pipelineJson?: string;
+  validatorJson?: string;
+  validationLevel?: DbMongoValidationLevel;
+  validationAction?: DbMongoValidationAction;
+}
+export interface DbMongoCreateCollectionResult {
+  ok: boolean;
+  name: string;
+  kind: DbMongoCollectionKind;
+  elapsedMs: number;
+}
+export interface DbMongoDiffParams {
+  sourceConnectionId: string;
+  sourceDatabase: string;
+  sourceCollection: string;
+  targetConnectionId: string;
+  targetDatabase: string;
+  targetCollection: string;
+  compareIndexes?: boolean;
+  compareValidation?: boolean;
+  compareDocuments?: boolean;
+  maxDocs?: number;
+}
+export interface DbMongoDocDiffItem {
+  id: string;
+  status: 'insert' | 'update' | 'delete';
+  sourceJson?: string;
+  targetJson?: string;
+  changedFields?: string[];
+}
+export interface DbMongoValidationDiff {
+  different: boolean;
+  source?: DbMongoValidationResult;
+  target?: DbMongoValidationResult;
+}
+export interface DbMongoDocDiffStats {
+  inserted: number;
+  updated: number;
+  deleted: number;
+  identical: number;
+  scannedSource: number;
+  scannedTarget: number;
+}
+export interface DbMongoDiffResult {
+  indexOnlyInSource: DbMongoIndexInfo[];
+  indexOnlyInTarget: DbMongoIndexInfo[];
+  validationDiff?: DbMongoValidationDiff;
+  docStats: DbMongoDocDiffStats;
+  docItems: DbMongoDocDiffItem[];
+  elapsedMs: number;
+}
+export interface DbMongoTransferParams {
+  sourceConnectionId: string;
+  sourceDatabase: string;
+  sourceCollection: string;
+  targetConnectionId: string;
+  targetDatabase: string;
+  targetCollection: string;
+  mode?: 'insert' | 'upsert';
+  copyIndexes?: boolean;
+  copyValidation?: boolean;
+  dropTarget?: boolean;
+  filterJson?: string;
+  confirmed?: boolean;
+}
+export interface DbMongoTransferResult {
+  copiedDocs: number;
+  copiedIndexes: number;
+  validationCopied: boolean;
+  elapsedMs: number;
+}
+export interface DbMongoBackupParams {
+  sessionId: string;
+  database: string;
+  collections?: string[];
+  outputToken: string;
+  includeIndexes?: boolean;
+  includeValidation?: boolean;
+  compress?: boolean;
+}
+export interface DbMongoBackupResult {
+  collections: number;
+  documents: number;
+  bytesWritten: number;
+  elapsedMs: number;
+}
+export interface DbMongoRestoreParams {
+  sessionId: string;
+  database: string;
+  fileToken: string;
+  dropExisting?: boolean;
+  restoreIndexes?: boolean;
+  restoreValidation?: boolean;
+  confirmed?: boolean;
+}
+export interface DbMongoRestoreResult {
+  collections: number;
+  documents: number;
+  indexes: number;
+  elapsedMs: number;
+}
 
 export type DbSqliteRemoteSyncAction = 'pull' | 'push' | 'status';
 export interface DbSqliteRemoteSyncParams {
@@ -1664,6 +2137,7 @@ export interface DbSqliteRemoteSyncResult {
 
 export const dbDataFileFormats = [
   'csv', 'tsv', 'txt', 'xlsx', 'json', 'ndjson', 'xml', 'html', 'sql',
+  'fixed_width', 'markdown', 'yaml', 'bson', 'resp',
 ] as const;
 export type DbDataFileFormat = typeof dbDataFileFormats[number];
 
@@ -1684,6 +2158,7 @@ export interface DbImportInspectFileParams {
   sheet?: string;
   hasHeader?: boolean;
   maxPreviewRows?: number;
+  fixedWidths?: number[];
 }
 export interface DbImportInspectFileResult {
   format: DbDataFileFormat;
@@ -1692,6 +2167,7 @@ export interface DbImportInspectFileResult {
   selectedSheet?: string;
   columns: DbImportInferredColumn[];
   sampleRows: unknown[][];
+  sampleLines?: string[];
   totalSampled: number;
 }
 
@@ -1733,8 +2209,25 @@ export interface DbBackupRecord {
   comment?: string;
   createdAt: string;
 }
+export interface DbBackupPruneParams {
+  connectionId: string;
+  databaseName?: string;
+  keepCount?: number;
+  keepDays?: number;
+  dryRun?: boolean;
+  deleteFiles?: boolean;
+}
+export interface DbBackupPruneResult {
+  prunedCount: number;
+  freedBytes: number;
+  prunedIds: string[];
+  dryRun: boolean;
+}
 
-export type DbImportWriteMode = 'append' | 'update' | 'upsert' | 'delete_insert' | 'copy';
+export const dbImportWriteModes = [
+  'append', 'update', 'upsert', 'delete_insert', 'copy', 'replace', 'insert_ignore',
+] as const;
+export type DbImportWriteMode = typeof dbImportWriteModes[number];
 export interface DbImportColumnMapping {
   sourceIndex?: number;
   sourceName: string;
@@ -1744,6 +2237,12 @@ export interface DbImportColumnMapping {
   skip?: boolean;
   nullValues?: string[];
   dateFormat?: string;
+}
+export interface DbImportSheetMapping {
+  sheet: string;
+  targetTable: string;
+  createTable?: boolean;
+  columnMappings?: DbImportColumnMapping[];
 }
 export interface DbImportJobOptions {
   format: DbDataFileFormat;
@@ -1761,6 +2260,13 @@ export interface DbImportJobOptions {
   batchSize?: number;
   continueOnError?: boolean;
   truncateFirst?: boolean;
+  fixedWidths?: number[];
+  sheetMappings?: DbImportSheetMapping[];
+  useBulkFastPath?: boolean;
+  errorOutputToken?: string;
+  mongoCollection?: string;
+  redisDb?: number;
+  esIndex?: string;
 }
 export interface DbExportJobOptions {
   format: DbDataFileFormat;
@@ -1776,6 +2282,13 @@ export interface DbExportJobOptions {
   querySql?: string;
   nullRepresentation?: string;
   batchSize?: number;
+  fixedWidths?: number[];
+  sqlWriteMode?: 'insert' | 'replace' | 'insert_ignore';
+  multiSheetWorkbook?: boolean;
+  mongoCollection?: string;
+  redisDb?: number;
+  redisPattern?: string;
+  esIndex?: string;
 }
 export type DbBackupFormat =
   | 'sql'
@@ -1795,6 +2308,13 @@ export interface DbBackupJobOptions {
   comment?: string;
   useNativeTool?: boolean;
   singleTransaction?: boolean;
+  includeViews?: boolean;
+  includeRoutines?: boolean;
+  includeTriggers?: boolean;
+  includeEvents?: boolean;
+  includeSequences?: boolean;
+  retentionMaxCount?: number;
+  retentionMaxDays?: number;
 }
 export interface DbRestoreJobOptions {
   mode?: 'execute' | 'extract_sql';
@@ -1807,9 +2327,17 @@ export interface DbRestoreJobOptions {
 
 export type DbDiffKind = 'schema' | 'data';
 
+export const dbSyncDirections = ['source_to_target', 'target_to_source', 'bidirectional'] as const;
+export type DbSyncDirection = typeof dbSyncDirections[number];
+
 export const dbSchemaDiffChangeTypes = ['create', 'alter', 'drop'] as const;
 export type DbSchemaDiffChangeType = typeof dbSchemaDiffChangeTypes[number];
 
+export interface DbSchemaTableMapping {
+  sourceTable: string;
+  targetTable: string;
+  columnMappings?: Record<string, string>;
+}
 export interface DbSchemaDiffOptions {
   ignoreComments?: boolean;
   ignoreAutoIncrement?: boolean;
@@ -1818,6 +2346,8 @@ export interface DbSchemaDiffOptions {
   ignoreTriggers?: boolean;
   ignoreViews?: boolean;
   includeDrops?: boolean;
+  direction?: DbSyncDirection;
+  tableMappings?: DbSchemaTableMapping[];
 }
 export interface DbSchemaDiffPlanParams {
   sourceConnectionId: string;
@@ -1835,7 +2365,10 @@ export interface DbSchemaDiffItem {
   database?: string;
   schema?: string;
   objectName: string;
+  targetObjectName?: string;
   changeType: DbSchemaDiffChangeType;
+  direction?: 'source_to_target' | 'target_to_source';
+  applyTarget?: 'target' | 'source';
   destructive: boolean;
   selectedByDefault: boolean;
   summary: string;
@@ -1857,6 +2390,7 @@ export interface DbDataDiffTableSpec {
   targetTable?: string;
   matchKeys?: string[];
   columns?: string[];
+  columnMappings?: Record<string, string>;
   whereClause?: string;
 }
 export interface DbDataDiffOptions {
@@ -1866,6 +2400,7 @@ export interface DbDataDiffOptions {
   compareUpdates?: boolean;
   compareInserts?: boolean;
   throttleMs?: number;
+  direction?: DbSyncDirection;
 }
 export interface DbDataDiffPlanParams {
   sourceConnectionId: string;
@@ -1879,7 +2414,9 @@ export interface DbDataDiffPlanParams {
 }
 export type DbDataDiffRowAction = 'insert' | 'update' | 'delete';
 export interface DbDataDiffRowSample {
+  rowId?: string;
   action: DbDataDiffRowAction;
+  direction?: 'source_to_target' | 'target_to_source';
   key: Record<string, unknown>;
   sourceRow?: Record<string, unknown>;
   targetRow?: Record<string, unknown>;
@@ -1902,6 +2439,25 @@ export interface DbDataDiffPlanResult {
   tables: DbDataDiffTableSummary[];
   warnings: string[];
   elapsedMs: number;
+}
+export interface DbDataDiffRowsParams {
+  planId: string;
+  table: string;
+  actionFilter?: 'all' | 'insert' | 'update' | 'delete';
+  search?: string;
+  offset?: number;
+  limit?: number;
+}
+export interface DbDataDiffRowsResult {
+  planId: string;
+  table: string;
+  targetTable?: string;
+  matchKeys: string[];
+  columns: string[];
+  total: number;
+  offset: number;
+  limit: number;
+  rows: DbDataDiffRowSample[];
 }
 export interface DbDiffProgressEventData {
   planId: string;
@@ -1993,12 +2549,23 @@ export interface DbDataGenPreviewResult {
 
 export interface DbTransferJobOptions {
   tables?: string[];
+  objectKinds?: DbObjectKind[];
+  views?: string[];
+  routines?: string[];
+  triggers?: string[];
+  events?: string[];
+  sequences?: string[];
   targetDatabase?: string;
   targetSchema?: string;
   includeStructure?: boolean;
   includeData?: boolean;
   dropTarget?: boolean;
   deferIndexes?: boolean;
+  lockSourceTables?: boolean;
+  disableForeignKeyChecks?: boolean;
+  enableIdentityInsert?: boolean;
+  resetSequences?: boolean;
+  useBulkFastPath?: boolean;
   batchSize?: number;
   typeOverrides?: Record<string, string>;
   continueOnError?: boolean;
@@ -2010,6 +2577,8 @@ export interface DbSchemaSyncJobOptions {
   targetSchema?: string;
   itemIds?: string[];
   statements?: string[];
+  direction?: DbSyncDirection;
+  itemDirections?: Record<string, 'source_to_target' | 'target_to_source'>;
   continueOnError?: boolean;
   toSqlFile?: boolean;
 }
@@ -2017,9 +2586,14 @@ export interface DbDataSyncTableOption {
   table: string;
   targetTable?: string;
   matchKeys?: string[];
+  columnMappings?: Record<string, string>;
+  direction?: DbSyncDirection;
   applyInserts: boolean;
   applyUpdates: boolean;
   applyDeletes: boolean;
+  selectedRowIds?: string[];
+  excludedRowIds?: string[];
+  rowDirections?: Record<string, 'source_to_target' | 'target_to_source'>;
 }
 export interface DbDataSyncJobOptions {
   planId?: string;
@@ -2154,6 +2728,95 @@ export interface DbMonitorLocksResult {
   locks: DbLockInfo[];
   collectedAt: string;
 }
+export interface DbSlowQueryDigest {
+  digestSql: string;
+  sampleSql?: string;
+  count: number;
+  totalTimeMs: number;
+  avgTimeMs: number;
+  maxTimeMs: number;
+  rowsExaminedAvg?: number;
+  rowsSentAvg?: number;
+  schema?: string;
+  lastSeenAt?: string;
+}
+export interface DbMonitorSlowQueriesParams {
+  connectionId: string;
+  limit?: number;
+  minDurationMs?: number;
+}
+export interface DbMonitorSlowQueriesResult {
+  items: DbSlowQueryDigest[];
+  source: string;
+  collectedAt: string;
+}
+export const dbMonitorAlertMetrics = [
+  'cpu_pct',
+  'qps',
+  'connections_active',
+  'connections_usage_pct',
+  'buffer_hit_pct',
+  'replication_lag_sec',
+  'slow_queries',
+  'lock_waits',
+  'memory_used_mb',
+] as const;
+export type DbMonitorAlertMetric = typeof dbMonitorAlertMetrics[number];
+export const dbMonitorAlertOperators = ['>', '>=', '<', '<=', '=='] as const;
+export type DbMonitorAlertOperator = typeof dbMonitorAlertOperators[number];
+export interface DbMonitorAlertRule {
+  id: string;
+  name: string;
+  connectionId?: string;
+  metric: DbMonitorAlertMetric;
+  operator: DbMonitorAlertOperator;
+  threshold: number;
+  enabled: boolean;
+  cooldownSec?: number;
+  webhookUrl?: string;
+  desktopNotify?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface DbMonitorAlertRuleDraft {
+  id?: string;
+  name: string;
+  connectionId?: string;
+  metric: DbMonitorAlertMetric;
+  operator: DbMonitorAlertOperator;
+  threshold: number;
+  enabled?: boolean;
+  cooldownSec?: number;
+  webhookUrl?: string;
+  desktopNotify?: boolean;
+}
+export interface DbMonitorSetVariableParams {
+  connectionId: string;
+  name: string;
+  value: string;
+  scope?: 'global' | 'session' | 'system';
+  persist?: boolean;
+  confirmed?: boolean;
+}
+export interface DbMonitorSetVariableResult {
+  ok: boolean;
+  name: string;
+  previousValue?: string;
+  newValue: string;
+  executedSql: string;
+  warnings?: string[];
+}
+export interface DbMonitorAlertEventData {
+  ruleId: string;
+  ruleName: string;
+  connectionId: string;
+  metric: DbMonitorAlertMetric;
+  value: number;
+  threshold: number;
+  operator: DbMonitorAlertOperator;
+  message: string;
+  triggeredAt: string;
+}
 
 export interface DbUserInfo {
   name: string;
@@ -2218,6 +2881,7 @@ export const dbAdminChangeActions = [
   'revoke',
   'redis_acl_set',
   'redis_acl_del',
+  'clone_user',
 ] as const;
 export type DbAdminChangeAction = typeof dbAdminChangeActions[number];
 export interface DbAdminChangeSpec {
@@ -2244,6 +2908,9 @@ export interface DbAdminChangeSpec {
   privileges?: string[];
   withGrantOption?: boolean;
   redisAclRules?: string[];
+  sourceUser?: string;
+  sourceHost?: string;
+  copyGrants?: boolean;
   ifExists?: boolean;
   ifNotExists?: boolean;
 }
@@ -2334,6 +3001,12 @@ export const dbErNotations = ['crows_foot', 'idef1x', 'uml'] as const;
 export type DbErNotation = typeof dbErNotations[number];
 export const dbErCardinalities = ['1:1', '1:N', 'N:1', 'N:M'] as const;
 export type DbErCardinality = typeof dbErCardinalities[number];
+export const dbErTableShapes = ['table', 'entity', 'rounded', 'diamond', 'stadium'] as const;
+export type DbErTableShape = typeof dbErTableShapes[number];
+export const dbErNoteKinds = ['note', 'group', 'label', 'layer'] as const;
+export type DbErNoteKind = typeof dbErNoteKinds[number];
+export const dbModelValidationSeverities = ['error', 'warning', 'info'] as const;
+export type DbModelValidationSeverity = typeof dbModelValidationSeverities[number];
 export const dbModelSyncDirections = ['model_to_db', 'db_to_model'] as const;
 export type DbModelSyncDirection = typeof dbModelSyncDirections[number];
 export const dbModelDictionaryFormats = ['markdown', 'html', 'xlsx'] as const;
@@ -2371,6 +3044,7 @@ export interface DbErTable {
   checks?: DbCheckConstraintDef[];
   color?: string;
   group?: string;
+  shape?: DbErTableShape;
 }
 export interface DbErRelation {
   id: string;
@@ -2409,7 +3083,9 @@ export interface DbErNote {
   width?: number;
   height?: number;
   color?: string;
-  kind?: 'note' | 'group' | 'label';
+  borderColor?: string;
+  collapsed?: boolean;
+  kind?: DbErNoteKind;
 }
 export interface DbErDiagram {
   notation: DbErNotation;
@@ -2524,6 +3200,44 @@ export interface DbModelExportDictionaryResult {
   bytesWritten: number;
   tableCount: number;
 }
+export interface DbModelValidationIssue {
+  id: string;
+  severity: DbModelValidationSeverity;
+  code: string;
+  tableName?: string;
+  columnName?: string;
+  relationId?: string;
+  message: string;
+  suggestion?: string;
+}
+export interface DbModelValidateParams {
+  modelId?: string;
+  model?: DbModelDraft;
+  targetEngine?: DbEngine;
+}
+export interface DbModelValidateResult {
+  valid: boolean;
+  errorCount: number;
+  warningCount: number;
+  infoCount: number;
+  issues: DbModelValidationIssue[];
+}
+export interface DbModelConvertParams {
+  modelId?: string;
+  model?: DbModelDraft;
+  targetModelType: DbModelType;
+  targetEngine?: DbEngine;
+  splitManyToMany?: boolean;
+  saveAsNew?: boolean;
+  newName?: string;
+}
+export interface DbModelConvertResult {
+  model: DbModelDraft;
+  savedModel?: DbModel;
+  createdJunctionTables: string[];
+  typeMappings: number;
+  warnings: string[];
+}
 
 export const dbBiSourceTypes = ['db_query', 'db_table', 'local_file'] as const;
 export type DbBiSourceType = typeof dbBiSourceTypes[number];
@@ -2541,6 +3255,10 @@ export const dbBiChartTypes = [
   'kpi',
   'pivot',
   'table',
+  'boxplot',
+  'bubble',
+  'gauge',
+  'combo',
 ] as const;
 export type DbBiChartType = typeof dbBiChartTypes[number];
 export const dbBiFilterOperators = [
@@ -2650,6 +3368,8 @@ export interface DbBiDatasourceQueryParams {
   filters?: DbBiFilter[];
   aggregations?: DbBiAggregation[];
   groupBy?: string[];
+  calculatedFields?: DbBiField[];
+  pushdownGroupBy?: boolean;
   limit?: number;
   timeoutMs?: number;
 }
@@ -2658,6 +3378,8 @@ export interface DbBiDatasourceQueryResult {
   rows: unknown[][];
   truncated: boolean;
   elapsedMs: number;
+  pushedDown?: boolean;
+  totalRowsScanned?: number;
 }
 export interface DbBiChartConfig {
   id: string;
@@ -2667,11 +3389,17 @@ export interface DbBiChartConfig {
   datasourceId: string;
   xField?: string;
   yFields?: string[];
+  y2Fields?: string[];
+  sizeField?: string;
   seriesField?: string;
   valueField?: string;
   categoryField?: string;
   pivotRows?: string[];
   pivotCols?: string[];
+  pivotShowSubtotals?: boolean;
+  pivotColorScale?: boolean;
+  gaugeMin?: number;
+  gaugeMax?: number;
   aggregations?: DbBiAggregation[];
   filters?: DbBiFilter[];
   groupBy?: string[];
@@ -2698,6 +3426,13 @@ export interface DbBiDashboardLayout {
   rowHeight?: number;
   items: DbBiLayoutItem[];
 }
+export interface DbBiDashboardPage {
+  id: string;
+  title: string;
+  layout: DbBiDashboardLayout;
+  charts: DbBiChartConfig[];
+  filters?: DbBiFilter[];
+}
 export interface DbBiDashboard {
   id: string;
   workspaceId: string;
@@ -2705,6 +3440,7 @@ export interface DbBiDashboard {
   layout: DbBiDashboardLayout;
   charts: DbBiChartConfig[];
   filters: DbBiFilter[];
+  pages?: DbBiDashboardPage[];
   createdAt: string;
   updatedAt: string;
 }
@@ -2715,6 +3451,7 @@ export interface DbBiDashboardDraft {
   layout?: DbBiDashboardLayout;
   charts?: DbBiChartConfig[];
   filters?: DbBiFilter[];
+  pages?: DbBiDashboardPage[];
 }
 export interface DbBiReportSection {
   title: string;
@@ -3026,6 +3763,17 @@ export interface DbWorkspaceImportNcxApplyResult {
   secretsImported: number;
   warnings: string[];
 }
+export interface DbWorkspaceExportNcxParams {
+  outputToken: string;
+  connectionIds?: string[];
+  includeEncryptedPasswords?: boolean;
+  navicatVersion?: '12' | '11';
+}
+export interface DbWorkspaceExportNcxResult {
+  exportedCount: number;
+  bytesWritten: number;
+  warnings?: string[];
+}
 export interface DbWorkspaceSyncConfig {
   mode: DbWorkspaceSyncMode;
   gitDir?: string;
@@ -3182,6 +3930,34 @@ export interface DbDriverCatalogResult {
   drivers: DbDriverDescriptor[];
 }
 
+export const dbDocFormats = ['docx', 'markdown', 'html', 'xlsx', 'pdf'] as const;
+export type DbDocFormat = typeof dbDocFormats[number];
+export interface DbDocGenerateParams {
+  connectionId: string;
+  database?: string;
+  schema?: string;
+  format: DbDocFormat;
+  outputToken?: string;
+  title?: string;
+  tables?: string[];
+  includeViews?: boolean;
+  includeRoutines?: boolean;
+  includeTriggers?: boolean;
+  includeIndexes?: boolean;
+  includeForeignKeys?: boolean;
+  includeSampleRows?: boolean;
+  sampleRowLimit?: number;
+}
+export interface DbDocGenerateResult {
+  format: DbDocFormat;
+  tableCount: number;
+  viewCount: number;
+  routineCount: number;
+  bytesWritten?: number;
+  html?: string;
+  elapsedMs: number;
+}
+
 export type DbJobKind =
   | 'import'
   | 'export'
@@ -3246,6 +4022,7 @@ export interface DbJobSpec {
   objects?: string[];
   sourceToken?: string;
   outputToken?: string;
+  errorOutputToken?: string;
   executionLocation?: 'local' | 'remote_host';
   remoteHostId?: string;
   remotePath?: string;
@@ -3351,15 +4128,66 @@ export type DialogWritePurpose = typeof dialogWritePurposes[number];
 export type DialogDirectoryPurpose = typeof dialogDirectoryPurposes[number];
 export type DialogPurpose = typeof dialogPurposes[number];
 
+export interface SecurityLockStatus {
+  configured: boolean;
+  locked: boolean;
+  idleTimeoutMin: number;
+  failedAttempts: number;
+  lockoutUntil?: string;
+}
+export interface SecurityLockConfigureParams {
+  enabled: boolean;
+  currentPassword?: string;
+  newPassword?: string;
+  idleTimeoutMin?: number;
+}
+export interface SecurityLockLockResult {
+  locked: boolean;
+  clearedSessionSecrets: number;
+}
+export interface SecurityLockUnlockParams {
+  password: string;
+}
+export interface SecurityLockUnlockResult {
+  unlocked: boolean;
+  remainingAttempts?: number;
+  lockoutUntil?: string;
+}
+
+export interface DetachedTabPayload {
+  title: string;
+  tabKind: string;
+  connectionId: string;
+  database?: string;
+  schema?: string;
+  objectName?: string;
+  objectKind?: DbObjectKind;
+  sql?: string;
+  redisDb?: number;
+  collection?: string;
+  modelId?: string;
+  workspaceId?: string;
+  dashboardId?: string;
+}
+export interface DesktopWindowSummary {
+  windowId: number;
+  title: string;
+  isMain: boolean;
+  focused: boolean;
+}
+export type WindowDetachedInitEventData = DetachedTabPayload & { windowId: number };
+
 export const mainProcessEventTopics = [
   'core.status',
   'update.status',
   'menu.action',
+  'window.detachedInit',
 ] as const;
 export const eventTopics = [
   'core.status',
   'update.status',
   'menu.action',
+  'window.detachedInit',
   'task.state',
   'task.progress',
   'task.log',
@@ -3382,6 +4210,7 @@ export const eventTopics = [
   'db.diff.progress',
   'db.diff.done',
   'db.monitor.metrics',
+  'db.monitor.alert',
   'db.search.hit',
   'db.search.done',
   'db.automation.run',
@@ -3391,6 +4220,7 @@ export interface EventPayloadMap {
   'core.status': ElectronMethods['core.status'][1];
   'update.status': UpdateState;
   'menu.action': MenuActionEventData;
+  'window.detachedInit': WindowDetachedInitEventData;
   'task.state': Task;
   'task.progress': Task | { stage: string; percent: number; message?: string };
   'task.log': TaskLog | string;
@@ -3413,6 +4243,7 @@ export interface EventPayloadMap {
   'db.diff.progress': DbDiffProgressEventData;
   'db.diff.done': DbDiffDoneEventData;
   'db.monitor.metrics': DbMonitorMetricsEventData;
+  'db.monitor.alert': DbMonitorAlertEventData;
   'db.search.hit': DbSearchHit;
   'db.search.done': DbSearchDoneEventData;
   'db.automation.run': DbAutomationRunEventData;
@@ -3443,6 +4274,9 @@ export interface ElectronMethods {
   'update.cancel': [Empty, UpdateState];
   'update.install': [Empty, {ok: boolean}];
   'notify.show': [{title: string; body: string}, {shown: boolean}];
+  'window.openDetached': [DetachedTabPayload, {windowId: number; opened: boolean}];
+  'window.list': [Empty, DesktopWindowSummary[]];
+  'window.focus': [{windowId: number}, {ok: boolean}];
 }
 export type DesktopMethods = ElectronMethods;
 export const electronMethods = [
@@ -3450,7 +4284,9 @@ export const electronMethods = [
   'clipboard.readFiles', 'clipboard.readText', 'clipboard.writeText',
   'update.status', 'update.check', 'update.download', 'update.cancel', 'update.install',
   'notify.show',
+  'window.openDetached', 'window.list', 'window.focus',
 ] as const satisfies readonly (keyof ElectronMethods)[];
+export const desktopMethods = electronMethods;
 export interface CoreMethods {
   'host.list': [Empty, Host[]];
   'host.probe': [{host?: HostDraft; hostId?: string; acceptFingerprint?: string; replaceFingerprint?: boolean}, Probe];
@@ -3512,16 +4348,21 @@ export interface CoreMethods {
   'migration.preview': [{token: string}, MigrationPreview];
   'migration.apply': [{previewId: string; hostsOnly?: boolean; acceptUpdates?: boolean}, {imported: Record<string, number>; skipped: Record<string, number>; message: string}];
   'migration.history': [{limit?: number; offset?: number}, LegacyRecord[]];
+  'security.lock.status': [Empty, SecurityLockStatus];
+  'security.lock.configure': [SecurityLockConfigureParams, SecurityLockStatus];
+  'security.lock.lock': [Empty, SecurityLockLockResult];
+  'security.lock.unlock': [SecurityLockUnlockParams, SecurityLockUnlockResult];
   'db.group.list': [Empty, DbGroup[]];
   'db.group.save': [DbGroupDraft, DbGroup];
   'db.group.delete': [{id: string}, {ok: boolean}];
   'db.connection.list': [{groupId?: string; engine?: DbEngine; sshHostId?: string}, DbConnection[]];
-  'db.connection.probe': [{connection?: DbConnectionDraft; connectionId?: string; acceptSshFingerprint?: string; replaceSshFingerprint?: boolean}, DbConnectionProbeResult];
-  'db.connection.save': [{probeId?: string; connection?: DbConnectionDraft}, DbConnection];
+  'db.connection.probe': [DbConnectionProbeParams, DbConnectionProbeResult];
+  'db.connection.save': [DbConnectionSaveParams, DbConnection];
   'db.connection.delete': [{id: string}, {ok: boolean}];
   'db.connection.parseUri': [{uri: string; engineHint?: DbEngine}, DbParsedUri];
   'db.connection.fromHostApp': [{hostId: string; appId: string; port?: number}, DbFromHostAppResult];
   'db.connection.discoverHost': [{hostId: string; includeDocker?: boolean}, DbDiscoverHostResult];
+  'db.connection.presets': [Empty, DbConnectionPresetsResult];
   'db.session.open': [{connectionId: string; databaseName?: string; schemaName?: string; readOnly?: boolean; purpose?: 'workspace'|'query'|'data'|'console'}, DbSessionSummary];
   'db.session.close': [{sessionId: string; forceRollback?: boolean}, {ok: boolean; rolledBack?: boolean}];
   'db.session.list': [{connectionId?: string; inTransactionOnly?: boolean}, DbSessionSummary[]];
@@ -3548,6 +4389,10 @@ export interface CoreMethods {
   'db.query.cancel': [{executionId: string; sessionId?: string}, {ok: boolean; cancelled: boolean}];
   'db.query.format': [{engine: DbEngine; sql: string; indentSpaces?: number; uppercaseKeywords?: boolean}, {sql: string}];
   'db.query.explain': [{sessionId: string; sql: string; analyze?: boolean; format?: 'text'|'json'|'tree'}, DbQueryExplainResult];
+  'db.query.lint': [DbQueryLintParams, DbQueryLintResult];
+  'db.query.profile': [DbQueryProfileParams, DbQueryProfileResult];
+  'db.console.exec': [DbConsoleExecParams, DbConsoleExecResult];
+  'db.routine.execute': [DbRoutineExecuteParams, DbRoutineExecuteResult];
   'db.query.history.list': [{connectionId?: string; engine?: DbEngine; search?: string; status?: 'succeeded'|'failed'|'cancelled'; limit?: number; offset?: number}, DbQueryHistoryItem[]];
   'db.query.history.delete': [{id?: string; connectionId?: string; clearAll?: boolean}, {ok: boolean; deleted: number}];
   'db.query.saved.list': [{connectionId?: string; engine?: DbEngine; folder?: string; favoritesOnly?: boolean; search?: string}, DbSavedQuery[]];
@@ -3568,6 +4413,7 @@ export interface CoreMethods {
   'db.profile.delete': [{id: string}, {deleted: boolean}];
   'db.backup.list': [{connectionId?: string; database?: string}, {backups: DbBackupRecord[]}];
   'db.backup.delete': [{id: string; deleteFile?: boolean}, {deleted: boolean}];
+  'db.backup.prune': [DbBackupPruneParams, DbBackupPruneResult];
   'db.mongo.find': [DbMongoFindParams, DbMongoFindResult];
   'db.mongo.aggregate': [DbMongoAggregateParams, DbMongoAggregateResult];
   'db.mongo.mutate': [DbMongoMutateParams, DbMongoMutateResult];
@@ -3577,6 +4423,11 @@ export interface CoreMethods {
   'db.mongo.gridfs.upload': [DbMongoGridFsUploadParams, {file: DbMongoGridFsFile}];
   'db.mongo.gridfs.download': [DbMongoGridFsDownloadParams, {bytesWritten: number; filename: string}];
   'db.mongo.gridfs.delete': [DbMongoGridFsDeleteParams, {deleted: boolean}];
+  'db.mongo.createCollection': [DbMongoCreateCollectionParams, DbMongoCreateCollectionResult];
+  'db.mongo.diff': [DbMongoDiffParams, DbMongoDiffResult];
+  'db.mongo.transfer': [DbMongoTransferParams, DbMongoTransferResult];
+  'db.mongo.backup': [DbMongoBackupParams, DbMongoBackupResult];
+  'db.mongo.restore': [DbMongoRestoreParams, DbMongoRestoreResult];
   'db.redis.scanKeys': [{sessionId: string; db?: number; pattern?: string; keyType?: DbRedisKeyType; cursor?: string; count?: number; includeMeta?: boolean}, {db: number; cursor: string; hasMore: boolean; dbSize?: number; keys: DbRedisKeySummary[]}];
   'db.redis.getKey': [{sessionId: string; db?: number; key: string; cursor?: string; match?: string; count?: number; start?: number; stop?: number}, DbRedisKeyValue];
   'db.redis.mutateKey': [DbRedisMutateParams, {ok: boolean; key?: DbRedisKeyValue}];
@@ -3585,6 +4436,9 @@ export interface CoreMethods {
   'db.redis.pubsub.subscribe': [DbRedisPubSubSubscribeParams, DbRedisPubSubSubscribeResult];
   'db.redis.pubsub.unsubscribe': [DbRedisPubSubUnsubscribeParams, {unsubscribed: boolean}];
   'db.redis.pubsub.publish': [DbRedisPubSubPublishParams, {receivers: number}];
+  'db.redis.memoryAnalyze': [DbRedisMemoryAnalyzeParams, DbRedisMemoryAnalyzeResult];
+  'db.redis.snapshot': [DbRedisSnapshotParams, DbRedisSnapshotResult];
+  'db.redis.keySync': [DbRedisKeySyncParams, DbRedisKeySyncResult];
   'db.sqlite.remoteSync': [DbSqliteRemoteSyncParams, DbSqliteRemoteSyncResult];
   'db.job.validate': [DbJobSpec, {ok: boolean; summary: string; warnings?: string[]; destructive?: boolean}];
   'db.job.start': [DbJobSpec, {jobId: string; job?: DbJobSummary}];
@@ -3594,6 +4448,7 @@ export interface CoreMethods {
   'db.job.clearLogs': [{jobId: string}, {ok: boolean}];
   'db.diff.schemaPlan': [DbSchemaDiffPlanParams, {planId: string}];
   'db.diff.dataPlan': [DbDataDiffPlanParams, {planId: string}];
+  'db.diff.dataRows': [DbDataDiffRowsParams, DbDataDiffRowsResult];
   'db.diff.cancel': [{planId: string}, {cancelled: boolean}];
   'db.datagen.preview': [DbDataGenPreviewParams, DbDataGenPreviewResult];
   'db.monitor.subscribe': [DbMonitorSubscribeParams, DbMonitorSubscribeResult];
@@ -3601,7 +4456,12 @@ export interface CoreMethods {
   'db.monitor.processList': [DbMonitorProcessListParams, DbMonitorProcessListResult];
   'db.monitor.killProcess': [DbMonitorKillProcessParams, DbMonitorKillProcessResult];
   'db.monitor.variables': [DbMonitorVariablesParams, DbMonitorVariablesResult];
+  'db.monitor.setVariable': [DbMonitorSetVariableParams, DbMonitorSetVariableResult];
   'db.monitor.locks': [DbMonitorLocksParams, DbMonitorLocksResult];
+  'db.monitor.slowQueries': [DbMonitorSlowQueriesParams, DbMonitorSlowQueriesResult];
+  'db.monitor.alertRule.list': [{connectionId?: string}, DbMonitorAlertRule[]];
+  'db.monitor.alertRule.save': [DbMonitorAlertRuleDraft, DbMonitorAlertRule];
+  'db.monitor.alertRule.delete': [{id: string}, {ok: boolean}];
   'db.admin.listUsers': [{connectionId: string}, {users: DbUserInfo[]; engine: DbEngine}];
   'db.admin.listRoles': [{connectionId: string}, {roles: DbRoleInfo[]; engine: DbEngine}];
   'db.admin.inspectGrants': [DbAdminInspectGrantsParams, DbAdminInspectGrantsResult];
@@ -3618,6 +4478,8 @@ export interface CoreMethods {
   'db.model.forwardDDL': [DbModelForwardDdlParams, DbModelForwardDdlResult];
   'db.model.syncPlan': [DbModelSyncPlanParams, DbModelSyncPlanResult];
   'db.model.exportDictionary': [DbModelExportDictionaryParams, DbModelExportDictionaryResult];
+  'db.model.validate': [DbModelValidateParams, DbModelValidateResult];
+  'db.model.convert': [DbModelConvertParams, DbModelConvertResult];
   'db.bi.workspace.list': [Empty, {workspaces: DbBiWorkspace[]}];
   'db.bi.workspace.save': [{workspace: DbBiWorkspaceDraft}, {workspace: DbBiWorkspace}];
   'db.bi.workspace.delete': [{id: string}, {deleted: boolean}];
@@ -3646,6 +4508,7 @@ export interface CoreMethods {
   'db.workspace.importApply': [DbWorkspaceImportApplyParams, DbWorkspaceImportApplyResult];
   'db.workspace.importNcxPreview': [DbWorkspaceImportNcxPreviewParams, DbWorkspaceImportNcxPreviewResult];
   'db.workspace.importNcxApply': [DbWorkspaceImportNcxApplyParams, DbWorkspaceImportNcxApplyResult];
+  'db.workspace.exportNcx': [DbWorkspaceExportNcxParams, DbWorkspaceExportNcxResult];
   'db.workspace.syncConfig.get': [Empty, {config: DbWorkspaceSyncConfig}];
   'db.workspace.syncConfig.save': [DbWorkspaceSyncConfigSaveParams, {config: DbWorkspaceSyncConfig}];
   'db.workspace.syncRun': [DbWorkspaceSyncRunParams, DbWorkspaceSyncRunResult];
@@ -3655,6 +4518,7 @@ export interface CoreMethods {
   'db.es.search': [DbEsSearchParams, DbEsSearchResult];
   'db.es.request': [DbEsRequestParams, DbEsRequestResult];
   'db.driver.catalog': [Empty, DbDriverCatalogResult];
+  'db.doc.generate': [DbDocGenerateParams, DbDocGenerateResult];
 }
 export const coreMethods = [
   'host.list','host.probe','host.save','host.delete','catalog.list',
@@ -3668,12 +4532,14 @@ export const coreMethods = [
   'image.task.list','image.task.get','image.task.cancel','image.task.clearLogs',
   'image.profile.list','image.profile.save','image.profile.delete',
   'settings.get','settings.save','settings.updateCheck','migration.preview','migration.apply','migration.history',
+  'security.lock.status','security.lock.configure','security.lock.lock','security.lock.unlock',
   'db.group.list','db.group.save','db.group.delete',
-  'db.connection.list','db.connection.probe','db.connection.save','db.connection.delete','db.connection.parseUri','db.connection.fromHostApp','db.connection.discoverHost',
+  'db.connection.list','db.connection.probe','db.connection.save','db.connection.delete','db.connection.parseUri','db.connection.fromHostApp','db.connection.discoverHost','db.connection.presets',
   'db.session.open','db.session.close','db.session.list','db.session.useDatabase','db.session.txBegin','db.session.txCommit','db.session.txRollback','db.session.txSavepoint',
   'db.meta.listObjects','db.meta.inspectObject','db.meta.getDDL','db.meta.previewDDL','db.meta.applyDDL','db.meta.dropObject','db.meta.renameObject','db.meta.truncateTable','db.meta.completionIndex',
   'db.meta.maintainObject','db.meta.dependencies',
-  'db.query.execute','db.query.fetchMore','db.query.closeCursor','db.query.readCell','db.query.cancel','db.query.format','db.query.explain',
+  'db.query.execute','db.query.fetchMore','db.query.closeCursor','db.query.readCell','db.query.cancel','db.query.format','db.query.explain','db.query.lint','db.query.profile',
+  'db.console.exec','db.routine.execute',
   'db.query.history.list','db.query.history.delete',
   'db.query.saved.list','db.query.saved.save','db.query.saved.delete',
   'db.query.snippet.list','db.query.snippet.save','db.query.snippet.delete',
@@ -3681,19 +4547,22 @@ export const coreMethods = [
   'db.data.browse','db.data.lookupFk','db.data.applyChanges',
   'db.import.inspectFile',
   'db.profile.list','db.profile.save','db.profile.delete',
-  'db.backup.list','db.backup.delete',
+  'db.backup.list','db.backup.delete','db.backup.prune',
   'db.mongo.find','db.mongo.aggregate','db.mongo.mutate','db.mongo.indexes','db.mongo.validation',
   'db.mongo.gridfs.list','db.mongo.gridfs.upload','db.mongo.gridfs.download','db.mongo.gridfs.delete',
+  'db.mongo.createCollection','db.mongo.diff','db.mongo.transfer','db.mongo.backup','db.mongo.restore',
   'db.redis.scanKeys','db.redis.getKey','db.redis.mutateKey','db.redis.execCommand','db.redis.info',
   'db.redis.pubsub.subscribe','db.redis.pubsub.unsubscribe','db.redis.pubsub.publish',
+  'db.redis.memoryAnalyze','db.redis.snapshot','db.redis.keySync',
   'db.sqlite.remoteSync',
   'db.job.validate','db.job.start','db.job.list','db.job.get','db.job.cancel','db.job.clearLogs',
-  'db.diff.schemaPlan','db.diff.dataPlan','db.diff.cancel',
+  'db.diff.schemaPlan','db.diff.dataPlan','db.diff.dataRows','db.diff.cancel',
   'db.datagen.preview',
-  'db.monitor.subscribe','db.monitor.unsubscribe','db.monitor.processList','db.monitor.killProcess','db.monitor.variables','db.monitor.locks',
+  'db.monitor.subscribe','db.monitor.unsubscribe','db.monitor.processList','db.monitor.killProcess','db.monitor.variables','db.monitor.setVariable','db.monitor.locks','db.monitor.slowQueries',
+  'db.monitor.alertRule.list','db.monitor.alertRule.save','db.monitor.alertRule.delete',
   'db.admin.listUsers','db.admin.listRoles','db.admin.inspectGrants','db.admin.previewGrantDDL','db.admin.applyGrantDDL',
   'db.search.start','db.search.cancel',
-  'db.model.list','db.model.get','db.model.save','db.model.delete','db.model.reverseEngineer','db.model.reverseFromSql','db.model.forwardDDL','db.model.syncPlan','db.model.exportDictionary',
+  'db.model.list','db.model.get','db.model.save','db.model.delete','db.model.reverseEngineer','db.model.reverseFromSql','db.model.forwardDDL','db.model.syncPlan','db.model.exportDictionary','db.model.validate','db.model.convert',
   'db.bi.workspace.list','db.bi.workspace.save','db.bi.workspace.delete',
   'db.bi.datasource.list','db.bi.datasource.save','db.bi.datasource.delete','db.bi.datasource.query',
   'db.bi.dashboard.list','db.bi.dashboard.get','db.bi.dashboard.save','db.bi.dashboard.delete',
@@ -3702,10 +4571,10 @@ export const coreMethods = [
   'db.automation.schedule.list','db.automation.schedule.save','db.automation.schedule.delete','db.automation.schedule.toggle','db.automation.schedule.runs',
   'db.automation.remoteDeployPreview','db.automation.remoteDeployApply',
   'db.workspace.exportEncrypted','db.workspace.importPreview','db.workspace.importApply',
-  'db.workspace.importNcxPreview','db.workspace.importNcxApply',
+  'db.workspace.importNcxPreview','db.workspace.importNcxApply','db.workspace.exportNcx',
   'db.workspace.syncConfig.get','db.workspace.syncConfig.save','db.workspace.syncRun',
   'db.es.clusterHealth','db.es.listIndices','db.es.getMapping','db.es.search','db.es.request',
-  'db.driver.catalog',
+  'db.driver.catalog','db.doc.generate',
 ] as const satisfies readonly (keyof CoreMethods)[];
 type _AssertExactKeys<Expected, Actual extends Expected> = Exclude<Expected, Actual> extends never ? true : never;
 const _assertDbEnginesExact: _AssertExactKeys<DbEngine, typeof dbEngines[number]> = true;

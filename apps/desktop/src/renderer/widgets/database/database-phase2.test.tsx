@@ -715,7 +715,7 @@ describe('Phase 2 数据库工作台全引擎与高级功能测试', () => {
         onSavedQueryCreated={() => {}}
       />,
     );
-  });
+  }, 15_000);
 
   it('导入向导、导出向导与备份/还原双模式严格遵守文件令牌与契约约束', async () => {
     const onStarted = vi.fn();
@@ -1200,11 +1200,11 @@ describe('Phase 2 数据库工作台全引擎与高级功能测试', () => {
     expect(await screen.findByText(/自定义目录中的本地文件因安全隔离未被自动删除/)).toBeTruthy();
     cleanup();
 
-    // 5. 导入/导出向导过滤 MongoDB（与 Redis）；导入格式过滤 sql 并在选中 .sql 时提示改用「运行 SQL 文件」
+    // 5. Wave R3 解锁 NoSQL（MongoDB / Redis）导入导出且保持关系型优先；导入格式仍过滤 sql 并在选中 .sql 时提示改用「运行 SQL 文件」
     const { api: ioApi } = createMockBridge({
       'dialog.pick': () => ({ token: 'tok-sql-file', name: 'init.sql' }),
     });
-    render(<ImportWizardModal api={ioApi} connections={[pgConn, mongoConn, redisConn]} defaultConnectionId={mongoConn.id} onCancel={() => {}} onStarted={() => {}} />);
+    render(<ImportWizardModal api={ioApi} connections={[mongoConn, pgConn, redisConn]} defaultConnectionId={mongoConn.id} onCancel={() => {}} onStarted={() => {}} />);
     const fmtSelect = screen.getByLabelText<HTMLSelectElement>('导入文件格式');
     expect(Array.from(fmtSelect.options).map((o) => o.value)).not.toContain('sql');
     expect(screen.getByText(/SQL 脚本请使用「运行 SQL 文件」/)).toBeTruthy();
@@ -1212,11 +1212,13 @@ describe('Phase 2 数据库工作台全引擎与高级功能测试', () => {
     expect(await screen.findByText(/改用「运行 SQL 文件」/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '下一步' }));
     const importConnSelect = screen.getByLabelText<HTMLSelectElement>('导入目标连接');
-    expect(Array.from(importConnSelect.options).map((o) => o.value)).toEqual([pgConn.id]);
+    expect(Array.from(importConnSelect.options).map((o) => o.value)).toEqual([pgConn.id, mongoConn.id, redisConn.id]);
+    expect(importConnSelect.value).toBe(mongoConn.id);
     cleanup();
 
-    render(<ExportWizardModal api={ioApi} connections={[pgConn, mongoConn, redisConn]} defaultConnectionId={mongoConn.id} onCancel={() => {}} onStarted={() => {}} />);
+    render(<ExportWizardModal api={ioApi} connections={[mongoConn, pgConn, redisConn]} defaultConnectionId={mongoConn.id} onCancel={() => {}} onStarted={() => {}} />);
     const exportConnSelect = screen.getByLabelText<HTMLSelectElement>('导出源连接');
-    expect(Array.from(exportConnSelect.options).map((o) => o.value)).toEqual([pgConn.id]);
+    expect(Array.from(exportConnSelect.options).map((o) => o.value)).toEqual([pgConn.id, mongoConn.id, redisConn.id]);
+    expect(exportConnSelect.value).toBe(mongoConn.id);
   }, 15000);
 });

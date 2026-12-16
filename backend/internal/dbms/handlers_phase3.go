@@ -10,6 +10,7 @@ import (
 	"remoteinstaller.local/core/internal/dbms/search"
 	"remoteinstaller.local/core/internal/dbms/syncengine"
 	"remoteinstaller.local/core/internal/rpc"
+	"remoteinstaller.local/core/internal/state"
 )
 
 // --- db.diff.* ---
@@ -37,6 +38,13 @@ func (s *Service) handleDiff(ctx context.Context, method string, raw json.RawMes
 			return nil, err
 		}
 		return map[string]string{"planId": planID}, nil
+
+	case "db.diff.dataRows":
+		var p syncengine.DataDiffRowsParams
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.syncEngine.QueryDataRows(p)
 
 	case "db.diff.cancel":
 		var p struct {
@@ -107,12 +115,53 @@ func (s *Service) handleMonitor(ctx context.Context, method string, raw json.Raw
 		}
 		return s.monitor.Variables(ctx, p)
 
+	case "db.monitor.setVariable":
+		var p monitor.SetVariableParams
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.monitor.SetVariable(ctx, p)
+
 	case "db.monitor.locks":
 		var p monitor.LocksParams
 		if err := rpc.Decode(raw, &p); err != nil {
 			return nil, err
 		}
 		return s.monitor.Locks(ctx, p)
+
+	case "db.monitor.slowQueries":
+		var p monitor.SlowQueriesParams
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.monitor.SlowQueries(ctx, p)
+
+	case "db.monitor.alertRule.list":
+		var p struct {
+			ConnectionID string `json:"connectionId"`
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.monitor.ListAlertRules(ctx, p.ConnectionID)
+
+	case "db.monitor.alertRule.save":
+		var p state.DbMonitorAlertRuleDraft
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.monitor.SaveAlertRule(ctx, p)
+
+	case "db.monitor.alertRule.delete":
+		var p idParams
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		deleted, err := s.monitor.DeleteAlertRule(ctx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": deleted}, nil
 
 	default:
 		return nil, rpc.Error("UNKNOWN_METHOD", "不受支持的数据库监控操作")

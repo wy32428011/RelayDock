@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"slices"
 	"strconv"
@@ -136,6 +137,70 @@ func (r mysqlReg) cleanup() {
 	}
 }
 
+// ResolveMySQLLocation parses a MySQL/MariaDB/TiDB timezone option (IANA zone name, "UTC", "Local",
+// or fixed offset like "+08:00" / "-05:00" / "UTC+8"). Invalid values gracefully fall back to UTC
+// and return a human-readable warning message.
+func ResolveMySQLLocation(tz string) (*time.Location, string) {
+	raw := strings.TrimSpace(tz)
+	if raw == "" || strings.EqualFold(raw, "UTC") || strings.EqualFold(raw, "Z") {
+		return time.UTC, ""
+	}
+	if strings.EqualFold(raw, "Local") || strings.EqualFold(raw, "SYSTEM") {
+		return time.Local, ""
+	}
+	if loc, err := time.LoadLocation(raw); err == nil && loc != nil {
+		return loc, ""
+	}
+	// Support fixed numeric UTC offsets like "+08:00", "-05:30", "UTC+8", "GMT+08:00"
+	clean := raw
+	for _, pfx := range []string{"UTC", "utc", "GMT", "gmt"} {
+		if strings.HasPrefix(clean, pfx) {
+			clean = strings.TrimSpace(strings.TrimPrefix(clean, pfx))
+			break
+		}
+	}
+	if len(clean) >= 2 && (clean[0] == '+' || clean[0] == '-') {
+		sign := 1
+		if clean[0] == '-' {
+			sign = -1
+		}
+		rest := clean[1:]
+		var hrs, mins int
+		var parseErr error
+		if hStr, mStr, ok := strings.Cut(rest, ":"); ok {
+			hrs, parseErr = strconv.Atoi(hStr)
+			if parseErr == nil {
+				mins, parseErr = strconv.Atoi(mStr)
+			}
+		} else {
+			hrs, parseErr = strconv.Atoi(rest)
+		}
+		if parseErr == nil && hrs >= 0 && hrs <= 14 && mins >= 0 && mins < 60 {
+			return time.FixedZone(raw, sign*(hrs*3600+mins*60)), ""
+		}
+	}
+	return time.UTC, fmt.Sprintf("无效的 MySQL 时区配置 %q，已自动回退为 UTC", raw)
+}
+
+func resolveMySQLTimezoneOption(cfg ResolvedConfig, mopts *MySQLOptions) string {
+	if mopts != nil && strings.TrimSpace(mopts.Timezone) != "" {
+		return strings.TrimSpace(mopts.Timezone)
+	}
+	if cfg.Options.TiDB != nil && strings.TrimSpace(cfg.Options.TiDB.Timezone) != "" {
+		return strings.TrimSpace(cfg.Options.TiDB.Timezone)
+	}
+	if cfg.Options.OceanBaseMySQL != nil && strings.TrimSpace(cfg.Options.OceanBaseMySQL.Timezone) != "" {
+		return strings.TrimSpace(cfg.Options.OceanBaseMySQL.Timezone)
+	}
+	if cfg.Options.MariaDB != nil && strings.TrimSpace(cfg.Options.MariaDB.Timezone) != "" {
+		return strings.TrimSpace(cfg.Options.MariaDB.Timezone)
+	}
+	if cfg.Options.MySQL != nil && strings.TrimSpace(cfg.Options.MySQL.Timezone) != "" {
+		return strings.TrimSpace(cfg.Options.MySQL.Timezone)
+	}
+	return ""
+}
+
 func buildMySQLConfig(cfg ResolvedConfig) (*mysql.Config, mysqlReg, error) {
 	host := strings.TrimSpace(cfg.Host)
 	if host == "" {
@@ -165,6 +230,13 @@ func buildMySQLConfig(cfg ResolvedConfig) (*mysql.Config, mysqlReg, error) {
 	mc.Timeout = timeout
 	mc.ParseTime = true
 	mc.Loc = time.UTC
+	if tzOpt := resolveMySQLTimezoneOption(cfg, mopts); tzOpt != "" {
+		loc, warn := ResolveMySQLLocation(tzOpt)
+		mc.Loc = loc
+		if warn != "" {
+			log.Printf("[dbms/mysql] %s", warn)
+		}
+	}
 	mc.AllowNativePasswords = true
 	if mopts != nil {
 		if mopts.AllowNativePasswords != nil {
@@ -268,6 +340,9 @@ func openMySQLDB(ctx context.Context, cfg ResolvedConfig, maxOpen int) (*sql.DB,
 }
 
 func (d *mysqlDriver) OpenPool(ctx context.Context, cfg ResolvedConfig) (Pool, error) {
+	if cfg.Dialer != nil && cfg.Dialer.HTTPTunnel != nil {
+		return openHTTPTunnelPool(ctx, cfg, d.engine, mysqlDialect{engine: d.engine}, mysqlCapabilities)
+	}
 	db, _, reg, version, err := openMySQLDB(ctx, cfg, 4)
 	if err != nil {
 		return nil, err
@@ -285,6 +360,9 @@ func (d *mysqlDriver) OpenPool(ctx context.Context, cfg ResolvedConfig) (Pool, e
 }
 
 func (d *mysqlDriver) OpenPinned(ctx context.Context, cfg ResolvedConfig) (PinnedConn, error) {
+	if cfg.Dialer != nil && cfg.Dialer.HTTPTunnel != nil {
+		return openHTTPTunnelPinned(ctx, cfg, d.engine, mysqlDialect{engine: d.engine}, mysqlCapabilities)
+	}
 	db, mc, reg, version, err := openMySQLDB(ctx, cfg, 2)
 	if err != nil {
 		return nil, err
@@ -830,6 +908,21 @@ func (i *mysqlIntrospector) ListObjects(ctx context.Context, database, _, kind, 
 			all = append(all, ObjectSummary{Kind: kind, Name: name, Database: dbName, Comment: cmt})
 		}
 
+	case "sequence":
+		rows, err := i.q.QueryContext(ctx, `SELECT TABLE_NAME, COALESCE(TABLE_COMMENT,'') FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'SEQUENCE' ORDER BY TABLE_NAME`, dbName)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var name, cmt string
+				if err := rows.Scan(&name, &cmt); err == nil {
+					if filterLower != "" && !strings.Contains(strings.ToLower(name), filterLower) {
+						continue
+					}
+					all = append(all, ObjectSummary{Kind: "sequence", Name: name, Database: dbName, Comment: cmt})
+				}
+			}
+		}
+
 	default:
 		return []ObjectSummary{}, 0, false, nil
 	}
@@ -856,12 +949,183 @@ func (i *mysqlIntrospector) InspectObject(ctx context.Context, database, _, kind
 		Triggers:    []TriggerDef{},
 	}
 
-	var tType, eng, col, cmt string
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "function", "procedure":
+		rType := strings.ToUpper(kind)
+		var body, dtd, det, sec, cmt, lang string
+		err := i.q.QueryRowContext(ctx, `SELECT COALESCE(ROUTINE_DEFINITION,''), COALESCE(DTD_IDENTIFIER,''),
+				COALESCE(IS_DETERMINISTIC,'NO'), COALESCE(SECURITY_TYPE,'DEFINER'), COALESCE(ROUTINE_COMMENT,''), COALESCE(ROUTINE_BODY,'SQL')
+			FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND ROUTINE_TYPE = ? AND ROUTINE_NAME = ?`, dbName, rType, name).
+			Scan(&body, &dtd, &det, &sec, &cmt, &lang)
+		if errors.Is(err, sql.ErrNoRows) {
+			return TableInspect{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("MySQL 中不存在 %s %s.%s", kind, dbName, name))
+		}
+		if err != nil {
+			return TableInspect{}, classifyMySQLErr(err)
+		}
+		rt := &RoutineDef{
+			Kind:          strings.ToLower(rType),
+			Name:          name,
+			ReturnType:    dtd,
+			Language:      lang,
+			Body:          body,
+			Deterministic: strings.EqualFold(det, "YES"),
+			Security:      sec,
+			Comment:       cmt,
+		}
+		if pRows, pErr := i.q.QueryContext(ctx, `SELECT COALESCE(PARAMETER_NAME,''), COALESCE(PARAMETER_MODE,'IN'), COALESCE(DTD_IDENTIFIER,''), ORDINAL_POSITION
+			FROM information_schema.PARAMETERS
+			WHERE SPECIFIC_SCHEMA = ? AND SPECIFIC_NAME = ? AND ROUTINE_TYPE = ?
+			ORDER BY ORDINAL_POSITION`, dbName, name, rType); pErr == nil {
+			for pRows.Next() {
+				var pName, pMode, pType string
+				var ord int
+				if pRows.Scan(&pName, &pMode, &pType, &ord) == nil {
+					if ord == 0 {
+						if rt.ReturnType == "" {
+							rt.ReturnType = pType
+						}
+						continue
+					}
+					mode := strings.ToUpper(strings.TrimSpace(pMode))
+					if mode == "" {
+						mode = "IN"
+					}
+					rt.Params = append(rt.Params, RoutineParam{Name: pName, Mode: mode, Type: pType})
+				}
+			}
+			_ = pRows.Close()
+		}
+		inspect.Kind = rt.Kind
+		inspect.Comment = cmt
+		inspect.Routine = rt
+		if ddl, dErr := i.GetDDL(ctx, dbName, "", rt.Kind, name); dErr == nil && ddl != "" {
+			inspect.DDL = ddl
+			inspect.Definition = ddl
+		} else if prev, pErr := PreviewDDL(i.dialect, DDLChangeSpec{Action: "create_" + rt.Kind, Database: dbName, Routine: rt}); pErr == nil {
+			inspect.DDL = prev.SQL
+			inspect.Definition = prev.SQL
+		}
+		return inspect, nil
+
+	case "trigger":
+		var tblName, timing, ev, stmt, orient string
+		err := i.q.QueryRowContext(ctx, `SELECT EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, COALESCE(ACTION_STATEMENT,''), COALESCE(ACTION_ORIENTATION,'ROW')
+			FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = ?`, dbName, name).
+			Scan(&tblName, &timing, &ev, &stmt, &orient)
+		if errors.Is(err, sql.ErrNoRows) {
+			return TableInspect{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("MySQL 中不存在触发器 %s.%s", dbName, name))
+		}
+		if err != nil {
+			return TableInspect{}, classifyMySQLErr(err)
+		}
+		en := true
+		fer := strings.EqualFold(orient, "ROW")
+		inspect.Kind = "trigger"
+		inspect.Triggers = []TriggerDef{{
+			Name:       name,
+			TableName:  tblName,
+			Timing:     timing,
+			Event:      ev,
+			Statement:  stmt,
+			ForEachRow: &fer,
+			Enabled:    &en,
+		}}
+		if ddl, dErr := i.GetDDL(ctx, dbName, "", "trigger", name); dErr == nil && ddl != "" {
+			inspect.DDL = ddl
+			inspect.Definition = ddl
+		}
+		return inspect, nil
+
+	case "event":
+		var body, evType, intVal, intField, execAt, starts, ends, onComp, status, cmt string
+		err := i.q.QueryRowContext(ctx, `SELECT COALESCE(EVENT_DEFINITION,''), COALESCE(EVENT_TYPE,''),
+				COALESCE(CAST(INTERVAL_VALUE AS CHAR),''), COALESCE(INTERVAL_FIELD,''),
+				COALESCE(CAST(EXECUTE_AT AS CHAR),''), COALESCE(CAST(STARTS AS CHAR),''), COALESCE(CAST(ENDS AS CHAR),''),
+				COALESCE(ON_COMPLETION,''), COALESCE(STATUS,'ENABLED'), COALESCE(EVENT_COMMENT,'')
+			FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ? AND EVENT_NAME = ?`, dbName, name).
+			Scan(&body, &evType, &intVal, &intField, &execAt, &starts, &ends, &onComp, &status, &cmt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return TableInspect{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("MySQL 中不存在定时事件 %s.%s", dbName, name))
+		}
+		if err != nil {
+			return TableInspect{}, classifyMySQLErr(err)
+		}
+		sched := ""
+		if strings.EqualFold(evType, "RECURRING") && intVal != "" && intField != "" {
+			sched = fmt.Sprintf("EVERY %s %s", intVal, intField)
+		} else if execAt != "" {
+			sched = fmt.Sprintf("AT '%s'", execAt)
+		}
+		inspect.Kind = "event"
+		inspect.Comment = cmt
+		inspect.Event = &EventDef{
+			Name:         name,
+			Schedule:     sched,
+			Body:         body,
+			Status:       status,
+			OnCompletion: onComp,
+			Starts:       starts,
+			Ends:         ends,
+			Comment:      cmt,
+		}
+		if ddl, dErr := i.GetDDL(ctx, dbName, "", "event", name); dErr == nil && ddl != "" {
+			inspect.DDL = ddl
+			inspect.Definition = ddl
+		}
+		return inspect, nil
+
+	case "sequence":
+		seqDef := &SequenceDef{Name: name}
+		target := i.dialect.QuoteTable(dbName, "", name)
+		var nextNotCached, minV, maxV, startV, incV, cacheV sql.NullInt64
+		var cycleOpt sql.NullInt64
+		if err := i.q.QueryRowContext(ctx, `SELECT next_not_cached_value, minimum_value, maximum_value, start_value, increment, cache_size, cycle_option FROM `+target).
+			Scan(&nextNotCached, &minV, &maxV, &startV, &incV, &cacheV, &cycleOpt); err == nil {
+			if nextNotCached.Valid {
+				v := nextNotCached.Int64
+				seqDef.CurrentValue = &v
+			}
+			if minV.Valid {
+				v := minV.Int64
+				seqDef.MinValue = &v
+			}
+			if maxV.Valid {
+				v := maxV.Int64
+				seqDef.MaxValue = &v
+			}
+			if startV.Valid {
+				v := startV.Int64
+				seqDef.StartWith = &v
+			}
+			if incV.Valid {
+				v := incV.Int64
+				seqDef.IncrementBy = &v
+			}
+			if cacheV.Valid {
+				v := cacheV.Int64
+				seqDef.CacheSize = &v
+			}
+			seqDef.Cycle = cycleOpt.Valid && cycleOpt.Int64 != 0
+		}
+		ddl, dErr := i.GetDDL(ctx, dbName, "", "sequence", name)
+		if dErr != nil && seqDef.StartWith == nil && seqDef.CurrentValue == nil {
+			return TableInspect{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("MySQL/MariaDB 中不存在序列 %s.%s", dbName, name))
+		}
+		inspect.Kind = "sequence"
+		inspect.Sequence = seqDef
+		inspect.DDL = ddl
+		inspect.Definition = ddl
+		return inspect, nil
+	}
+
+	var tType, eng, col, cmt, rowFmt, createOpts string
 	var rowEst, dataLen, idxLen sql.NullInt64
 	var autoInc sql.NullInt64
-	err := i.q.QueryRowContext(ctx, `SELECT TABLE_TYPE, COALESCE(ENGINE,''), COALESCE(TABLE_COLLATION,''), COALESCE(TABLE_COMMENT,''), TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, AUTO_INCREMENT
+	err := i.q.QueryRowContext(ctx, `SELECT TABLE_TYPE, COALESCE(ENGINE,''), COALESCE(TABLE_COLLATION,''), COALESCE(TABLE_COMMENT,''),
+			TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, AUTO_INCREMENT, COALESCE(ROW_FORMAT,''), COALESCE(CREATE_OPTIONS,'')
 		FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`, dbName, name).
-		Scan(&tType, &eng, &col, &cmt, &rowEst, &dataLen, &idxLen, &autoInc)
+		Scan(&tType, &eng, &col, &cmt, &rowEst, &dataLen, &idxLen, &autoInc, &rowFmt, &createOpts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TableInspect{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("MySQL 中不存在对象 %s.%s", dbName, name))
 	}
@@ -875,7 +1139,15 @@ func (i *mysqlIntrospector) InspectObject(ctx context.Context, database, _, kind
 	}
 	inspect.StorageEngine = eng
 	inspect.Collation = col
+	if idx := strings.IndexByte(col, '_'); idx > 0 {
+		inspect.Charset = col[:idx]
+	}
 	inspect.Comment = cmt
+	inspect.RowFormat = rowFmt
+	if comp, ts := ParseMySQLCreateOptions(createOpts); comp != "" || ts != "" {
+		inspect.Compression = comp
+		inspect.Tablespace = ts
+	}
 	if rowEst.Valid {
 		v := rowEst.Int64
 		inspect.RowCountEstimate = &v
@@ -1012,6 +1284,77 @@ func (i *mysqlIntrospector) InspectObject(ctx context.Context, database, _, kind
 		_ = trigRows.Close()
 	}
 
+	// Partitions (MySQL/MariaDB/TiDB information_schema.PARTITIONS)
+	if inspect.Kind == "table" {
+		partRows, pErr := i.q.QueryContext(ctx, `SELECT PARTITION_NAME, COALESCE(SUBPARTITION_NAME,''),
+				COALESCE(PARTITION_METHOD,''), COALESCE(SUBPARTITION_METHOD,''),
+				COALESCE(PARTITION_EXPRESSION,''), COALESCE(SUBPARTITION_EXPRESSION,''),
+				COALESCE(PARTITION_DESCRIPTION,''), COALESCE(TABLE_ROWS,0), COALESCE(DATA_LENGTH,0),
+				COALESCE(PARTITION_COMMENT,'')
+			FROM information_schema.PARTITIONS
+			WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND PARTITION_NAME IS NOT NULL
+			ORDER BY PARTITION_ORDINAL_POSITION, SUBPARTITION_ORDINAL_POSITION`, dbName, name)
+		if pErr == nil {
+			partMap := map[string]*PartitionDef{}
+			var partOrder []string
+			for partRows.Next() {
+				var pName, spName, pMeth, spMeth, pExpr, spExpr, pDesc, pCmt string
+				var pRowsEst, pDataLen int64
+				if partRows.Scan(&pName, &spName, &pMeth, &spMeth, &pExpr, &spExpr, &pDesc, &pRowsEst, &pDataLen, &pCmt) == nil {
+					if inspect.PartitionStrategy == "" && pMeth != "" {
+						inspect.PartitionStrategy = strings.ToUpper(strings.TrimSpace(pMeth))
+					}
+					if inspect.PartitionExpression == "" && pExpr != "" {
+						inspect.PartitionExpression = strings.TrimSpace(pExpr)
+					}
+					if inspect.SubpartitionStrategy == "" && spMeth != "" {
+						inspect.SubpartitionStrategy = strings.ToUpper(strings.TrimSpace(spMeth))
+					}
+					if inspect.SubpartitionExpression == "" && spExpr != "" {
+						inspect.SubpartitionExpression = strings.TrimSpace(spExpr)
+					}
+					pEntry, ok := partMap[pName]
+					if !ok {
+						rc, db := pRowsEst, pDataLen
+						pEntry = &PartitionDef{
+							Name:             pName,
+							Method:           strings.ToUpper(strings.TrimSpace(pMeth)),
+							Expression:       strings.TrimSpace(pExpr),
+							Values:           strings.TrimSpace(pDesc),
+							Comment:          pCmt,
+							RowCountEstimate: &rc,
+							DataBytes:        &db,
+						}
+						partMap[pName] = pEntry
+						partOrder = append(partOrder, pName)
+					} else if spName != "" {
+						if pEntry.RowCountEstimate != nil {
+							*pEntry.RowCountEstimate += pRowsEst
+						}
+						if pEntry.DataBytes != nil {
+							*pEntry.DataBytes += pDataLen
+						}
+					}
+					if spName != "" {
+						rc, db := pRowsEst, pDataLen
+						pEntry.Subpartitions = append(pEntry.Subpartitions, PartitionDef{
+							Name:             spName,
+							Method:           strings.ToUpper(strings.TrimSpace(spMeth)),
+							Expression:       strings.TrimSpace(spExpr),
+							Comment:          pCmt,
+							RowCountEstimate: &rc,
+							DataBytes:        &db,
+						})
+					}
+				}
+			}
+			_ = partRows.Close()
+			for _, pn := range partOrder {
+				inspect.Partitions = append(inspect.Partitions, *partMap[pn])
+			}
+		}
+	}
+
 	if ddl, err := i.GetDDL(ctx, dbName, "", inspect.Kind, name); err == nil {
 		inspect.DDL = ddl
 		if inspect.Kind == "view" {
@@ -1052,6 +1395,9 @@ func (i *mysqlIntrospector) GetDDL(ctx context.Context, database, _, kind, name 
 	case "event":
 		query = "SHOW CREATE EVENT " + target
 		ddlCol = 3
+	case "sequence":
+		query = "SHOW CREATE SEQUENCE " + target
+		ddlCol = 1
 	default:
 		return "", rpc.Error("BAD_PARAMS", "MySQL 不支持查看该对象的 DDL")
 	}
@@ -1071,6 +1417,14 @@ func (i *mysqlIntrospector) GetDDL(ctx context.Context, database, _, kind, name 
 	}
 	if err := rows.Scan(ptrs...); err != nil {
 		return "", err
+	}
+	for idx, cName := range cols {
+		lc := strings.ToLower(strings.TrimSpace(cName))
+		if strings.HasPrefix(lc, "create ") || lc == "sql original statement" {
+			if vals[idx].Valid && vals[idx].String != "" {
+				return vals[idx].String, nil
+			}
+		}
 	}
 	if ddlCol < len(vals) {
 		return vals[ddlCol].String, nil

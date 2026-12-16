@@ -25,11 +25,393 @@ import type {
 import type {
   DbBottomTab,
   DbLogMessage,
+  DbOverviewViewMode,
   DbSidebarTab,
   DbSplitMode,
   DbTab,
   DbTreeSelection,
 } from './types';
+
+export const DB_SESSION_STORAGE_KEY = 'relaydock.db.session.v1';
+export const DB_SESSION_MAX_SQL_BYTES = 128 * 1024;
+const MAX_PERSISTED_TABS = 64;
+const MAX_PERSISTED_EXPANDED_NODES = 500;
+
+export interface DbPersistedWorkspaceSession {
+  version: 1;
+  tabs: DbTab[];
+  activeTabId?: string;
+  secondaryTabId?: string;
+  splitMode: DbSplitMode;
+  sidebarOpen: boolean;
+  sidebarWidth: number;
+  bottomDockOpen: boolean;
+  bottomDockHeight: number;
+  expandedNodes: Record<string, boolean>;
+  overviewViewMode: DbOverviewViewMode;
+  rightInspectorOpen: boolean;
+  rightInspectorWidth: number;
+}
+
+const CONNECTION_REQUIRED_TAB_KINDS = new Set<DbTab['kind']>([
+  'overview',
+  'table',
+  'query',
+  'console',
+  'redis',
+  'designer',
+  'mongo',
+  'elasticsearch',
+]);
+
+const VALID_OVERVIEW_MODES = new Set<DbOverviewViewMode>(['icons', 'list', 'details']);
+const VALID_SPLIT_MODES = new Set<DbSplitMode>(['single', 'split-h']);
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+function asNonEmptyString(value: unknown, maxLen = 512): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLen) return undefined;
+  return trimmed;
+}
+
+function asOptionalString(value: unknown, maxLen = 512): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (value.length === 0 || value.length > maxLen) return undefined;
+  return value;
+}
+
+function asStringArray(value: unknown, maxItems = 256): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out = value
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0 && item.length <= 256)
+    .slice(0, maxItems);
+  return out.length > 0 ? out : undefined;
+}
+
+function sanitizeTabForPersistence(raw: unknown, validConnectionIds?: ReadonlySet<string>): DbTab | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  const id = asNonEmptyString(rec.id, 512);
+  const title = asNonEmptyString(rec.title, 256);
+  const kind = typeof rec.kind === 'string' ? rec.kind : '';
+  const connectionId = typeof rec.connectionId === 'string' && rec.connectionId.length <= 256 ? rec.connectionId : '';
+  if (!id || !title || !kind) return null;
+
+  if (CONNECTION_REQUIRED_TAB_KINDS.has(kind as DbTab['kind'])) {
+    if (!connectionId) return null;
+    if (validConnectionIds && !validConnectionIds.has(connectionId)) return null;
+  }
+
+  const base = {
+    id,
+    title,
+    ...(rec.pinned === true ? { pinned: true } : {}),
+    connectionId: validConnectionIds && connectionId && !validConnectionIds.has(connectionId) ? '' : connectionId,
+    ...(asOptionalString(rec.database, 256) ? { database: asOptionalString(rec.database, 256) } : {}),
+    ...(asOptionalString(rec.schema, 256) ? { schema: asOptionalString(rec.schema, 256) } : {}),
+  };
+
+  switch (kind) {
+    case 'overview': {
+      const objectKind = asNonEmptyString(rec.objectKind, 64);
+      if (!objectKind) return null;
+      return { ...base, kind: 'overview', objectKind: objectKind as Extract<DbTab, { kind: 'overview' }>['objectKind'] };
+    }
+    case 'table': {
+      const table = asNonEmptyString(rec.table, 256);
+      const objectKind = rec.objectKind === 'view' || rec.objectKind === 'materialized_view' ? rec.objectKind : 'table';
+      if (!table) return null;
+      return { ...base, kind: 'table', table, objectKind };
+    }
+    case 'query': {
+      const rawSql = typeof rec.sql === 'string' ? rec.sql : '';
+      const safeSql = utf8ByteLength(rawSql) <= DB_SESSION_MAX_SQL_BYTES ? rawSql : '';
+      const savedQueryId = asOptionalString(rec.savedQueryId, 256);
+      const initialMode = rec.initialMode === 'builder' ? 'builder' : 'sql';
+      return {
+        ...base,
+        kind: 'query',
+        sql: safeSql,
+        ...(savedQueryId ? { savedQueryId } : {}),
+        ...(rec.dirty === true && safeSql.length > 0 ? { dirty: true } : {}),
+        ...(rec.snippetsOpen === true ? { snippetsOpen: true } : {}),
+        initialMode,
+      };
+    }
+    case 'console':
+      return { ...base, kind: 'console' };
+    case 'redis': {
+      const redisDb = typeof rec.redisDb === 'number' && Number.isInteger(rec.redisDb) && rec.redisDb >= 0 && rec.redisDb <= 1024
+        ? rec.redisDb
+        : 0;
+      const sub = rec.initialSubMode === 'cli' || rec.initialSubMode === 'info' || rec.initialSubMode === 'pubsub'
+        ? rec.initialSubMode
+        : 'browse';
+      return { ...base, kind: 'redis', redisDb, initialSubMode: sub };
+    }
+    case 'designer': {
+      const ok = rec.objectKind;
+      if (
+        ok !== 'table' && ok !== 'view' && ok !== 'materialized_view' &&
+        ok !== 'function' && ok !== 'procedure' && ok !== 'event' && ok !== 'sequence'
+      ) {
+        return null;
+      }
+      const objectName = asOptionalString(rec.objectName, 256);
+      return {
+        ...base,
+        kind: 'designer',
+        objectKind: ok,
+        ...(objectName ? { objectName } : {}),
+        ...(rec.isNew === true ? { isNew: true } : {}),
+      };
+    }
+    case 'mongo': {
+      const database = asNonEmptyString(rec.database, 256) ?? 'admin';
+      const collection = asOptionalString(rec.collection, 256);
+      const sub = rec.initialSubTab === 'aggregate' || rec.initialSubTab === 'indexes' || rec.initialSubTab === 'gridfs'
+        ? rec.initialSubTab
+        : 'documents';
+      return {
+        ...base,
+        kind: 'mongo',
+        database,
+        ...(collection ? { collection } : {}),
+        initialSubTab: sub,
+      };
+    }
+    case 'transfer':
+    case 'schema_sync':
+    case 'data_sync': {
+      const targetConnectionId = asOptionalString(rec.targetConnectionId, 256);
+      const validTarget = targetConnectionId && (!validConnectionIds || validConnectionIds.has(targetConnectionId))
+        ? targetConnectionId
+        : undefined;
+      return {
+        ...base,
+        kind,
+        ...(validTarget ? { targetConnectionId: validTarget } : {}),
+        ...(asOptionalString(rec.targetDatabase, 256) ? { targetDatabase: asOptionalString(rec.targetDatabase, 256) } : {}),
+        ...(asOptionalString(rec.targetSchema, 256) ? { targetSchema: asOptionalString(rec.targetSchema, 256) } : {}),
+        ...(asStringArray(rec.defaultTables) ? { defaultTables: asStringArray(rec.defaultTables) } : {}),
+      };
+    }
+    case 'data_gen':
+      return {
+        ...base,
+        kind: 'data_gen',
+        ...(asStringArray(rec.defaultTables) ? { defaultTables: asStringArray(rec.defaultTables) } : {}),
+      };
+    case 'monitor':
+      return { ...base, kind: 'monitor' };
+    case 'user_admin':
+      return { ...base, kind: 'user_admin' };
+    case 'global_search': {
+      const connIds = asStringArray(rec.defaultConnectionIds)?.filter((cid) => !validConnectionIds || validConnectionIds.has(cid));
+      const initialQuery = asOptionalString(rec.initialQuery, 512);
+      return {
+        ...base,
+        kind: 'global_search',
+        ...(connIds && connIds.length > 0 ? { defaultConnectionIds: connIds } : {}),
+        ...(initialQuery ? { initialQuery } : {}),
+      };
+    }
+    case 'modeler':
+      return {
+        ...base,
+        kind: 'modeler',
+        ...(asOptionalString(rec.modelId, 256) ? { modelId: asOptionalString(rec.modelId, 256) } : {}),
+      };
+    case 'bi_dashboard':
+      return {
+        ...base,
+        kind: 'bi_dashboard',
+        ...(asOptionalString(rec.workspaceId, 256) ? { workspaceId: asOptionalString(rec.workspaceId, 256) } : {}),
+        ...(asOptionalString(rec.dashboardId, 256) ? { dashboardId: asOptionalString(rec.dashboardId, 256) } : {}),
+      };
+    case 'automation':
+      return {
+        ...base,
+        kind: 'automation',
+        ...(asOptionalString(rec.batchId, 256) ? { batchId: asOptionalString(rec.batchId, 256) } : {}),
+      };
+    case 'elasticsearch': {
+      const sub = rec.initialSubTab === 'indices' || rec.initialSubTab === 'search' || rec.initialSubTab === 'rest'
+        ? rec.initialSubTab
+        : 'health';
+      const initialIndex = asOptionalString(rec.initialIndex, 256);
+      return {
+        ...base,
+        kind: 'elasticsearch',
+        initialSubTab: sub,
+        ...(initialIndex ? { initialIndex } : {}),
+      };
+    }
+    case 'workspace_sync': {
+      const sec = rec.initialSection === 'ncx' || rec.initialSection === 'sync' ? rec.initialSection : 'rdws';
+      return { ...base, kind: 'workspace_sync', initialSection: sec };
+    }
+    default:
+      return null;
+  }
+}
+
+function sanitizeExpandedNodes(raw: unknown): Record<string, boolean> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, boolean> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= MAX_PERSISTED_EXPANDED_NODES) break;
+    if (typeof v !== 'boolean' || !k || k.length > 512) continue;
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (v) {
+      out[k] = true;
+      count++;
+    }
+  }
+  return out;
+}
+
+function clampNumber(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(val)));
+}
+
+function getStorage(): Storage | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function buildPersistedWorkspaceSession(
+  state: Pick<
+    DbWorkspaceStoreState,
+    | 'tabs'
+    | 'activeTabId'
+    | 'secondaryTabId'
+    | 'splitMode'
+    | 'sidebarOpen'
+    | 'sidebarWidth'
+    | 'bottomDockOpen'
+    | 'bottomDockHeight'
+    | 'expandedNodes'
+    | 'overviewViewMode'
+    | 'rightInspectorOpen'
+    | 'rightInspectorWidth'
+  >,
+): DbPersistedWorkspaceSession {
+  const safeTabs: DbTab[] = [];
+  const seenIds = new Set<string>();
+  for (const tab of state.tabs) {
+    if (safeTabs.length >= MAX_PERSISTED_TABS) break;
+    const cleaned = sanitizeTabForPersistence(tab);
+    if (!cleaned || seenIds.has(cleaned.id)) continue;
+    seenIds.add(cleaned.id);
+    safeTabs.push(cleaned);
+  }
+  const activeTabId = state.activeTabId && seenIds.has(state.activeTabId) ? state.activeTabId : safeTabs[0]?.id;
+  const secondaryTabId = state.secondaryTabId && seenIds.has(state.secondaryTabId) ? state.secondaryTabId : undefined;
+  return {
+    version: 1,
+    tabs: safeTabs,
+    ...(activeTabId ? { activeTabId } : {}),
+    ...(secondaryTabId ? { secondaryTabId } : {}),
+    splitMode: VALID_SPLIT_MODES.has(state.splitMode) ? state.splitMode : 'single',
+    sidebarOpen: Boolean(state.sidebarOpen),
+    sidebarWidth: clampNumber(state.sidebarWidth, 220, 480, 276),
+    bottomDockOpen: Boolean(state.bottomDockOpen),
+    bottomDockHeight: clampNumber(state.bottomDockHeight, 140, 480, 220),
+    expandedNodes: sanitizeExpandedNodes(state.expandedNodes),
+    overviewViewMode: VALID_OVERVIEW_MODES.has(state.overviewViewMode) ? state.overviewViewMode : 'details',
+    rightInspectorOpen: Boolean(state.rightInspectorOpen),
+    rightInspectorWidth: clampNumber(state.rightInspectorWidth, 220, 520, 300),
+  };
+}
+
+export function saveWorkspaceSession(
+  state?: Parameters<typeof buildPersistedWorkspaceSession>[0],
+): boolean {
+  const storage = getStorage();
+  if (!storage) return false;
+  try {
+    const payload = buildPersistedWorkspaceSession(state ?? useDbStore.getState());
+    storage.setItem(DB_SESSION_STORAGE_KEY, JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadWorkspaceSession(validConnectionIds?: ReadonlySet<string>): DbPersistedWorkspaceSession | null {
+  const storage = getStorage();
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(DB_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    if (rec.version !== 1) return null;
+
+    const rawTabs = Array.isArray(rec.tabs) ? rec.tabs : [];
+    const safeTabs: DbTab[] = [];
+    const seenIds = new Set<string>();
+    for (const item of rawTabs) {
+      if (safeTabs.length >= MAX_PERSISTED_TABS) break;
+      const cleaned = sanitizeTabForPersistence(item, validConnectionIds);
+      if (!cleaned || seenIds.has(cleaned.id)) continue;
+      seenIds.add(cleaned.id);
+      safeTabs.push(cleaned);
+    }
+
+    const activeTabId = typeof rec.activeTabId === 'string' && seenIds.has(rec.activeTabId)
+      ? rec.activeTabId
+      : safeTabs[0]?.id;
+    const secondaryTabId = typeof rec.secondaryTabId === 'string' && seenIds.has(rec.secondaryTabId)
+      ? rec.secondaryTabId
+      : undefined;
+    const splitMode: DbSplitMode = rec.splitMode === 'split-h' ? 'split-h' : 'single';
+    const overviewViewMode: DbOverviewViewMode =
+      rec.overviewViewMode === 'icons' || rec.overviewViewMode === 'list' || rec.overviewViewMode === 'details'
+        ? rec.overviewViewMode
+        : 'details';
+
+    return {
+      version: 1,
+      tabs: safeTabs,
+      ...(activeTabId ? { activeTabId } : {}),
+      ...(secondaryTabId ? { secondaryTabId } : {}),
+      splitMode,
+      sidebarOpen: typeof rec.sidebarOpen === 'boolean' ? rec.sidebarOpen : true,
+      sidebarWidth: clampNumber(rec.sidebarWidth, 220, 480, 276),
+      bottomDockOpen: typeof rec.bottomDockOpen === 'boolean' ? rec.bottomDockOpen : false,
+      bottomDockHeight: clampNumber(rec.bottomDockHeight, 140, 480, 220),
+      expandedNodes: sanitizeExpandedNodes(rec.expandedNodes),
+      overviewViewMode,
+      rightInspectorOpen: typeof rec.rightInspectorOpen === 'boolean' ? rec.rightInspectorOpen : true,
+      rightInspectorWidth: clampNumber(rec.rightInspectorWidth, 220, 520, 300),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearWorkspaceSession(): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    storage.removeItem(DB_SESSION_STORAGE_KEY);
+  } catch {
+    /* ignore storage errors */
+  }
+}
 
 export interface DbGlobalSearchSnapshot {
   selectedConnIds: string[];
@@ -78,6 +460,9 @@ export interface DbWorkspaceStoreState {
   sidebarOpen: boolean;
   sidebarWidth: number;
   inspectorOpen: boolean;
+  rightInspectorOpen: boolean;
+  rightInspectorWidth: number;
+  overviewViewMode: DbOverviewViewMode;
   searchQuery: string;
   onlineOnly: boolean;
   hostFilterId?: string;
@@ -126,6 +511,10 @@ export interface DbWorkspaceStoreState {
   setSidebarWidth: (width: number) => void;
   setInspectorOpen: (open: boolean) => void;
   toggleInspector: () => void;
+  setRightInspectorOpen: (open: boolean) => void;
+  toggleRightInspector: () => void;
+  setRightInspectorWidth: (width: number) => void;
+  setOverviewViewMode: (mode: DbOverviewViewMode) => void;
   setSearchQuery: (query: string) => void;
   setOnlineOnly: (onlineOnly: boolean) => void;
   setHostFilterId: (hostId?: string) => void;
@@ -155,7 +544,8 @@ export interface DbWorkspaceStoreState {
   setBottomTab: (tab: DbBottomTab) => void;
   pushMessage: (level: DbLogMessage['level'], source: string, text: string) => void;
   clearMessages: () => void;
-  reset: () => void;
+  hydrateWorkspaceSession: (session: DbPersistedWorkspaceSession) => void;
+  reset: (opts?: { keepPersisted?: boolean }) => void;
 }
 
 const MAX_MESSAGES = 300;
@@ -185,6 +575,9 @@ function createInitialState() {
     sidebarOpen: true,
     sidebarWidth: 276,
     inspectorOpen: true,
+    rightInspectorOpen: true,
+    rightInspectorWidth: 300,
+    overviewViewMode: 'details' as DbOverviewViewMode,
     searchQuery: '',
     onlineOnly: false,
     hostFilterId: undefined as string | undefined,
@@ -367,6 +760,10 @@ export const useDbStore = create<DbWorkspaceStoreState>((set) => ({
   setSidebarWidth: (width) => set({ sidebarWidth: Math.min(480, Math.max(220, Math.round(width))) }),
   setInspectorOpen: (inspectorOpen) => set({ inspectorOpen }),
   toggleInspector: () => set((state) => ({ inspectorOpen: !state.inspectorOpen })),
+  setRightInspectorOpen: (rightInspectorOpen) => set({ rightInspectorOpen }),
+  toggleRightInspector: () => set((state) => ({ rightInspectorOpen: !state.rightInspectorOpen })),
+  setRightInspectorWidth: (width) => set({ rightInspectorWidth: Math.min(520, Math.max(220, Math.round(width))) }),
+  setOverviewViewMode: (overviewViewMode) => set({ overviewViewMode }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   setOnlineOnly: (onlineOnly) => set({ onlineOnly }),
   setHostFilterId: (hostFilterId) => set({ hostFilterId }),
@@ -504,8 +901,26 @@ export const useDbStore = create<DbWorkspaceStoreState>((set) => ({
       ].slice(0, MAX_MESSAGES),
     })),
   clearMessages: () => set({ messages: [] }),
-  reset: () => {
+  hydrateWorkspaceSession: (session) =>
+    set((state) => ({
+      tabs: state.tabs.length > 0 ? state.tabs : session.tabs,
+      activeTabId: state.tabs.length > 0 ? state.activeTabId : session.activeTabId,
+      secondaryTabId: state.tabs.length > 0 ? state.secondaryTabId : session.secondaryTabId,
+      splitMode: session.splitMode,
+      sidebarOpen: session.sidebarOpen,
+      sidebarWidth: session.sidebarWidth,
+      bottomDockOpen: session.bottomDockOpen,
+      bottomDockHeight: session.bottomDockHeight,
+      expandedNodes: Object.keys(state.expandedNodes).length > 0 ? state.expandedNodes : session.expandedNodes,
+      overviewViewMode: session.overviewViewMode,
+      rightInspectorOpen: session.rightInspectorOpen,
+      rightInspectorWidth: session.rightInspectorWidth,
+    })),
+  reset: (opts) => {
     notifiedAutomationRunKeys.clear();
+    if (!opts?.keepPersisted) {
+      clearWorkspaceSession();
+    }
     set(createInitialState());
   },
 }));

@@ -206,25 +206,158 @@ func EstimateRowJSONBytes(row []any) int {
 	return total
 }
 
+// ScanRowRaw scans the current row from *sql.Rows without truncating large text or binary BLOBs.
+// Strings of arbitrary length and raw []byte binary payloads are preserved losslessly (with []byte
+// copied away from driver-reused buffers) so exports, transfers, data sync, and SQL dumps never
+// degrade values into 512B/256B LobRef previews.
+func ScanRowRaw(rows *sql.Rows, colTypes []*sql.ColumnType) ([]any, error) {
+	if rows == nil {
+		return nil, fmt.Errorf("sql.Rows is nil")
+	}
+	var count int
+	if len(colTypes) > 0 {
+		count = len(colTypes)
+	} else {
+		names, err := rows.Columns()
+		if err != nil {
+			return nil, err
+		}
+		count = len(names)
+		if ct, err := rows.ColumnTypes(); err == nil {
+			colTypes = ct
+		}
+	}
+	vals := make([]any, count)
+	ptrs := make([]any, count)
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	if err := rows.Scan(ptrs...); err != nil {
+		return nil, err
+	}
+	out := make([]any, count)
+	for i, raw := range vals {
+		var dbType string
+		if i < len(colTypes) && colTypes[i] != nil {
+			dbType = colTypes[i].DatabaseTypeName()
+		}
+		out[i] = normalizeRawCell(raw, MapCanonicalTypeCommon(dbType) == "binary")
+	}
+	return out, nil
+}
+
+// normalizeRawCell converts a raw driver value into a lossless Go value (preserving full
+// strings and full copied []byte payloads without ever creating truncated LobRef previews).
+func normalizeRawCell(raw any, binaryCol bool) any {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v
+	case int:
+		return int64(v)
+	case int8:
+		return int64(v)
+	case int16:
+		return int64(v)
+	case int32:
+		return int64(v)
+	case int64:
+		return v
+	case uint:
+		return uint64(v)
+	case uint8:
+		return uint64(v)
+	case uint16:
+		return uint64(v)
+	case uint32:
+		return uint64(v)
+	case uint64:
+		return v
+	case float32:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Sprintf("%v", f)
+		}
+		return f
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Sprintf("%v", v)
+		}
+		return v
+	case time.Time:
+		if v.Nanosecond() == 0 {
+			return v.Format(time.RFC3339)
+		}
+		return v.Format(time.RFC3339Nano)
+	case sql.RawBytes:
+		cp := make([]byte, len(v))
+		copy(cp, v)
+		if binaryCol || !utf8.Valid(cp) || bytes.IndexByte(cp, 0) >= 0 {
+			return cp
+		}
+		return string(cp)
+	case []byte:
+		cp := make([]byte, len(v))
+		copy(cp, v)
+		if binaryCol || !utf8.Valid(cp) || bytes.IndexByte(cp, 0) >= 0 {
+			return cp
+		}
+		return string(cp)
+	case string:
+		if binaryCol || !utf8.ValidString(v) {
+			return []byte(v)
+		}
+		return v
+	default:
+		if b, err := json.Marshal(v); err == nil {
+			return string(b)
+		}
+		return fmt.Sprint(v)
+	}
+}
+
+// ScanStreamRowRaw scans a complete untruncated row from any RowStream, using RawRowScanner
+// when supported so large strings and binary BLOBs are never truncated.
+func ScanStreamRowRaw(stream RowStream) ([]any, error) {
+	if rs, ok := stream.(RawRowScanner); ok {
+		return rs.ScanRowRaw()
+	}
+	return stream.ScanRow(nil)
+}
+
 // SQLRowsStream adapts a standard *sql.Rows into a driver.RowStream.
 type SQLRowsStream struct {
-	rows *sql.Rows
-	cols []QueryColumn
-	vals []any
-	ptrs []any
+	rows     *sql.Rows
+	dialect  Dialect
+	colTypes []*sql.ColumnType
+	cols     []QueryColumn
+	vals     []any
+	ptrs     []any
 }
 
 // NewSQLRowsStream builds a RowStream from *sql.Rows using the provided dialect for type mapping.
 func NewSQLRowsStream(rows *sql.Rows, dialect Dialect) (*SQLRowsStream, error) {
-	colTypes, err := rows.ColumnTypes()
-	if err != nil {
+	s := &SQLRowsStream{
+		rows:    rows,
+		dialect: dialect,
+	}
+	if err := s.initColumns(); err != nil {
 		_ = rows.Close()
 		return nil, err
 	}
-	names, err := rows.Columns()
+	return s, nil
+}
+
+func (s *SQLRowsStream) initColumns() error {
+	colTypes, err := s.rows.ColumnTypes()
 	if err != nil {
-		_ = rows.Close()
-		return nil, err
+		return err
+	}
+	names, err := s.rows.Columns()
+	if err != nil {
+		return err
 	}
 	cols := make([]QueryColumn, len(names))
 	for i, name := range names {
@@ -236,7 +369,10 @@ func NewSQLRowsStream(rows *sql.Rows, dialect Dialect) (*SQLRowsStream, error) {
 				nullable = n
 			}
 		}
-		canon := dialect.MapCanonicalType(dbType)
+		canon := MapCanonicalTypeCommon(dbType)
+		if s.dialect != nil {
+			canon = s.dialect.MapCanonicalType(dbType)
+		}
 		cols[i] = QueryColumn{
 			Name:          name,
 			OriginalName:  name,
@@ -251,12 +387,22 @@ func NewSQLRowsStream(rows *sql.Rows, dialect Dialect) (*SQLRowsStream, error) {
 	for i := range vals {
 		ptrs[i] = &vals[i]
 	}
-	return &SQLRowsStream{
-		rows: rows,
-		cols: cols,
-		vals: vals,
-		ptrs: ptrs,
-	}, nil
+	s.colTypes = colTypes
+	s.cols = cols
+	s.vals = vals
+	s.ptrs = ptrs
+	return nil
+}
+
+// NextResultSet advances *sql.Rows to the next result set and refreshes column metadata.
+func (s *SQLRowsStream) NextResultSet() bool {
+	if s.rows == nil || !s.rows.NextResultSet() {
+		return false
+	}
+	if err := s.initColumns(); err != nil {
+		return false
+	}
+	return true
 }
 
 func (s *SQLRowsStream) Columns() []QueryColumn { return s.cols }
@@ -276,4 +422,9 @@ func (s *SQLRowsStream) ScanRow(reg CellRegistrar) ([]any, error) {
 		out[i] = NormalizeCell(raw, s.cols[i], reg)
 	}
 	return out, nil
+}
+
+// ScanRowRaw scans a lossless raw row preserving full strings and []byte BLOBs.
+func (s *SQLRowsStream) ScanRowRaw() ([]any, error) {
+	return ScanRowRaw(s.rows, s.colTypes)
 }

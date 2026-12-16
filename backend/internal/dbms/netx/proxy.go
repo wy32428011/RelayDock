@@ -24,8 +24,52 @@ type ProxyResolver interface {
 	ResolveProxy(context.Context) (*url.URL, bool, error)
 }
 
+// ProxyConfig holds per-connection proxy settings (Password stays strictly in memory).
+type ProxyConfig struct {
+	Enabled  bool
+	Scheme   string // http | https | socks5 | socks5h
+	Host     string
+	Port     int
+	Username string
+	Password string
+}
+
+// ValidateProxyConfig validates a per-connection ProxyConfig and builds a dialable *url.URL.
+// Returns (nil, nil) when cfg is nil or disabled.
+func ValidateProxyConfig(cfg *ProxyConfig) (*url.URL, error) {
+	if cfg == nil || !cfg.Enabled {
+		return nil, nil
+	}
+	scheme := strings.ToLower(strings.TrimSpace(cfg.Scheme))
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, rpc.Error("BAD_PARAMS", "单连接代理协议无效，仅支持 http、https、socks5 或 socks5h")
+	}
+	host := strings.TrimSpace(cfg.Host)
+	if host == "" || len(host) > 512 || strings.ContainsAny(host, "@ \t\r\n/\\?#") || strings.Contains(host, "://") {
+		return nil, rpc.Error("BAD_PARAMS", "单连接代理主机地址无效（禁止包含协议前缀或内嵌凭据）")
+	}
+	if cfg.Port < 1 || cfg.Port > 65535 {
+		return nil, rpc.Error("BAD_PARAMS", "单连接代理端口必须在 1–65535 之间")
+	}
+	u := &url.URL{
+		Scheme: scheme,
+		Host:   net.JoinHostPort(host, strconv.Itoa(cfg.Port)),
+	}
+	if cfg.Username != "" || cfg.Password != "" {
+		u.User = url.UserPassword(cfg.Username, cfg.Password)
+	}
+	return u, nil
+}
+
 // DialDirect opens a direct TCP connection or routes through Store.ResolveProxy when requested.
 func DialDirect(ctx context.Context, timeout, keepAlive time.Duration, useProxy bool, resolver ProxyResolver, network, addr string) (net.Conn, error) {
+	return DialWithProxy(ctx, timeout, keepAlive, nil, useProxy, resolver, network, addr)
+}
+
+// DialWithProxy opens a TCP connection, preferring an enabled per-connection proxy over the global proxy.
+func DialWithProxy(ctx context.Context, timeout, keepAlive time.Duration, connProxy *ProxyConfig, useGlobalProxy bool, resolver ProxyResolver, network, addr string) (net.Conn, error) {
 	if network == "" {
 		network = "tcp"
 	}
@@ -35,7 +79,18 @@ func DialDirect(ctx context.Context, timeout, keepAlive time.Duration, useProxy 
 	if keepAlive <= 0 {
 		keepAlive = 30 * time.Second
 	}
-	if useProxy && resolver != nil {
+	if connProxy != nil && connProxy.Enabled {
+		proxyURL, err := ValidateProxyConfig(connProxy)
+		if err != nil {
+			return nil, err
+		}
+		if proxyURL != nil {
+			dialCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			return dialViaProxy(dialCtx, proxyURL, addr, keepAlive)
+		}
+	}
+	if useGlobalProxy && resolver != nil {
 		proxyURL, configured, err := resolver.ResolveProxy(ctx)
 		if err != nil {
 			return nil, err

@@ -28,13 +28,15 @@ const (
 )
 
 // QueryDatasource executes a bounded, strictly read-only BI query across db_query, db_table, or local_file,
-// applying filters, groupBy + aggregations, hard row limit (<= 20,000), timeout (<= 30,000ms),
+// applying SQL GROUP BY pushdown when eligible (with graceful in-memory fallback), safe calculated field
+// expressions, filters, groupBy + aggregations, hard row limit (<= 20,000), timeout (<= 30,000ms),
 // and < 1.5 MiB single-frame byte budgeting.
 func (s *Service) QueryDatasource(ctx context.Context, params DatasourceQueryParams) (DatasourceQueryResult, error) {
 	start := time.Now()
 
 	// Merge optional saved datasource defaults.
 	var savedSpec QuerySpec
+	var savedFields []Field
 	if strings.TrimSpace(params.DatasourceID) != "" {
 		ds, err := s.store.GetDbBiDatasource(ctx, params.DatasourceID)
 		if err != nil {
@@ -42,6 +44,7 @@ func (s *Service) QueryDatasource(ctx context.Context, params DatasourceQueryPar
 		}
 		decoded := datasourceFromState(ds)
 		savedSpec = decoded.QuerySpec
+		savedFields = decoded.Fields
 		if strings.TrimSpace(params.SourceType) == "" {
 			params.SourceType = decoded.SourceType
 		}
@@ -79,6 +82,16 @@ func (s *Service) QueryDatasource(ctx context.Context, params DatasourceQueryPar
 		return DatasourceQueryResult{}, rpc.Error("BAD_PARAMS", "无效的 BI 数据源类型，仅支持 db_query/db_table/local_file")
 	}
 
+	mergedCalcFields := mergeCalculatedFields(savedFields, params.CalculatedFields)
+	compiledCalc, err := compileCalculatedFields(mergedCalcFields)
+	if err != nil {
+		return DatasourceQueryResult{}, err
+	}
+	calcNameSet := make(map[string]bool, len(compiledCalc))
+	for _, cf := range compiledCalc {
+		calcNameSet[strings.ToLower(cf.field.Name)] = true
+	}
+
 	limit := params.Limit
 	if limit <= 0 {
 		limit = DefaultQueryLimit
@@ -101,38 +114,112 @@ func (s *Service) QueryDatasource(ctx context.Context, params DatasourceQueryPar
 	hasPostAgg := len(params.GroupBy) > 0 || len(params.Aggregations) > 0
 	hasPostFilter := len(params.Filters) > 0
 
+	// Determine whether filters, groupBy, or aggregations depend on any calculated field.
+	var rawFilters, calcFilters []Filter
+	for _, f := range params.Filters {
+		if calcNameSet[strings.ToLower(strings.TrimSpace(f.Field))] {
+			calcFilters = append(calcFilters, f)
+		} else {
+			rawFilters = append(rawFilters, f)
+		}
+	}
+	aggUsesCalc := false
+	for _, g := range params.GroupBy {
+		if calcNameSet[strings.ToLower(strings.TrimSpace(g))] {
+			aggUsesCalc = true
+			break
+		}
+	}
+	if !aggUsesCalc {
+		for _, a := range params.Aggregations {
+			if calcNameSet[strings.ToLower(strings.TrimSpace(a.Field))] {
+				aggUsesCalc = true
+				break
+			}
+		}
+	}
+	dependsOnCalc := aggUsesCalc || len(calcFilters) > 0
+
+	pushdownEnabled := params.PushdownGroupBy == nil || *params.PushdownGroupBy
+	canPushdown := pushdownEnabled && hasPostAgg && !dependsOnCalc &&
+		(sourceType == state.DbBiSourceTypeQuery || sourceType == state.DbBiSourceTypeTable)
+
 	var (
-		cols      []driver.QueryColumn
-		rows      [][]any
-		truncated bool
-		err       error
+		cols             []driver.QueryColumn
+		rows             [][]any
+		truncated        bool
+		pushedDown       bool
+		totalRowsScanned *int64
 	)
 
-	switch sourceType {
-	case state.DbBiSourceTypeQuery:
-		cols, rows, truncated, err = s.queryDBSQL(qCtx, params, limit, hasPostFilter || hasPostAgg)
-	case state.DbBiSourceTypeTable:
-		cols, rows, truncated, err = s.queryDBTable(qCtx, params, limit, hasPostAgg)
-	case state.DbBiSourceTypeLocalFile:
-		cols, rows, truncated, err = queryLocalFile(qCtx, params, savedSpec, limit, hasPostFilter || hasPostAgg)
-	}
-	if err != nil {
-		return DatasourceQueryResult{}, err
-	}
-
-	// Apply in-memory filters (for db_query, local_file, or any residual filters).
-	if len(params.Filters) > 0 && sourceType != state.DbBiSourceTypeTable {
-		rows, err = applyFiltersInMemory(cols, rows, params.Filters)
-		if err != nil {
-			return DatasourceQueryResult{}, err
+	if canPushdown {
+		pCols, pRows, pTrunc, ok, fatalErr := s.tryPushdownGroupBy(qCtx, sourceType, params, limit)
+		if fatalErr != nil {
+			return DatasourceQueryResult{}, fatalErr
+		}
+		if ok {
+			cols = pCols
+			rows = pRows
+			truncated = pTrunc
+			pushedDown = true
+			if len(compiledCalc) > 0 {
+				cols, rows = applyCalculatedFields(cols, rows, compiledCalc, true)
+			}
 		}
 	}
 
-	// Apply groupBy + aggregations.
-	if hasPostAgg {
-		cols, rows, err = applyGroupAndAggregations(sourceType, cols, rows, params.GroupBy, params.Aggregations)
+	if !pushedDown {
+		switch sourceType {
+		case state.DbBiSourceTypeQuery:
+			cols, rows, truncated, err = s.queryDBSQL(qCtx, params, limit, hasPostFilter || hasPostAgg)
+		case state.DbBiSourceTypeTable:
+			tableParams := params
+			tableParams.Filters = rawFilters
+			cols, rows, truncated, err = s.queryDBTable(qCtx, tableParams, limit, hasPostAgg || len(calcFilters) > 0)
+		case state.DbBiSourceTypeLocalFile:
+			cols, rows, truncated, err = queryLocalFile(qCtx, params, savedSpec, limit, hasPostFilter || hasPostAgg)
+		}
 		if err != nil {
 			return DatasourceQueryResult{}, err
+		}
+
+		scanned := int64(len(rows))
+		totalRowsScanned = &scanned
+
+		// Apply in-memory raw-column filters (for db_query, local_file, or any residual filters).
+		if len(rawFilters) > 0 && sourceType != state.DbBiSourceTypeTable {
+			rows, err = applyFiltersInMemory(cols, rows, rawFilters)
+			if err != nil {
+				return DatasourceQueryResult{}, err
+			}
+		}
+
+		// Compute calculated fields before aggregation when no aggregation is requested OR when
+		// aggregation/filters reference calculated fields.
+		calcAppliedBeforeAgg := false
+		if len(compiledCalc) > 0 && (!hasPostAgg || dependsOnCalc) {
+			cols, rows = applyCalculatedFields(cols, rows, compiledCalc, false)
+			calcAppliedBeforeAgg = true
+		}
+
+		if len(calcFilters) > 0 {
+			rows, err = applyFiltersInMemory(cols, rows, calcFilters)
+			if err != nil {
+				return DatasourceQueryResult{}, err
+			}
+		}
+
+		// Apply groupBy + aggregations in memory.
+		if hasPostAgg {
+			cols, rows, err = applyGroupAndAggregations(sourceType, cols, rows, params.GroupBy, params.Aggregations)
+			if err != nil {
+				return DatasourceQueryResult{}, err
+			}
+		}
+
+		// Evaluate any post-aggregation calculated fields referencing aggregated columns.
+		if len(compiledCalc) > 0 && !calcAppliedBeforeAgg {
+			cols, rows = applyCalculatedFields(cols, rows, compiledCalc, true)
 		}
 	}
 
@@ -156,10 +243,12 @@ func (s *Service) QueryDatasource(ctx context.Context, params DatasourceQueryPar
 	}
 
 	return DatasourceQueryResult{
-		Columns:   cols,
-		Rows:      rows,
-		Truncated: truncated,
-		ElapsedMs: time.Since(start).Milliseconds(),
+		Columns:          cols,
+		Rows:             rows,
+		Truncated:        truncated,
+		ElapsedMs:        time.Since(start).Milliseconds(),
+		PushedDown:       pushedDown,
+		TotalRowsScanned: totalRowsScanned,
 	}, nil
 }
 

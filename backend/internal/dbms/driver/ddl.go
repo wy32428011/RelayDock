@@ -15,7 +15,7 @@ func PreviewDDL(d Dialect, spec DDLChangeSpec) (DDLPreview, error) {
 	if d == nil {
 		return DDLPreview{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "当前引擎不支持 DDL 生成")
 	}
-	engine := d.Engine()
+	engine := BaseSQLFamily(d.Engine())
 	preview := DDLPreview{
 		Statements: []string{},
 		Warnings:   []string{},
@@ -142,7 +142,8 @@ func PreviewDDL(d Dialect, spec DDLChangeSpec) (DDLPreview, error) {
 		if spec.Table == nil || strings.TrimSpace(spec.Table.Name) == "" {
 			return DDLPreview{}, rpc.Error("BAD_PARAMS", "建表需要提供有效的表结构定义")
 		}
-		stmt, extras, err := buildCreateTableSQL(d, spec.Database, spec.Schema, *spec.Table, spec.IfNotExists)
+		mergedTbl := mergeTableSpecOptions(*spec.Table, spec)
+		stmt, extras, err := buildCreateTableSQL(d, spec.Database, spec.Schema, mergedTbl, spec.IfNotExists)
 		if err != nil {
 			return DDLPreview{}, err
 		}
@@ -165,6 +166,13 @@ func PreviewDDL(d Dialect, spec DDLChangeSpec) (DDLPreview, error) {
 		}
 		preview.Statements = stmts
 		preview.Destructive = destructive
+
+	case "refresh_materialized_view":
+		stmts, err := buildRefreshMaterializedViewDDL(d, spec)
+		if err != nil {
+			return DDLPreview{}, err
+		}
+		preview.Statements = stmts
 
 	case "create_index":
 		if spec.Index == nil || strings.TrimSpace(spec.Index.Name) == "" || len(spec.Index.Columns) == 0 {
@@ -283,6 +291,13 @@ func PreviewDDL(d Dialect, spec DDLChangeSpec) (DDLPreview, error) {
 		preview.Statements = stmts
 		preview.Destructive = destructive
 
+	case "toggle_trigger":
+		stmts, err := buildToggleTriggerDDL(d, spec)
+		if err != nil {
+			return DDLPreview{}, err
+		}
+		preview.Statements = stmts
+
 	case "create_function", "alter_function", "create_procedure", "alter_procedure":
 		stmts, destructive, err := buildRoutineDDL(d, spec)
 		if err != nil {
@@ -298,8 +313,43 @@ func PreviewDDL(d Dialect, spec DDLChangeSpec) (DDLPreview, error) {
 		}
 		preview.Statements = stmts
 
+	case "toggle_event":
+		stmts, err := buildToggleEventDDL(d, spec)
+		if err != nil {
+			return DDLPreview{}, err
+		}
+		preview.Statements = stmts
+
 	case "create_sequence", "alter_sequence":
 		stmts, err := buildSequenceDDL(d, spec)
+		if err != nil {
+			return DDLPreview{}, err
+		}
+		preview.Statements = stmts
+
+	case "set_sequence_value":
+		stmts, err := buildSetSequenceValueDDL(d, spec)
+		if err != nil {
+			return DDLPreview{}, err
+		}
+		preview.Statements = stmts
+
+	case "create_package", "alter_package":
+		stmts, err := buildPackageDDL(d, spec)
+		if err != nil {
+			return DDLPreview{}, err
+		}
+		preview.Statements = stmts
+
+	case "create_synonym":
+		stmts, err := buildSynonymDDL(d, spec)
+		if err != nil {
+			return DDLPreview{}, err
+		}
+		preview.Statements = stmts
+
+	case "create_tablespace":
+		stmts, err := buildTablespaceDDL(d, spec)
 		if err != nil {
 			return DDLPreview{}, err
 		}
@@ -387,9 +437,15 @@ func buildCreateTableSQL(d Dialect, database, schema string, tbl TableInspect, i
 	}
 
 	var b strings.Builder
+	var extras []string
 	target := d.QuoteTable(database, schema, tbl.Name)
-	fmt.Fprintf(&b, "CREATE TABLE %s%s (\n%s\n)", ifne, target, strings.Join(lines, ",\n"))
-	if engine == "mysql" || engine == "mariadb" {
+	createPrefix := "CREATE "
+	if engine == "postgresql" && tbl.Unlogged {
+		createPrefix = "CREATE UNLOGGED "
+	}
+	fmt.Fprintf(&b, "%sTABLE %s%s (\n%s\n)", createPrefix, ifne, target, strings.Join(lines, ",\n"))
+	switch engine {
+	case "mysql", "mariadb":
 		if tbl.StorageEngine != "" {
 			b.WriteString(" ENGINE=" + tbl.StorageEngine)
 		}
@@ -402,15 +458,73 @@ func buildCreateTableSQL(d Dialect, database, schema string, tbl TableInspect, i
 		if tbl.Collation != "" {
 			b.WriteString(" COLLATE=" + tbl.Collation)
 		}
+		if rf := strings.TrimSpace(tbl.RowFormat); rf != "" {
+			b.WriteString(" ROW_FORMAT=" + strings.ToUpper(rf))
+		}
+		if comp := strings.TrimSpace(tbl.Compression); comp != "" {
+			b.WriteString(" COMPRESSION=" + d.FormatLiteral(comp))
+		}
+		if ts := strings.TrimSpace(tbl.Tablespace); ts != "" {
+			b.WriteString(" TABLESPACE " + d.QuoteIdent(ts))
+		}
 		if tbl.Comment != "" {
 			b.WriteString(" COMMENT=" + d.FormatLiteral(tbl.Comment))
 		}
-	} else if engine == "clickhouse" {
+		if clause := formatMySQLPartitionClause(d, tbl.PartitionStrategy, tbl.PartitionExpression, tbl.SubpartitionStrategy, tbl.SubpartitionExpression, tbl.Partitions); clause != "" {
+			b.WriteString(clause)
+		}
+	case "postgresql":
+		if strat := strings.ToUpper(strings.TrimSpace(tbl.PartitionStrategy)); strat != "" {
+			fmt.Fprintf(&b, " PARTITION BY %s (%s)", strat, strings.TrimSpace(tbl.PartitionExpression))
+		}
+		if tbl.Fillfactor != nil && *tbl.Fillfactor > 0 {
+			fmt.Fprintf(&b, " WITH (fillfactor = %d)", *tbl.Fillfactor)
+		}
+		if ts := strings.TrimSpace(tbl.Tablespace); ts != "" {
+			b.WriteString(" TABLESPACE " + d.QuoteIdent(ts))
+		}
+		if strat := strings.ToUpper(strings.TrimSpace(tbl.PartitionStrategy)); strat != "" {
+			for _, p := range tbl.Partitions {
+				if strings.TrimSpace(p.Name) == "" {
+					continue
+				}
+				extras = append(extras, formatPGPartitionChildSQL(d, schema, target, strat, p))
+			}
+		}
+	case "sqlite":
+		var sqOpts []string
+		if tbl.WithoutRowID {
+			sqOpts = append(sqOpts, "WITHOUT ROWID")
+		}
+		if tbl.Strict {
+			sqOpts = append(sqOpts, "STRICT")
+		}
+		if len(sqOpts) > 0 {
+			b.WriteString(" " + strings.Join(sqOpts, ", "))
+		}
+	case "oracle", "dm":
+		if ts := strings.TrimSpace(tbl.Tablespace); ts != "" {
+			b.WriteString(" TABLESPACE " + d.QuoteIdent(ts))
+		}
+		if comp := strings.TrimSpace(tbl.Compression); comp != "" {
+			if strings.EqualFold(comp, "BASIC") || strings.EqualFold(comp, "COMPRESS") {
+				b.WriteString(" COMPRESS")
+			} else if !strings.EqualFold(comp, "NONE") && !strings.EqualFold(comp, "NOCOMPRESS") {
+				b.WriteString(" COMPRESS FOR " + strings.ToUpper(comp))
+			}
+		}
+		if clause := formatOraclePartitionClause(d, tbl.PartitionStrategy, tbl.PartitionExpression, tbl.Partitions); clause != "" {
+			b.WriteString(clause)
+		}
+	case "clickhouse":
 		chEngine := strings.TrimSpace(tbl.StorageEngine)
 		if chEngine == "" {
 			chEngine = "MergeTree()"
 		}
 		b.WriteString(" ENGINE = " + chEngine)
+		if pe := strings.TrimSpace(tbl.PartitionExpression); pe != "" {
+			b.WriteString(" PARTITION BY " + pe)
+		}
 		if len(pkCols) > 0 {
 			b.WriteString(" ORDER BY (" + strings.Join(quoteSlice(d, pkCols), ", ") + ")")
 		} else {
@@ -421,7 +535,6 @@ func buildCreateTableSQL(d Dialect, database, schema string, tbl TableInspect, i
 		}
 	}
 
-	var extras []string
 	// Table & column comments for PostgreSQL, Oracle, and DM8
 	if engine == "postgresql" || engine == "oracle" || engine == "dm" {
 		if strings.TrimSpace(tbl.Comment) != "" {
@@ -469,16 +582,17 @@ func formatForeignKeyClause(d Dialect, fk ForeignKeyDef) string {
 		fmt.Fprintf(&b, "CONSTRAINT %s ", d.QuoteIdent(fk.Name))
 	}
 	fmt.Fprintf(&b, "FOREIGN KEY (%s) REFERENCES %s (%s)", strings.Join(cols, ", "), refTarget, strings.Join(refCols, ", "))
-	if strings.TrimSpace(fk.MatchType) != "" && (d.Engine() == "postgresql" || d.Engine() == "sqlite") {
+	eng := BaseSQLFamily(d.Engine())
+	if strings.TrimSpace(fk.MatchType) != "" && (eng == "postgresql" || eng == "sqlite") {
 		b.WriteString(" MATCH " + strings.ToUpper(strings.TrimSpace(fk.MatchType)))
 	}
-	if strings.TrimSpace(fk.OnUpdate) != "" && d.Engine() != "oracle" {
+	if strings.TrimSpace(fk.OnUpdate) != "" && eng != "oracle" {
 		b.WriteString(" ON UPDATE " + strings.TrimSpace(fk.OnUpdate))
 	}
 	if strings.TrimSpace(fk.OnDelete) != "" {
 		b.WriteString(" ON DELETE " + strings.TrimSpace(fk.OnDelete))
 	}
-	if fk.Deferrable && (d.Engine() == "postgresql" || d.Engine() == "oracle" || d.Engine() == "sqlite") {
+	if fk.Deferrable && (eng == "postgresql" || eng == "oracle" || eng == "sqlite") {
 		b.WriteString(" DEFERRABLE")
 		if fk.InitiallyDeferred {
 			b.WriteString(" INITIALLY DEFERRED")
@@ -493,14 +607,14 @@ func formatCheckClause(d Dialect, chk CheckConstraintDef) string {
 		fmt.Fprintf(&b, "CONSTRAINT %s ", d.QuoteIdent(chk.Name))
 	}
 	fmt.Fprintf(&b, "CHECK (%s)", strings.TrimSpace(chk.Expression))
-	if chk.Enforced != nil && !*chk.Enforced && (d.Engine() == "mysql" || d.Engine() == "mariadb") {
+	if chk.Enforced != nil && !*chk.Enforced && BaseSQLFamily(d.Engine()) == "mysql" {
 		b.WriteString(" NOT ENFORCED")
 	}
 	return b.String()
 }
 
 func buildAlterTableSQL(d Dialect, spec DDLChangeSpec) ([]string, bool, []string, error) {
-	engine := d.Engine()
+	engine := BaseSQLFamily(d.Engine())
 	cur := spec.Table
 	prev := spec.PreviousTable
 
@@ -541,7 +655,18 @@ func buildAlterTableSQL(d Dialect, spec DDLChangeSpec) ([]string, bool, []string
 		cur = &cp
 	}
 
-	// SQLite safe temp-table rebuild when modifying/dropping columns or changing PK/FK/Check constraints.
+	if spec.WithoutRowID != nil || spec.Strict != nil {
+		cp := *cur
+		if spec.WithoutRowID != nil {
+			cp.WithoutRowID = *spec.WithoutRowID
+		}
+		if spec.Strict != nil {
+			cp.Strict = *spec.Strict
+		}
+		cur = &cp
+	}
+
+	// SQLite safe temp-table rebuild when modifying/dropping columns or changing PK/FK/Check/WITHOUT ROWID/STRICT constraints.
 	if engine == "sqlite" && sqliteNeedsTableRebuild(*prev, *cur) {
 		return buildSQLiteRebuildTableSQL(d, database, *prev, *cur)
 	}
@@ -762,18 +887,89 @@ func buildAlterTableSQL(d Dialect, spec DDLChangeSpec) ([]string, bool, []string
 		}
 	}
 
-	// Table options / comment changes
-	if prev.Comment != cur.Comment {
-		switch engine {
-		case "mysql", "mariadb":
-			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s COMMENT = %s", target, d.FormatLiteral(cur.Comment)))
-		case "postgresql", "oracle":
-			stmts = append(stmts, fmt.Sprintf("COMMENT ON TABLE %s IS %s", target, d.FormatLiteral(cur.Comment)))
+	// Primary key changes for non-SQLite engines (SQLite already uses rebuild path above)
+	if engine != "sqlite" && !slices.Equal(prev.PrimaryKey, cur.PrimaryKey) {
+		if len(prev.PrimaryKey) > 0 {
+			destructive = true
+			switch engine {
+			case "mysql", "mariadb", "oracle":
+				stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s DROP PRIMARY KEY", target))
+			case "postgresql":
+				pkName := prev.Name + "_pkey"
+				for _, idx := range prev.Indexes {
+					if idx.Primary && strings.TrimSpace(idx.Name) != "" {
+						pkName = strings.TrimSpace(idx.Name)
+						break
+					}
+				}
+				stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT %s", target, d.QuoteIdent(pkName)))
+			case "mssql":
+				pkName := "PK_" + prev.Name
+				for _, idx := range prev.Indexes {
+					if idx.Primary && strings.TrimSpace(idx.Name) != "" {
+						pkName = strings.TrimSpace(idx.Name)
+						break
+					}
+				}
+				stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT %s", target, d.QuoteIdent(pkName)))
+			}
+		}
+		if len(cur.PrimaryKey) > 0 {
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ADD PRIMARY KEY (%s)", target, strings.Join(quoteSlice(d, cur.PrimaryKey), ", ")))
 		}
 	}
-	if (engine == "mysql" || engine == "mariadb") && cur.StorageEngine != "" && !strings.EqualFold(prev.StorageEngine, cur.StorageEngine) {
-		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ENGINE = %s", target, cur.StorageEngine))
+
+	// Table options / comment / charset / collation / auto_increment changes
+	newComment := cur.Comment
+	if newComment == "" && spec.Comment != "" {
+		newComment = spec.Comment
 	}
+	if prev.Comment != newComment {
+		switch engine {
+		case "mysql", "mariadb":
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s COMMENT = %s", target, d.FormatLiteral(newComment)))
+		case "postgresql", "oracle", "dm":
+			stmts = append(stmts, fmt.Sprintf("COMMENT ON TABLE %s IS %s", target, d.FormatLiteral(newComment)))
+		}
+	}
+	newEngine := cur.StorageEngine
+	if newEngine == "" && spec.StorageEngine != "" {
+		newEngine = spec.StorageEngine
+	}
+	if (engine == "mysql" || engine == "mariadb") && newEngine != "" && !strings.EqualFold(prev.StorageEngine, newEngine) {
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ENGINE = %s", target, newEngine))
+	}
+	newCharset := strings.TrimSpace(cur.Charset)
+	if newCharset == "" {
+		newCharset = strings.TrimSpace(spec.Charset)
+	}
+	newCollation := strings.TrimSpace(cur.Collation)
+	if newCollation == "" {
+		newCollation = strings.TrimSpace(spec.Collation)
+	}
+	if engine == "mysql" || engine == "mariadb" {
+		charsetChanged := newCharset != "" && !strings.EqualFold(strings.TrimSpace(prev.Charset), newCharset)
+		collChanged := newCollation != "" && !strings.EqualFold(strings.TrimSpace(prev.Collation), newCollation)
+		if charsetChanged || collChanged {
+			var optParts []string
+			if newCharset != "" {
+				optParts = append(optParts, "DEFAULT CHARACTER SET "+newCharset)
+			}
+			if newCollation != "" {
+				optParts = append(optParts, "COLLATE "+newCollation)
+			}
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s %s", target, strings.Join(optParts, " ")))
+		}
+	}
+	newAutoInc := cur.AutoIncrement
+	if newAutoInc == nil && spec.AutoIncrement != nil {
+		newAutoInc = spec.AutoIncrement
+	}
+	if (engine == "mysql" || engine == "mariadb") && newAutoInc != nil && (prev.AutoIncrement == nil || *prev.AutoIncrement != *newAutoInc) {
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s AUTO_INCREMENT = %d", target, *newAutoInc))
+	}
+
+	appendTableOptionAndPartitionAlterStmts(d, engine, database, schema, target, *prev, *cur, spec, &stmts, &warnings, &destructive)
 
 	if len(stmts) == 0 && len(warnings) == 0 {
 		warnings = append(warnings, "未检测到需要执行的表结构变更")
@@ -797,6 +993,9 @@ func triggerChanged(engine string, a, b TriggerDef) bool {
 }
 
 func sqliteNeedsTableRebuild(prev, cur TableInspect) bool {
+	if prev.WithoutRowID != cur.WithoutRowID || prev.Strict != cur.Strict {
+		return true
+	}
 	if !slices.Equal(prev.PrimaryKey, cur.PrimaryKey) {
 		return true
 	}
@@ -1034,7 +1233,7 @@ func tablesColumnsEqual(a, b []ColumnDef) bool {
 
 func buildExplicitColumnChangesSQL(d Dialect, database, schema, tableName string, changes []DDLColumnChange) ([]string, bool, []string, error) {
 	target := d.QuoteTable(database, schema, tableName)
-	engine := d.Engine()
+	engine := BaseSQLFamily(d.Engine())
 	var stmts []string
 	var warnings []string
 	destructive := false
@@ -1089,10 +1288,10 @@ func buildExplicitColumnChangesSQL(d Dialect, database, schema, tableName string
 }
 
 func buildAddColumnSQL(d Dialect, target string, c ColumnDef, first bool) string {
-	switch d.Engine() {
+	switch BaseSQLFamily(d.Engine()) {
 	case "mssql":
 		return fmt.Sprintf("ALTER TABLE %s ADD %s", target, formatColumnDef(d, c, false))
-	case "oracle":
+	case "oracle", "dm":
 		return fmt.Sprintf("ALTER TABLE %s ADD (%s)", target, formatColumnDef(d, c, false))
 	case "mysql", "mariadb":
 		return fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s%s", target, formatColumnDef(d, c, false), mysqlColumnPosition(d, c.AfterColumn, first))
@@ -1113,7 +1312,7 @@ func mysqlColumnPosition(d Dialect, afterCol string, first bool) string {
 
 func buildModifyColumnSQL(d Dialect, target string, old, cur ColumnDef) []string {
 	var stmts []string
-	switch d.Engine() {
+	switch BaseSQLFamily(d.Engine()) {
 	case "mysql", "mariadb":
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s%s", target, formatColumnDef(d, cur, false), mysqlColumnPosition(d, cur.AfterColumn, false)))
 	case "postgresql":
@@ -1143,16 +1342,19 @@ func buildModifyColumnSQL(d Dialect, target string, old, cur ColumnDef) []string
 			nullStr = "NOT NULL"
 		}
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s %s %s", target, d.QuoteIdent(cur.Name), cur.Type, nullStr))
-	case "oracle":
+	case "oracle", "dm":
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY (%s)", target, formatColumnDef(d, cur, false)))
 		if old.Comment != cur.Comment {
 			stmts = append(stmts, fmt.Sprintf("COMMENT ON COLUMN %s.%s IS %s", target, d.QuoteIdent(cur.Name), d.FormatLiteral(cur.Comment)))
 		}
+	case "clickhouse":
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s", target, formatColumnDef(d, cur, false)))
 	}
 	return stmts
 }
 
 func buildCreateIndexSQL(d Dialect, database, schema, tableName string, idx IndexDef) string {
+	family := BaseSQLFamily(d.Engine())
 	unique := ""
 	if idx.Unique {
 		unique = "UNIQUE "
@@ -1171,31 +1373,31 @@ func buildCreateIndexSQL(d Dialect, database, schema, tableName string, idx Inde
 		cols[i] = q
 	}
 	method := ""
-	if idx.Method != "" && d.Engine() == "postgresql" {
+	if idx.Method != "" && family == "postgresql" {
 		method = " USING " + idx.Method
 	}
 	idxIdent := d.QuoteIdent(idx.Name)
-	if d.Engine() == "oracle" && schema != "" {
+	if (family == "oracle" || family == "dm") && schema != "" {
 		idxIdent = d.QuoteTable("", schema, idx.Name)
 	}
 	sqlText := fmt.Sprintf("CREATE %sINDEX %s ON %s%s (%s)", unique, idxIdent, target, method, strings.Join(cols, ", "))
-	if len(idx.IncludeColumns) > 0 && (d.Engine() == "postgresql" || d.Engine() == "mssql") {
+	if len(idx.IncludeColumns) > 0 && (family == "postgresql" || family == "mssql") {
 		sqlText += fmt.Sprintf(" INCLUDE (%s)", strings.Join(quoteSlice(d, idx.IncludeColumns), ", "))
 	}
-	if idx.WhereClause != "" && (d.Engine() == "postgresql" || d.Engine() == "sqlite" || d.Engine() == "mssql") {
+	if idx.WhereClause != "" && (family == "postgresql" || family == "sqlite" || family == "mssql") {
 		sqlText += " WHERE " + idx.WhereClause
 	}
-	if idx.Tablespace != "" && (d.Engine() == "postgresql" || d.Engine() == "oracle") {
+	if idx.Tablespace != "" && (family == "postgresql" || family == "oracle" || family == "dm") {
 		sqlText += " TABLESPACE " + d.QuoteIdent(idx.Tablespace)
 	}
-	if idx.Comment != "" && (d.Engine() == "mysql" || d.Engine() == "mariadb") {
+	if idx.Comment != "" && family == "mysql" {
 		sqlText += " COMMENT " + d.FormatLiteral(idx.Comment)
 	}
 	return sqlText
 }
 
 func buildDropIndexSQL(d Dialect, database, schema, tableName, idxName string) (string, error) {
-	switch d.Engine() {
+	switch BaseSQLFamily(d.Engine()) {
 	case "mysql", "mariadb":
 		if tableName == "" {
 			return "", rpc.Error("BAD_PARAMS", "MySQL/MariaDB 删除索引需要指定所属表名")
@@ -1206,7 +1408,7 @@ func buildDropIndexSQL(d Dialect, database, schema, tableName, idxName string) (
 			return "", rpc.Error("BAD_PARAMS", "SQL Server 删除索引需要指定所属表名")
 		}
 		return fmt.Sprintf("DROP INDEX %s ON %s", d.QuoteIdent(idxName), d.QuoteTable(database, schema, tableName)), nil
-	case "oracle":
+	case "oracle", "dm":
 		return "DROP INDEX " + d.QuoteTable("", schema, idxName), nil
 	default:
 		return "DROP INDEX IF EXISTS " + d.QuoteTable(database, schema, idxName), nil
@@ -1214,7 +1416,7 @@ func buildDropIndexSQL(d Dialect, database, schema, tableName, idxName string) (
 }
 
 func buildViewDDL(d Dialect, spec DDLChangeSpec) ([]string, bool, error) {
-	engine := d.Engine()
+	engine := BaseSQLFamily(d.Engine())
 	isMat := spec.Action == "create_materialized_view" || spec.Action == "alter_materialized_view"
 	if spec.View != nil && spec.View.Materialized {
 		isMat = true
@@ -1257,13 +1459,13 @@ func buildViewDDL(d Dialect, spec DDLChangeSpec) ([]string, bool, error) {
 	}
 
 	if isMat {
-		if engine != "postgresql" && engine != "oracle" {
+		if engine != "postgresql" && engine != "oracle" && engine != "clickhouse" && engine != "dm" {
 			return nil, false, rpc.Error("DB_ENGINE_UNSUPPORTED", "当前引擎不支持物化视图")
 		}
 		var stmts []string
 		destructive := false
 		if isAlter {
-			if engine == "postgresql" {
+			if engine == "postgresql" || engine == "clickhouse" {
 				stmts = append(stmts, "DROP MATERIALIZED VIEW IF EXISTS "+target)
 			} else {
 				stmts = append(stmts, "DROP MATERIALIZED VIEW "+target)
@@ -1326,7 +1528,7 @@ func buildViewDDL(d Dialect, spec DDLChangeSpec) ([]string, bool, error) {
 }
 
 func buildTriggerDDL(d Dialect, spec DDLChangeSpec) ([]string, bool, error) {
-	engine := d.Engine()
+	engine := BaseSQLFamily(d.Engine())
 	trg := spec.Trigger
 	if spec.Action == "drop_trigger" {
 		name := spec.ObjectName
@@ -1445,7 +1647,7 @@ func buildTriggerDDL(d Dialect, spec DDLChangeSpec) ([]string, bool, error) {
 }
 
 func buildRoutineDDL(d Dialect, spec DDLChangeSpec) ([]string, bool, error) {
-	engine := d.Engine()
+	engine := BaseSQLFamily(d.Engine())
 	if engine == "sqlite" {
 		return nil, false, rpc.Error("DB_ENGINE_UNSUPPORTED", "SQLite 不支持存储过程或自定义 SQL 函数")
 	}
@@ -1564,7 +1766,7 @@ func buildRoutineDDL(d Dialect, spec DDLChangeSpec) ([]string, bool, error) {
 }
 
 func buildEventDDL(d Dialect, spec DDLChangeSpec) ([]string, error) {
-	engine := d.Engine()
+	engine := BaseSQLFamily(d.Engine())
 	if engine != "mysql" && engine != "mariadb" {
 		return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "仅 MySQL/MariaDB 支持数据库定时事件（EVENT）")
 	}
@@ -1856,8 +2058,9 @@ func trimOuterParens(s string) string {
 }
 
 func buildSequenceDDL(d Dialect, spec DDLChangeSpec) ([]string, error) {
-	engine := d.Engine()
-	if engine != "postgresql" && engine != "mssql" && engine != "oracle" && engine != "mariadb" {
+	rawEngine := strings.ToLower(strings.TrimSpace(d.Engine()))
+	family := BaseSQLFamily(rawEngine)
+	if family != "postgresql" && family != "mssql" && family != "oracle" && family != "dm" && rawEngine != "mariadb" && rawEngine != "tidb" {
 		return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "当前引擎不支持序列（SEQUENCE）对象")
 	}
 	seq := spec.Sequence
@@ -1871,11 +2074,11 @@ func buildSequenceDDL(d Dialect, spec DDLChangeSpec) ([]string, error) {
 	}
 	var b strings.Builder
 	b.WriteString(verb)
-	if !isAlter && spec.IfNotExists && (engine == "postgresql" || engine == "mariadb") {
+	if !isAlter && spec.IfNotExists && (family == "postgresql" || rawEngine == "mariadb" || rawEngine == "tidb") {
 		b.WriteString("IF NOT EXISTS ")
 	}
 	b.WriteString(d.QuoteTable(spec.Database, spec.Schema, seq.Name))
-	if !isAlter && seq.DataType != "" && (engine == "postgresql" || engine == "mssql") {
+	if !isAlter && seq.DataType != "" && (family == "postgresql" || family == "mssql") {
 		b.WriteString(" AS " + seq.DataType)
 	}
 	if seq.IncrementBy != nil {
@@ -1901,7 +2104,7 @@ func buildSequenceDDL(d Dialect, spec DDLChangeSpec) ([]string, error) {
 	} else if !isAlter {
 		b.WriteString(" NO CYCLE")
 	}
-	if seq.OwnedBy != "" && engine == "postgresql" {
+	if seq.OwnedBy != "" && family == "postgresql" {
 		b.WriteString(" OWNED BY " + seq.OwnedBy)
 	}
 	return []string{b.String()}, nil

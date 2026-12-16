@@ -397,6 +397,7 @@ type aliasPinned struct {
 func (c *aliasPinned) Engine() string             { return c.engine }
 func (c *aliasPinned) Capabilities() Capabilities { return c.caps }
 func (c *aliasPinned) Dialect() Dialect           { return c.dialect }
+func (c *aliasPinned) UnwrapPinned() PinnedConn   { return c.PinnedConn }
 
 type dialectAliasDriver struct {
 	engine string

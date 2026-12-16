@@ -81,6 +81,9 @@ type httpTunnelDraft struct {
 	AllowInsecureHTTP bool              `json:"allowInsecureHttp,omitempty"`
 	Headers           map[string]string `json:"headers,omitempty"`
 	ClearSecret       bool              `json:"clearSecret,omitempty"`
+	ScriptType        string            `json:"scriptType,omitempty"`
+	Encoding          string            `json:"encoding,omitempty"`
+	UseBase64         bool              `json:"useBase64,omitempty"`
 }
 
 type httpTunnelStored struct {
@@ -88,6 +91,9 @@ type httpTunnelStored struct {
 	Username          string            `json:"username,omitempty"`
 	AllowInsecureHTTP bool              `json:"allowInsecureHttp,omitempty"`
 	Headers           map[string]string `json:"headers,omitempty"`
+	ScriptType        string            `json:"scriptType,omitempty"`
+	Encoding          string            `json:"encoding,omitempty"`
+	UseBase64         bool              `json:"useBase64,omitempty"`
 }
 
 type httpTunnelView struct {
@@ -97,75 +103,92 @@ type httpTunnelView struct {
 	AuthSet           bool              `json:"authSet,omitempty"`
 	AllowInsecureHTTP bool              `json:"allowInsecureHttp,omitempty"`
 	Headers           map[string]string `json:"headers,omitempty"`
+	ScriptType        string            `json:"scriptType,omitempty"`
+	Encoding          string            `json:"encoding,omitempty"`
+	UseBase64         bool              `json:"useBase64,omitempty"`
+}
+
+type connectionProxyDraft struct {
+	Enabled  bool   `json:"enabled"`
+	Scheme   string `json:"scheme"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Username string `json:"username,omitempty"`
 }
 
 type connectionDraft struct {
-	ID               string                `json:"id,omitempty"`
-	GroupID          string                `json:"groupId,omitempty"`
-	Name             string                `json:"name"`
-	Engine           string                `json:"engine"`
-	DialectVariant   string                `json:"dialectVariant,omitempty"`
-	Color            string                `json:"color,omitempty"`
-	EnvTag           string                `json:"envTag,omitempty"`
-	ReadOnly         *bool                 `json:"readOnly,omitempty"`
-	SafeMode         *bool                 `json:"safeMode,omitempty"`
-	Host             string                `json:"host,omitempty"`
-	Port             int                   `json:"port,omitempty"`
-	DatabaseName     string                `json:"databaseName,omitempty"`
-	FileToken        string                `json:"fileToken,omitempty"`
-	RemoteFilePath   string                `json:"remoteFilePath,omitempty"`
-	Username         string                `json:"username,omitempty"`
-	AuthMode         string                `json:"authMode,omitempty"`
-	Password         *string               `json:"password,omitempty"`
-	RememberPassword *bool                 `json:"rememberPassword,omitempty"`
-	ClearPassword    bool                  `json:"clearPassword,omitempty"`
-	TransportMode    string                `json:"transportMode"`
-	SshHostID        string                `json:"sshHostId,omitempty"`
-	SshTunnelID      string                `json:"sshTunnelId,omitempty"`
-	SshTunnel        *sshTunnelDraft       `json:"sshTunnel,omitempty"`
-	TlsMode          string                `json:"tlsMode,omitempty"`
-	Tls              *tlsDraft             `json:"tls,omitempty"`
-	HttpTunnel       *httpTunnelDraft      `json:"httpTunnel,omitempty"`
-	Options          *driver.EngineOptions `json:"options,omitempty"`
-	SourceHostID     string                `json:"sourceHostId,omitempty"`
-	SourceAppID      string                `json:"sourceAppId,omitempty"`
-	SortOrder        int                   `json:"sortOrder,omitempty"`
+	ID                  string                `json:"id,omitempty"`
+	GroupID             string                `json:"groupId,omitempty"`
+	Name                string                `json:"name"`
+	Engine              string                `json:"engine"`
+	DialectVariant      string                `json:"dialectVariant,omitempty"`
+	Color               string                `json:"color,omitempty"`
+	EnvTag              string                `json:"envTag,omitempty"`
+	ReadOnly            *bool                 `json:"readOnly,omitempty"`
+	SafeMode            *bool                 `json:"safeMode,omitempty"`
+	Host                string                `json:"host,omitempty"`
+	Port                int                   `json:"port,omitempty"`
+	DatabaseName        string                `json:"databaseName,omitempty"`
+	FileToken           string                `json:"fileToken,omitempty"`
+	RemoteFilePath      string                `json:"remoteFilePath,omitempty"`
+	Username            string                `json:"username,omitempty"`
+	AuthMode            string                `json:"authMode,omitempty"`
+	Password            *string               `json:"password,omitempty"`
+	RememberPassword    *bool                 `json:"rememberPassword,omitempty"`
+	ClearPassword       bool                  `json:"clearPassword,omitempty"`
+	TransportMode       string                `json:"transportMode"`
+	SshHostID           string                `json:"sshHostId,omitempty"`
+	SshTunnelID         string                `json:"sshTunnelId,omitempty"`
+	SshTunnel           *sshTunnelDraft       `json:"sshTunnel,omitempty"`
+	TlsMode             string                `json:"tlsMode,omitempty"`
+	Tls                 *tlsDraft             `json:"tls,omitempty"`
+	HttpTunnel          *httpTunnelDraft      `json:"httpTunnel,omitempty"`
+	Proxy               *connectionProxyDraft `json:"proxy,omitempty"`
+	Options             *driver.EngineOptions `json:"options,omitempty"`
+	HideSystemDatabases *bool                 `json:"hideSystemDatabases,omitempty"`
+	CloudPreset         string                `json:"cloudPreset,omitempty"`
+	SourceHostID        string                `json:"sourceHostId,omitempty"`
+	SourceAppID         string                `json:"sourceAppId,omitempty"`
+	SortOrder           int                   `json:"sortOrder,omitempty"`
 }
 
 // ConnectionView mirrors DbConnection in packages/protocol/index.ts (no secret refs or raw local paths).
 type ConnectionView struct {
-	ID              string                `json:"id"`
-	GroupID         string                `json:"groupId,omitempty"`
-	Name            string                `json:"name"`
-	Engine          string                `json:"engine"`
-	DialectVariant  string                `json:"dialectVariant,omitempty"`
-	Color           string                `json:"color,omitempty"`
-	EnvTag          string                `json:"envTag"`
-	ReadOnly        bool                  `json:"readOnly"`
-	SafeMode        bool                  `json:"safeMode"`
-	Host            string                `json:"host"`
-	Port            int                   `json:"port"`
-	DatabaseName    string                `json:"databaseName,omitempty"`
-	FileName        string                `json:"fileName,omitempty"`
-	RemoteFilePath  string                `json:"remoteFilePath,omitempty"`
-	Username        string                `json:"username"`
-	AuthMode        string                `json:"authMode"`
-	PasswordSet     bool                  `json:"passwordSet"`
-	CredentialReady bool                  `json:"credentialReady"`
-	TransportMode   string                `json:"transportMode"`
-	SshHostID       string                `json:"sshHostId,omitempty"`
-	SshTunnelID     string                `json:"sshTunnelId,omitempty"`
-	SshTunnel       *state.DbSshTunnel    `json:"sshTunnel,omitempty"`
-	TlsMode         string                `json:"tlsMode"`
-	Tls             *tlsConfigView        `json:"tls,omitempty"`
-	HttpTunnel      *httpTunnelView       `json:"httpTunnel,omitempty"`
-	Options         *driver.EngineOptions `json:"options,omitempty"`
-	SourceHostID    string                `json:"sourceHostId,omitempty"`
-	SourceAppID     string                `json:"sourceAppId,omitempty"`
-	SortOrder       int                   `json:"sortOrder"`
-	LastConnectedAt string                `json:"lastConnectedAt,omitempty"`
-	CreatedAt       string                `json:"createdAt"`
-	UpdatedAt       string                `json:"updatedAt"`
+	ID                  string                `json:"id"`
+	GroupID             string                `json:"groupId,omitempty"`
+	Name                string                `json:"name"`
+	Engine              string                `json:"engine"`
+	DialectVariant      string                `json:"dialectVariant,omitempty"`
+	Color               string                `json:"color,omitempty"`
+	EnvTag              string                `json:"envTag"`
+	ReadOnly            bool                  `json:"readOnly"`
+	SafeMode            bool                  `json:"safeMode"`
+	Host                string                `json:"host"`
+	Port                int                   `json:"port"`
+	DatabaseName        string                `json:"databaseName,omitempty"`
+	FileName            string                `json:"fileName,omitempty"`
+	RemoteFilePath      string                `json:"remoteFilePath,omitempty"`
+	Username            string                `json:"username"`
+	AuthMode            string                `json:"authMode"`
+	PasswordSet         bool                  `json:"passwordSet"`
+	CredentialReady     bool                  `json:"credentialReady"`
+	TransportMode       string                `json:"transportMode"`
+	SshHostID           string                `json:"sshHostId,omitempty"`
+	SshTunnelID         string                `json:"sshTunnelId,omitempty"`
+	SshTunnel           *state.DbSshTunnel    `json:"sshTunnel,omitempty"`
+	TlsMode             string                `json:"tlsMode"`
+	Tls                 *tlsConfigView        `json:"tls,omitempty"`
+	HttpTunnel          *httpTunnelView       `json:"httpTunnel,omitempty"`
+	Proxy               *driver.ProxyConfig   `json:"proxy,omitempty"`
+	Options             *driver.EngineOptions `json:"options,omitempty"`
+	HideSystemDatabases bool                  `json:"hideSystemDatabases,omitempty"`
+	CloudPreset         string                `json:"cloudPreset,omitempty"`
+	SourceHostID        string                `json:"sourceHostId,omitempty"`
+	SourceAppID         string                `json:"sourceAppId,omitempty"`
+	SortOrder           int                   `json:"sortOrder"`
+	LastConnectedAt     string                `json:"lastConnectedAt,omitempty"`
+	CreatedAt           string                `json:"createdAt"`
+	UpdatedAt           string                `json:"updatedAt"`
 }
 
 type probeTrustSSHResult struct {

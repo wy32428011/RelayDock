@@ -49,6 +49,13 @@ func (s *Service) handleWorkspace(ctx context.Context, method string, raw json.R
 		}
 		return s.workspace.ImportNcxApply(ctx, p)
 
+	case "db.workspace.exportNcx":
+		var p workspace.ExportNcxParams
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.workspace.ExportNcx(ctx, p)
+
 	case "db.workspace.syncConfig.get":
 		var empty struct{}
 		if err := rpc.Decode(raw, &empty); err != nil {

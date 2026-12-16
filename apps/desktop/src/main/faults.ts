@@ -12,6 +12,7 @@ export class BridgeError extends Error {
 // Core errors may be assembled from paths, network errors, or script output.
 // Only relay stable codes, never the raw text or a child-process error stack.
 const messages: Readonly<Record<string, string>> = {
+  APP_LOCKED: '工作台已安全锁定，请先输入主密码解锁。',
   AUTH_REQUIRED: '缺少可用的连接凭据，请重新录入并测试连接。',
   AUTH_FAILED: '身份验证失败，请检查用户名、密码或私钥。',
   BAD_FRAME: '本地核心返回了无效的协议消息，请重新打开应用。',

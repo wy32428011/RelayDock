@@ -536,6 +536,28 @@ func (m *Manager) CancelExecution(ctx context.Context, executionID, sessionID st
 	return false
 }
 
+// RevokeAllSessions closes every currently open database session, cursor, cached cell, and MetaPool
+// while keeping the Manager operational so new sessions can be opened after unlock.
+func (m *Manager) RevokeAllSessions(reason string) int {
+	if reason == "" {
+		reason = "应用已锁定，活动数据库会话已自动关闭"
+	}
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.sessions))
+	for id := range m.sessions {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+
+	for _, id := range ids {
+		_, _ = m.CloseSession(id, true, reason)
+	}
+	m.Cursors.CloseAll()
+	m.Cells.Clear()
+	m.Pools.CloseAll()
+	return len(ids)
+}
+
 // CloseAll shuts down all active sessions, cursors, cells, and MetaPools.
 func (m *Manager) CloseAll() {
 	m.mu.Lock()

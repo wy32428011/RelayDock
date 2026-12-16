@@ -8,8 +8,10 @@ import type {
   DbBiChartType,
   DbBiFilterOperator,
   DbCellValue,
+  DbCloudPreset,
   DbConnection,
   DbConnectionDraft,
+  DbConnectionProxyDraft,
   DbDataFileFormat,
   DbDataGenGenerator,
   DbDriverCategory,
@@ -408,6 +410,9 @@ export const DB_OBJECT_KIND_LABELS: Record<DbObjectKind, string> = {
   collection: '集合',
   redis_db: 'Redis DB',
   redis_key: 'Redis Key',
+  package: '程序包',
+  synonym: '同义词',
+  tablespace: '表空间',
 };
 
 export const DB_PROFILE_KIND_LABELS: Record<DbProfileKind, string> = {
@@ -428,6 +433,12 @@ export const DB_MAINTAIN_ACTION_LABELS: Record<DbMaintainAction, string> = {
   reindex: '重建索引 (REINDEX)',
   check: '检查完整性 (CHECK)',
   repair: '修复表 (REPAIR)',
+  refresh_mview: '刷新物化视图',
+  refresh_mview_concurrent: '并发刷新物化视图',
+  enable_trigger: '启用触发器',
+  disable_trigger: '禁用触发器',
+  enable_event: '启用事件',
+  disable_event: '禁用事件',
 };
 
 export const DB_DATA_FORMAT_META: Record<DbDataFileFormat, { label: string; ext: string; supportsDelimiter?: boolean; supportsSheet?: boolean }> = {
@@ -440,6 +451,11 @@ export const DB_DATA_FORMAT_META: Record<DbDataFileFormat, { label: string; ext:
   xml: { label: 'XML 文档', ext: '.xml' },
   html: { label: 'HTML 表格', ext: '.html' },
   sql: { label: 'SQL 脚本', ext: '.sql' },
+  fixed_width: { label: '固定宽度文本 (TXT)', ext: '.txt' },
+  markdown: { label: 'Markdown 表格 (.md)', ext: '.md' },
+  yaml: { label: 'YAML (.yaml)', ext: '.yaml' },
+  bson: { label: 'BSON 文档流 (.bson)', ext: '.bson' },
+  resp: { label: 'Redis RESP 快照 (.resp)', ext: '.resp' },
 };
 
 export const DB_BACKUP_FORMAT_LABELS: Record<DbBackupFormat, string> = {
@@ -778,9 +794,24 @@ export function connectionToDraft(conn: DbConnection): DbConnectionDraft {
         ...(conn.httpTunnel.authMode ? { authMode: conn.httpTunnel.authMode } : {}),
         ...(conn.httpTunnel.username ? { username: conn.httpTunnel.username } : {}),
         ...(conn.httpTunnel.allowInsecureHttp !== undefined ? { allowInsecureHttp: conn.httpTunnel.allowInsecureHttp } : {}),
+        ...(conn.httpTunnel.headers ? { headers: { ...conn.httpTunnel.headers } } : {}),
+        ...(conn.httpTunnel.scriptType ? { scriptType: conn.httpTunnel.scriptType } : {}),
+        ...(conn.httpTunnel.encoding ? { encoding: conn.httpTunnel.encoding } : {}),
+        ...(conn.httpTunnel.useBase64 !== undefined ? { useBase64: conn.httpTunnel.useBase64 } : {}),
+      },
+    } : {}),
+    ...(conn.proxy ? {
+      proxy: {
+        enabled: Boolean(conn.proxy.enabled),
+        scheme: conn.proxy.scheme,
+        host: conn.proxy.host,
+        port: conn.proxy.port,
+        ...(conn.proxy.username ? { username: conn.proxy.username } : {}),
       },
     } : {}),
     ...(conn.options ? { options: conn.options } : {}),
+    ...(conn.hideSystemDatabases !== undefined ? { hideSystemDatabases: conn.hideSystemDatabases } : {}),
+    ...(conn.cloudPreset ? { cloudPreset: conn.cloudPreset } : {}),
     ...(conn.sourceHostId ? { sourceHostId: conn.sourceHostId } : {}),
     ...(conn.sourceAppId ? { sourceAppId: conn.sourceAppId } : {}),
     sortOrder: conn.sortOrder,
@@ -815,8 +846,13 @@ export function cleanConnectionDraftForRpc(draft: DbConnectionDraft): DbConnecti
   if (draft.password !== undefined && draft.password !== '') {
     out.password = draft.password;
     out.rememberPassword = Boolean(draft.rememberPassword);
-  } else if (draft.clearPassword) {
-    out.clearPassword = true;
+  } else {
+    if (draft.clearPassword) {
+      out.clearPassword = true;
+    }
+    if (draft.rememberPassword !== undefined) {
+      out.rememberPassword = Boolean(draft.rememberPassword);
+    }
   }
   if (draft.transportMode === 'relaydock_host' && draft.sshHostId) {
     out.sshHostId = draft.sshHostId;
@@ -861,11 +897,37 @@ export function cleanConnectionDraftForRpc(draft: DbConnectionDraft): DbConnecti
       ...(draft.httpTunnel.username?.trim() ? { username: draft.httpTunnel.username.trim() } : {}),
       ...(draft.httpTunnel.secret ? { secret: draft.httpTunnel.secret } : {}),
       ...(draft.httpTunnel.allowInsecureHttp ? { allowInsecureHttp: true } : {}),
+      ...(draft.httpTunnel.headers && Object.keys(draft.httpTunnel.headers).length > 0 ? { headers: draft.httpTunnel.headers } : {}),
       ...(draft.httpTunnel.clearSecret ? { clearSecret: true } : {}),
+      ...(draft.httpTunnel.scriptType ? { scriptType: draft.httpTunnel.scriptType } : {}),
+      ...(draft.httpTunnel.encoding?.trim() ? { encoding: draft.httpTunnel.encoding.trim() } : {}),
+      ...(draft.httpTunnel.useBase64 !== undefined ? { useBase64: Boolean(draft.httpTunnel.useBase64) } : {}),
     };
   }
+  if (draft.proxy && (draft.proxy.enabled || draft.proxy.host.trim().length > 0 || Boolean(draft.id))) {
+    const scheme = draft.proxy.scheme || 'http';
+    const defaultProxyPort = scheme === 'socks5' || scheme === 'socks5h' ? 1080 : 8080;
+    const validPort =
+      typeof draft.proxy.port === 'number' && Number.isInteger(draft.proxy.port) && draft.proxy.port >= 1 && draft.proxy.port <= 65535
+        ? draft.proxy.port
+        : defaultProxyPort;
+    const cleanProxy: DbConnectionProxyDraft = {
+      enabled: Boolean(draft.proxy.enabled),
+      scheme,
+      host: draft.proxy.host.trim(),
+      port: validPort,
+      ...(draft.proxy.username?.trim() ? { username: draft.proxy.username.trim() } : {}),
+    };
+    out.proxy = cleanProxy;
+  }
   const cleanedOptions = cleanEngineOptionsForRpc(draft.options);
-  if (cleanedOptions) out.options = cleanedOptions;
+  if (cleanedOptions) {
+    out.options = cleanedOptions;
+  } else if (draft.id || draft.options !== undefined) {
+    out.options = {};
+  }
+  if (draft.hideSystemDatabases !== undefined) out.hideSystemDatabases = Boolean(draft.hideSystemDatabases);
+  if (draft.cloudPreset?.trim()) out.cloudPreset = draft.cloudPreset.trim();
   if (draft.sourceHostId) out.sourceHostId = draft.sourceHostId;
   if (draft.sourceAppId) out.sourceAppId = draft.sourceAppId;
   if (typeof draft.sortOrder === 'number') out.sortOrder = draft.sortOrder;
@@ -922,8 +984,10 @@ export function cleanEngineOptionsForRpc(options: DbEngineOptions | undefined): 
   if (typeof options.keepAliveSeconds === 'number' && Number.isFinite(options.keepAliveSeconds)) {
     out.keepAliveSeconds = options.keepAliveSeconds;
   }
-  if (options.databaseWhitelist?.length) out.databaseWhitelist = options.databaseWhitelist;
-  if (options.databaseBlacklist?.length) out.databaseBlacklist = options.databaseBlacklist;
+  const whitelist = options.databaseWhitelist?.map((item) => item.trim()).filter(Boolean);
+  if (whitelist && whitelist.length > 0) out.databaseWhitelist = Array.from(new Set(whitelist));
+  const blacklist = options.databaseBlacklist?.map((item) => item.trim()).filter(Boolean);
+  if (blacklist && blacklist.length > 0) out.databaseBlacklist = Array.from(new Set(blacklist));
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -1256,6 +1320,7 @@ export const DB_ADMIN_ACTION_LABELS: Record<DbAdminChangeAction, string> = {
   alter_user: '修改用户属性',
   drop_user: '删除用户',
   set_password: '修改密码',
+  clone_user: '克隆用户',
   create_role: '新建角色',
   drop_role: '删除角色',
   grant: '授予权限 / 角色',
@@ -1374,6 +1439,10 @@ export const DB_BI_CHART_TYPE_LABELS: Record<DbBiChartType, string> = {
   heatmap: '热力图',
   funnel: '漏斗图',
   radar: '雷达图',
+  boxplot: '箱线图',
+  bubble: '气泡图',
+  gauge: '仪表盘',
+  combo: '双Y轴组合图',
   kpi: 'KPI 指标卡',
   pivot: '透视表',
   table: '明细表',
@@ -1583,4 +1652,182 @@ export function prettyPrintJson(raw: string | undefined): string {
   }
 }
 
+export function parseDbFilterList(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(/[,，;\r\n]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
 
+export function formatDbFilterList(list?: readonly string[]): string {
+  if (!list || list.length === 0) return '';
+  return list.join('\n');
+}
+
+export function validateProxyHost(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return '请填写代理主机地址或 IP。';
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return '代理主机地址不可包含控制字符。';
+  }
+  if (trimmed.includes('://')) {
+    return '代理主机请仅填写域名或 IP，无需包含协议头（如 http://）。';
+  }
+  if (/[\s@/\\?#]/u.test(trimmed)) {
+    return '代理主机禁止包含空白、@（内嵌凭据）、路径或查询字符。';
+  }
+  return undefined;
+}
+
+export function getConnectionAccentColor(conn?: Pick<DbConnection, 'color' | 'envTag'>): string | undefined {
+  if (!conn) return undefined;
+  return conn.color || DB_ENV_META[conn.envTag]?.colorHex;
+}
+
+export function formatDurationMs(ms?: number): string {
+  if (ms === undefined || !Number.isFinite(ms) || ms < 0) return '—';
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  if (ms >= 10) return `${ms.toFixed(1)} ms`;
+  return `${ms.toFixed(2)} ms`;
+}
+
+export const DEFAULT_CLOUD_PRESETS: readonly DbCloudPreset[] = [
+  {
+    id: 'aliyun-rds-mysql',
+    provider: '阿里云',
+    label: '阿里云 RDS MySQL',
+    engine: 'mysql',
+    defaultPort: 3306,
+    tlsMode: 'preferred',
+    defaultUsername: 'root',
+    description: '阿里云关系型数据库 RDS MySQL，预置 UTF-8MB4 与 TLS 优先加密',
+    options: { mysql: { charset: 'utf8mb4' } },
+  },
+  {
+    id: 'aliyun-polardb-mysql',
+    provider: '阿里云',
+    label: '阿里云 PolarDB (MySQL)',
+    engine: 'mysql',
+    defaultPort: 3306,
+    tlsMode: 'required',
+    defaultUsername: 'root',
+    description: '阿里云云原生关系型数据库 PolarDB MySQL 版',
+    options: { mysql: { charset: 'utf8mb4' } },
+  },
+  {
+    id: 'tencent-tdsql-mysql',
+    provider: '腾讯云',
+    label: '腾讯云 TDSQL / CDB MySQL',
+    engine: 'mysql',
+    defaultPort: 3306,
+    tlsMode: 'preferred',
+    defaultUsername: 'root',
+    description: '腾讯云分布式数据库 TDSQL / 云数据库 MySQL',
+    options: { mysql: { charset: 'utf8mb4' } },
+  },
+  {
+    id: 'huawei-gaussdb-opengauss',
+    provider: '华为云',
+    label: '华为云 GaussDB (openGauss)',
+    engine: 'opengauss',
+    defaultPort: 8000,
+    tlsMode: 'required',
+    defaultUsername: 'root',
+    description: '华为云 GaussDB / openGauss 兼容实例，默认启用 TLS',
+    options: { opengauss: { compatibleMode: 'pg', schema: 'public' } },
+  },
+  {
+    id: 'aws-rds-mysql',
+    provider: 'AWS',
+    label: 'AWS RDS / Aurora MySQL',
+    engine: 'mysql',
+    defaultPort: 3306,
+    tlsMode: 'required',
+    defaultUsername: 'admin',
+    description: 'Amazon RDS / Aurora MySQL，强制 TLS 加密传输',
+    options: { mysql: { charset: 'utf8mb4' } },
+  },
+  {
+    id: 'aws-aurora-pg',
+    provider: 'AWS',
+    label: 'AWS RDS / Aurora PostgreSQL',
+    engine: 'postgresql',
+    defaultPort: 5432,
+    tlsMode: 'required',
+    defaultUsername: 'postgres',
+    description: 'Amazon RDS / Aurora PostgreSQL，默认启用 SSL 与 public 模式',
+    options: { postgresql: { schema: 'public' } },
+  },
+  {
+    id: 'azure-sql',
+    provider: 'Azure',
+    label: 'Azure SQL Database',
+    engine: 'mssql',
+    defaultPort: 1433,
+    tlsMode: 'required',
+    defaultUsername: 'sqladmin',
+    description: 'Microsoft Azure SQL Database，启用严格传输加密',
+    options: { mssql: { schema: 'dbo', encrypt: 'true', trustServerCertificate: false } },
+  },
+  {
+    id: 'gcp-cloudsql-pg',
+    provider: 'GCP',
+    label: 'GCP Cloud SQL (PostgreSQL)',
+    engine: 'postgresql',
+    defaultPort: 5432,
+    tlsMode: 'required',
+    defaultUsername: 'postgres',
+    description: 'Google Cloud SQL PostgreSQL 托管实例',
+    options: { postgresql: { schema: 'public' } },
+  },
+  {
+    id: 'oceanbase-cloud-mysql',
+    provider: 'OceanBase',
+    label: 'OceanBase Cloud (MySQL)',
+    engine: 'oceanbase_mysql',
+    defaultPort: 3306,
+    tlsMode: 'required',
+    defaultUsername: 'root',
+    description: 'OceanBase Cloud 托管服务（MySQL 兼容模式）',
+    options: { oceanbaseMysql: { charset: 'utf8mb4' } },
+  },
+  {
+    id: 'tidb-cloud',
+    provider: 'PingCAP',
+    label: 'TiDB Cloud Serverless / Dedicated',
+    engine: 'tidb',
+    defaultPort: 4000,
+    tlsMode: 'verify-full',
+    defaultUsername: 'root',
+    description: 'TiDB Cloud Serverless / Dedicated 集群，默认端口 4000 与严格 TLS',
+    options: { tidb: { charset: 'utf8mb4' } },
+  },
+  {
+    id: 'mongodb-atlas',
+    provider: 'MongoDB',
+    label: 'MongoDB Atlas',
+    engine: 'mongodb',
+    defaultPort: 27017,
+    tlsMode: 'required',
+    defaultUsername: 'admin',
+    description: 'MongoDB Atlas 云托管集群，默认开启 SRV 与 TLS',
+    options: { mongodb: { srv: true, authSource: 'admin', retryWrites: true } },
+  },
+  {
+    id: 'clickhouse-cloud',
+    provider: 'ClickHouse',
+    label: 'ClickHouse Cloud',
+    engine: 'clickhouse',
+    defaultPort: 8443,
+    tlsMode: 'required',
+    defaultUsername: 'default',
+    description: 'ClickHouse Cloud HTTPS 接口（8443 端口 + gzip 压缩）',
+    options: { clickhouse: { httpScheme: 'https', compress: true } },
+  },
+];

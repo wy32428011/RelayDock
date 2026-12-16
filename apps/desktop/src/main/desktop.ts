@@ -1,18 +1,29 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, session } from 'electron';
-import type { IpcMainInvokeEvent, Session, WebContents } from 'electron';
+import type { IpcMainInvokeEvent, Session, WebContents, WebPreferences } from 'electron';
 import { lstatSync, mkdirSync } from 'node:fs';
 import { lstat, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MAX_FRAME, VERSION } from '@relaydock/protocol';
-import type { CoreEvent, CoreMethods, DialogBinaryFormat, DialogPdfPageSize, MenuActionId, Result } from '@relaydock/protocol';
+import type {
+  CoreEvent,
+  CoreMethods,
+  DbObjectKind,
+  DesktopWindowSummary,
+  DetachedTabPayload,
+  DialogBinaryFormat,
+  DialogPdfPageSize,
+  MenuActionId,
+  Result,
+  WindowDetachedInitEventData,
+} from '@relaydock/protocol';
 import { CALL_CHANNEL, EVENT_CHANNEL } from '../preload/channels';
 import { readClipboardFilePaths } from './clipboard-files';
 import { CoreProcess } from './core';
 import { buildPrintHtmlDocument, isPrintRequestAllowed } from './diagram-export';
 import { buildOpenDialogOptions, buildSaveDialogOptions, isWritePurpose } from './dialogs';
 import { BridgeError, publicFault } from './faults';
-import { FileGrants } from './file-grants';
+import { FileGrants, PRINT_PDF_PURPOSES } from './file-grants';
 import type { GrantScope } from './file-grants';
 import {
   DbWindowActivityTracker,
@@ -35,35 +46,115 @@ const preload = join(__dirname, 'preload.cjs');
 const fileGrants = new FileGrants();
 const PRINT_PDF_TIMEOUT_MS = 60_000;
 const MAX_CONCURRENT_PRINTS = 2;
+const MAX_DETACHED_WINDOWS = 8;
 const activePrintFiles = new Set<string>();
 const activePrintWindows = new Set<BrowserWindow>();
 let printSession: Session | undefined;
+let uiSession: Session | undefined;
 
 interface WindowContext {
+  windowId: number;
+  senderId: number;
+  isMain: boolean;
   window: BrowserWindow;
   scope: GrantScope;
   picking: boolean;
   loaded: boolean;
   dbSessions: Set<string>;
   dbActivities: DbWindowActivityTracker;
+  detachedPayload?: DetachedTabPayload;
 }
-let workspace: WindowContext | undefined;
+
+class WindowManager {
+  readonly windows = new Map<number, WindowContext>();
+  private readonly windowsBySender = new Map<number, WindowContext>();
+  mainWindowId: number | null = null;
+
+  register(context: WindowContext): void {
+    this.windows.set(context.windowId, context);
+    this.windowsBySender.set(context.senderId, context);
+    if (context.isMain) this.mainWindowId = context.windowId;
+  }
+
+  unregister(context: WindowContext): void {
+    if (this.windows.get(context.windowId) === context) {
+      this.windows.delete(context.windowId);
+    }
+    if (this.windowsBySender.get(context.senderId) === context) {
+      this.windowsBySender.delete(context.senderId);
+    }
+    if (this.mainWindowId === context.windowId) {
+      this.mainWindowId = null;
+    }
+  }
+
+  getMain(): WindowContext | undefined {
+    if (this.mainWindowId === null) return undefined;
+    const context = this.windows.get(this.mainWindowId);
+    if (!context || context.window.isDestroyed()) return undefined;
+    return context;
+  }
+
+  getByWindowId(windowId: number): WindowContext | undefined {
+    const context = this.windows.get(windowId);
+    if (!context || context.window.isDestroyed()) return undefined;
+    return context;
+  }
+
+  getBySenderId(senderId: number): WindowContext | undefined {
+    const context = this.windowsBySender.get(senderId);
+    if (!context || context.window.isDestroyed()) return undefined;
+    return context;
+  }
+
+  allLive(): WindowContext[] {
+    const live: WindowContext[] = [];
+    for (const context of this.windows.values()) {
+      if (!context.window.isDestroyed()) live.push(context);
+    }
+    return live;
+  }
+
+  countDetached(): number {
+    let count = 0;
+    for (const context of this.windows.values()) {
+      if (!context.isMain && !context.window.isDestroyed()) count += 1;
+    }
+    return count;
+  }
+
+  list(): DesktopWindowSummary[] {
+    return this.allLive()
+      .sort((a, b) => (a.isMain === b.isMain ? a.windowId - b.windowId : a.isMain ? -1 : 1))
+      .map(context => ({
+        windowId: context.windowId,
+        title: context.window.getTitle() || PRODUCT_NAME,
+        isMain: context.isMain,
+        focused: context.window.isFocused(),
+      }));
+  }
+
+  focus(windowId: number): boolean {
+    if (quitting) return false;
+    const context = this.getByWindowId(windowId);
+    if (!context) return false;
+    if (context.window.isMinimized()) context.window.restore();
+    context.window.show();
+    context.window.focus();
+    return true;
+  }
+}
+
+const windowManager = new WindowManager();
 let updater: AppUpdater | undefined;
 let startupUpdateTimer: ReturnType<typeof setTimeout> | undefined;
 let quitting = false;
 let allowQuit = false;
 let coreWasReady = false;
 
-function publish(event: CoreEvent): void {
-  if (event.topic === 'core.status' && isRecord(event.data) && event.data.ready === true) coreWasReady = true;
-  if (event.topic === 'db.session.state' && isRecord(event.data) && event.data.state === 'closed') {
-    const sessionId = typeof event.data.sessionId === 'string' ? event.data.sessionId : event.sessionId;
-    if (sessionId) workspace?.dbSessions.delete(sessionId);
-  }
-  workspace?.dbActivities.onCoreEvent(event);
-  const current = workspace;
-  if (!current || current.window.isDestroyed()) return;
-  const contents = current.window.webContents;
+function sendEventToWindow(context: WindowContext, event: CoreEvent): void {
+  if (context.window.isDestroyed()) return;
+  const contents = context.window.webContents;
   try {
     if (!contents.isDestroyed() && rendererPath(contents.mainFrame.url) === rendererEntry) {
       contents.send(EVENT_CHANNEL, event);
@@ -73,9 +164,30 @@ function publish(event: CoreEvent): void {
   }
 }
 
+function publish(event: CoreEvent): void {
+  if (event.topic === 'core.status' && isRecord(event.data) && event.data.ready === true) coreWasReady = true;
+  if (event.topic === 'db.session.state' && isRecord(event.data) && event.data.state === 'closed') {
+    const sessionId = typeof event.data.sessionId === 'string' ? event.data.sessionId : event.sessionId;
+    if (sessionId) {
+      for (const context of windowManager.allLive()) {
+        context.dbSessions.delete(sessionId);
+      }
+    }
+  }
+  for (const context of windowManager.allLive()) {
+    context.dbActivities.onCoreEvent(event);
+    if (context.loaded) {
+      sendEventToWindow(context, event);
+    }
+  }
+}
+
 function publishMenuAction(action: MenuActionId): void {
   if (!isMenuActionId(action) || quitting) return;
-  publish({ v: VERSION, type: 'event', topic: 'menu.action', data: { action } });
+  const live = windowManager.allLive();
+  const target = live.find(context => context.loaded && context.window.isFocused()) ?? windowManager.getMain();
+  if (!target || !target.loaded) return;
+  sendEventToWindow(target, { v: VERSION, type: 'event', topic: 'menu.action', data: { action } });
 }
 
 const core = new CoreProcess(publish);
@@ -84,9 +196,9 @@ function trustedPermissionContext(
   contents: WebContents | null | undefined,
   details?: { isMainFrame?: boolean; requestingUrl?: string },
 ): SessionPermissionContext {
-  const current = workspace;
+  const context = contents && !contents.isDestroyed() ? windowManager.getBySenderId(contents.id) : undefined;
   const trustedWindow = Boolean(
-    current && !current.window.isDestroyed() && contents && !contents.isDestroyed() && contents === current.window.webContents,
+    context && !context.window.isDestroyed() && contents && !contents.isDestroyed() && contents === context.window.webContents,
   );
   let mainFrameUrl: string | undefined;
   if (trustedWindow && contents) {
@@ -120,6 +232,22 @@ function secureSession(ui: Session): void {
   });
 }
 
+function buildSafeWebPreferences(ui: Session): WebPreferences {
+  return {
+    session: ui,
+    preload,
+    nodeIntegration: false,
+    nodeIntegrationInSubFrames: false,
+    nodeIntegrationInWorker: false,
+    contextIsolation: true,
+    sandbox: true,
+    webviewTag: false,
+    webSecurity: true,
+    allowRunningInsecureContent: false,
+    devTools: !app.isPackaged,
+  };
+}
+
 function resetGrants(context: WindowContext): void {
   fileGrants.revoke(context.scope);
   context.scope = {};
@@ -132,31 +260,91 @@ function takeTrackedDbSessions(context: WindowContext): string[] {
   return ids;
 }
 
-function createWindow(ui: Session): void {
+async function closeTrackedDbSessionsOnly(sessionIds: readonly string[]): Promise<void> {
+  if (quitting || !core.status.ready || sessionIds.length === 0) return;
+  try {
+    const unique = Array.from(new Set(sessionIds.filter(sessionId => typeof sessionId === 'string' && sessionId.length > 0)));
+    if (unique.length === 0) return;
+    const concurrency = 4;
+    for (let i = 0; i < unique.length; i += concurrency) {
+      if (quitting || !core.status.ready) return;
+      const batch = unique.slice(i, i + concurrency);
+      await Promise.allSettled(
+        batch.map(sessionId =>
+          core.call('db.session.close', { sessionId, forceRollback: true }, 2000).catch(() => undefined)),
+      );
+    }
+  } catch {
+    // Best-effort per-window DB session cleanup must never block navigation or window close.
+  }
+}
+
+function cleanupWindowResources(context: WindowContext, options: { closeTerminals: boolean; includeListedDbSessions: boolean }): void {
+  resetGrants(context);
+  const trackedDbSessions = takeTrackedDbSessions(context);
+  const trackedDbActivities = context.dbActivities.drain();
+  if (quitting) return;
+  if (options.closeTerminals) {
+    void closeOrphanTerminals();
+  }
+  if (options.includeListedDbSessions) {
+    void closeOrphanDbSessions(core, trackedDbSessions, () => quitting);
+  } else if (trackedDbSessions.length > 0) {
+    void closeTrackedDbSessionsOnly(trackedDbSessions);
+  }
+  if (hasOrphanDbActivities(trackedDbActivities)) {
+    void cleanupOrphanDbActivities(core, trackedDbActivities, () => quitting);
+  }
+}
+
+function cloneDetachedPayload(input: DetachedTabPayload): DetachedTabPayload {
+  return {
+    title: input.title.trim(),
+    tabKind: input.tabKind,
+    connectionId: input.connectionId,
+    ...(typeof input.database === 'string' ? { database: input.database } : {}),
+    ...(typeof input.schema === 'string' ? { schema: input.schema } : {}),
+    ...(typeof input.objectName === 'string' ? { objectName: input.objectName } : {}),
+    ...(typeof input.objectKind === 'string' ? { objectKind: input.objectKind as DbObjectKind } : {}),
+    ...(typeof input.sql === 'string' ? { sql: input.sql } : {}),
+    ...(typeof input.redisDb === 'number' ? { redisDb: input.redisDb } : {}),
+    ...(typeof input.collection === 'string' ? { collection: input.collection } : {}),
+    ...(typeof input.modelId === 'string' ? { modelId: input.modelId } : {}),
+    ...(typeof input.workspaceId === 'string' ? { workspaceId: input.workspaceId } : {}),
+    ...(typeof input.dashboardId === 'string' ? { dashboardId: input.dashboardId } : {}),
+  };
+}
+
+function createManagedWindow(
+  ui: Session,
+  options: { isMain: boolean; detachedPayload?: DetachedTabPayload },
+): WindowContext {
+  const { isMain, detachedPayload } = options;
   const window = new BrowserWindow({
-    title: PRODUCT_NAME,
-    width: 1420, height: 920,
-    minWidth: 900, minHeight: 620,
+    title: isMain ? PRODUCT_NAME : `${detachedPayload?.title ?? '独立标签'} · ${PRODUCT_NAME}`,
+    width: isMain ? 1420 : 1240,
+    height: isMain ? 920 : 820,
+    minWidth: isMain ? 900 : 800,
+    minHeight: isMain ? 620 : 540,
     show: false,
     autoHideMenuBar: true,
     backgroundColor: '#101622',
-    webPreferences: {
-      session: ui, preload,
-      nodeIntegration: false, nodeIntegrationInSubFrames: false, nodeIntegrationInWorker: false,
-      contextIsolation: true, sandbox: true, webviewTag: false, webSecurity: true,
-      allowRunningInsecureContent: false, devTools: !app.isPackaged,
-    },
+    webPreferences: buildSafeWebPreferences(ui),
   });
+  const contents = window.webContents;
   const context: WindowContext = {
+    windowId: window.id,
+    senderId: contents.id,
+    isMain,
     window,
     scope: {},
     picking: false,
     loaded: false,
     dbSessions: new Set(),
     dbActivities: new DbWindowActivityTracker(),
+    ...(detachedPayload ? { detachedPayload } : {}),
   };
-  workspace = context;
-  const contents = window.webContents;
+  windowManager.register(context);
   contents.setWindowOpenHandler(() => ({ action: 'deny' }));
   contents.on('will-navigate', event => event.preventDefault());
   contents.on('will-frame-navigate', event => event.preventDefault());
@@ -165,63 +353,88 @@ function createWindow(ui: Session): void {
   contents.on('did-navigate', (_event, url) => {
     if (rendererPath(url) === rendererEntry) context.loaded = true;
   });
+  if (!isMain && detachedPayload) {
+    contents.on('did-finish-load', () => {
+      if (window.isDestroyed() || contents.isDestroyed() || quitting) return;
+      if (rendererPath(contents.mainFrame.url) !== rendererEntry) return;
+      context.loaded = true;
+      const initData: WindowDetachedInitEventData = {
+        ...detachedPayload,
+        windowId: context.windowId,
+      };
+      sendEventToWindow(context, {
+        v: VERSION,
+        type: 'event',
+        topic: 'window.detachedInit',
+        data: initData,
+      });
+    });
+  }
   contents.on('did-start-navigation', details => {
     if (!details.isMainFrame || details.isSameDocument) return;
-    resetGrants(context);
-    const trackedDbSessions = takeTrackedDbSessions(context);
-    const trackedDbActivities = context.dbActivities.drain();
-    if (context.loaded) {
-      context.loaded = false;
-      void closeOrphanTerminals();
-      void closeOrphanDbSessions(core, trackedDbSessions, () => quitting);
-      void cleanupOrphanDbActivities(core, trackedDbActivities, () => quitting);
-    } else {
-      if (trackedDbSessions.length > 0) {
-        void closeOrphanDbSessions(core, trackedDbSessions, () => quitting);
-      }
-      if (hasOrphanDbActivities(trackedDbActivities)) {
-        void cleanupOrphanDbActivities(core, trackedDbActivities, () => quitting);
-      }
-    }
+    const wasLoaded = context.loaded;
+    context.loaded = false;
+    cleanupWindowResources(context, {
+      closeTerminals: isMain && wasLoaded,
+      includeListedDbSessions: isMain && wasLoaded && windowManager.countDetached() === 0,
+    });
   });
   contents.on('render-process-gone', () => {
     context.loaded = false;
-    resetGrants(context);
-    const trackedDbSessions = takeTrackedDbSessions(context);
-    const trackedDbActivities = context.dbActivities.drain();
-    void closeOrphanTerminals();
-    void closeOrphanDbSessions(core, trackedDbSessions, () => quitting);
-    void cleanupOrphanDbActivities(core, trackedDbActivities, () => quitting);
+    cleanupWindowResources(context, {
+      closeTerminals: isMain,
+      includeListedDbSessions: isMain && windowManager.countDetached() === 0,
+    });
   });
   window.once('ready-to-show', () => {
-    if (!window.isDestroyed() && !allowQuit) window.show();
-  });
-  window.on('close', event => {
-    if (allowQuit) return;
-    event.preventDefault();
-    void requestQuit();
-  });
-  window.on('session-end', () => core.forceKill());
-  window.once('closed', () => {
-    resetGrants(context);
-    const trackedDbSessions = takeTrackedDbSessions(context);
-    const trackedDbActivities = context.dbActivities.drain();
-    if (!quitting) {
-      void closeOrphanDbSessions(core, trackedDbSessions, () => quitting);
-      void cleanupOrphanDbActivities(core, trackedDbActivities, () => quitting);
+    if (!window.isDestroyed() && !allowQuit && !quitting) {
+      window.show();
+      if (!isMain) window.focus();
     }
-    if (workspace === context) workspace = undefined;
+  });
+  if (isMain) {
+    window.on('close', event => {
+      if (allowQuit) return;
+      event.preventDefault();
+      void requestQuit();
+    });
+    window.on('session-end', () => core.forceKill());
+  }
+  window.once('closed', () => {
+    windowManager.unregister(context);
+    cleanupWindowResources(context, {
+      closeTerminals: false,
+      includeListedDbSessions: isMain && windowManager.countDetached() === 0,
+    });
   });
   void window.loadFile(rendererEntry).catch(() => {
     if (!window.isDestroyed() && !quitting) {
-      window.show();
+      if (isMain) window.show();
       dialog.showErrorBox(PRODUCT_NAME, '无法加载本地界面，请检查安装文件或重新安装应用。');
+      if (!isMain && !window.isDestroyed()) window.destroy();
     }
   });
+  return context;
+}
+
+function createWindow(ui: Session): void {
+  createManagedWindow(ui, { isMain: true });
+}
+
+function openDetachedWindow(payload: DetachedTabPayload): { windowId: number; opened: boolean } {
+  if (!uiSession) {
+    throw new BridgeError('INTERNAL', '桌面界面会话尚未就绪，请稍后重试。', true);
+  }
+  if (windowManager.countDetached() >= MAX_DETACHED_WINDOWS) {
+    throw new BridgeError('BAD_PARAMS', `已达到同时打开的独立窗口数量上限（最多 ${MAX_DETACHED_WINDOWS} 个），请关闭部分独立窗口后再试。`);
+  }
+  const safePayload = cloneDetachedPayload(payload);
+  const context = createManagedWindow(uiSession, { isMain: false, detachedPayload: safePayload });
+  return { windowId: context.windowId, opened: true };
 }
 
 function trustedContext(event: IpcMainInvokeEvent): WindowContext | undefined {
-  const context = workspace;
+  const context = windowManager.getBySenderId(event.sender.id);
   if (!context || context.window.isDestroyed()) return undefined;
   const contents = context.window.webContents;
   const frame = event.senderFrame;
@@ -449,7 +662,7 @@ function registerCalls(): void {
       }
       if (method === 'dialog.printPdf') {
         const documentHtml = buildPrintHtmlDocument(input.html as string, input.title as string);
-        const release = await fileGrants.reserve(input.token, scope, ['dbDiagramExport']);
+        const release = await fileGrants.reserve(input.token, scope, PRINT_PDF_PURPOSES);
         try {
           if (!stillAllowed()) throw new BridgeError('BAD_SENDER', '当前窗口授权已失效，请重新操作。');
           const pdfBytes = await renderHtmlToPdf(documentHtml, {
@@ -462,7 +675,7 @@ function registerCalls(): void {
             result: await fileGrants.writeAuthorizedBytes(
               input.token,
               scope,
-              ['dbDiagramExport'],
+              PRINT_PDF_PURPOSES,
               pdfBytes,
               stillAllowed,
               { fromReserved: true },
@@ -503,7 +716,7 @@ function registerCalls(): void {
             body: (input.body as string).trim(),
           });
           notification.on('click', () => {
-            const current = workspace?.window;
+            const current = !context.window.isDestroyed() ? context.window : windowManager.getMain()?.window;
             if (!current || current.isDestroyed() || quitting) return;
             if (current.isMinimized()) current.restore();
             current.show();
@@ -514,6 +727,15 @@ function registerCalls(): void {
         } catch {
           return { ok: true, result: { shown: false } };
         }
+      }
+      if (method === 'window.openDetached') {
+        return { ok: true, result: openDetachedWindow(input as unknown as DetachedTabPayload) };
+      }
+      if (method === 'window.list') {
+        return { ok: true, result: windowManager.list() };
+      }
+      if (method === 'window.focus') {
+        return { ok: true, result: { ok: windowManager.focus(input.windowId as number) } };
       }
       if (!core.status.ready) throw new BridgeError('CORE_UNAVAILABLE', core.status.detail ?? '本地核心尚未就绪。');
       const params = await fileGrants.translate(method, input, scope);
@@ -616,11 +838,11 @@ async function requestQuit(installerPath?: string): Promise<boolean> {
     startupUpdateTimer = undefined;
   }
   try {
-    const context = workspace;
-    if (context && !context.window.isDestroyed()) {
+    const dialogWindow = windowManager.getMain()?.window ?? windowManager.allLive()[0]?.window;
+    if (dialogWindow && !dialogWindow.isDestroyed()) {
       const warning = await quitWarning();
-      if (warning && !context.window.isDestroyed()) {
-        const { response } = await dialog.showMessageBox(context.window, {
+      if (warning && !dialogWindow.isDestroyed()) {
+        const { response } = await dialog.showMessageBox(dialogWindow, {
           type: 'warning',
           title: installerPath ? '安装更新并退出 RelayDock' : '退出 RelayDock',
           message: warning,
@@ -632,7 +854,9 @@ async function requestQuit(installerPath?: string): Promise<boolean> {
         });
         if (response !== 1) return false;
       }
-      resetGrants(context);
+    }
+    for (const ctx of windowManager.allLive()) {
+      resetGrants(ctx);
     }
     for (const printWindow of activePrintWindows) {
       if (!printWindow.isDestroyed()) printWindow.destroy();
@@ -677,7 +901,7 @@ export function runDesktop(): void {
     return;
   }
   app.on('second-instance', () => {
-    const current = workspace?.window;
+    const current = windowManager.getMain()?.window ?? windowManager.allLive()[0]?.window;
     if (!current || current.isDestroyed() || quitting) return;
     if (current.isMinimized()) current.restore();
     current.show();
@@ -698,6 +922,7 @@ export function runDesktop(): void {
     );
     const ui = session.fromPartition('relaydock-ui');
     secureSession(ui);
+    uiSession = ui;
     const customApiUrl = !app.isPackaged ? process.env.RELAYDOCK_UPDATE_API_URL : undefined;
     updater = new AppUpdater({
       currentVersion: app.getVersion(),
@@ -710,7 +935,7 @@ export function runDesktop(): void {
     });
     registerCalls();
     createWindow(ui);
-    app.on('activate', () => { if (!workspace && !quitting) createWindow(ui); });
+    app.on('activate', () => { if (!windowManager.getMain() && !quitting) createWindow(ui); });
     let paths = null;
     try {
       paths = { ...corePaths(app.isPackaged, process.resourcesPath, process.env), data };

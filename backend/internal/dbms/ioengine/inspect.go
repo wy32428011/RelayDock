@@ -32,6 +32,7 @@ type InspectFileParams struct {
 	Sheet          string `json:"sheet,omitempty"`
 	HasHeader      *bool  `json:"hasHeader,omitempty"`
 	MaxPreviewRows int    `json:"maxPreviewRows,omitempty"`
+	FixedWidths    []int  `json:"fixedWidths,omitempty"`
 }
 
 // InspectFileResult mirrors DbImportInspectFileResult in packages/protocol/index.ts.
@@ -42,6 +43,7 @@ type InspectFileResult struct {
 	SelectedSheet    string           `json:"selectedSheet,omitempty"`
 	Columns          []InferredColumn `json:"columns"`
 	SampleRows       [][]any          `json:"sampleRows"`
+	SampleLines      []string         `json:"sampleLines,omitempty"`
 	TotalSampled     int              `json:"totalSampled"`
 }
 
@@ -273,16 +275,24 @@ func InspectFile(params InspectFileParams) (InspectFileResult, error) {
 	}
 
 	reader, format, enc, sheets, selectedSheet, err := OpenTableReader(params.FileToken, ReaderOptions{
-		Format:    params.Format,
-		Encoding:  params.Encoding,
-		Delimiter: params.Delimiter,
-		Sheet:     params.Sheet,
-		HasHeader: params.HasHeader,
+		Format:      params.Format,
+		Encoding:    params.Encoding,
+		Delimiter:   params.Delimiter,
+		Sheet:       params.Sheet,
+		HasHeader:   params.HasHeader,
+		FixedWidths: params.FixedWidths,
 	})
 	if err != nil {
 		return InspectFileResult{}, err
 	}
 	defer reader.Close()
+
+	var sampleLines []string
+	if format == "fixed_width" || (format == "txt" && len(params.FixedWidths) > 0) {
+		if lines, lErr := readRawSampleLines(params.FileToken, params.Encoding, maxPreview); lErr == nil {
+			sampleLines = lines
+		}
+	}
 
 	colNames := reader.Columns()
 	stats := make([]*colStats, len(colNames))
@@ -342,6 +352,7 @@ func InspectFile(params InspectFileParams) (InspectFileResult, error) {
 		SelectedSheet:    selectedSheet,
 		Columns:          inferred,
 		SampleRows:       previewRows,
+		SampleLines:      sampleLines,
 		TotalSampled:     totalSampled,
 	}, nil
 }

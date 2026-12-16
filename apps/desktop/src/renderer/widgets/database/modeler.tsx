@@ -1,7 +1,11 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, BookOpen, Check, Copy, Database, Download, FileCode2, FileDown, FileText,
-  GitCompare, KeyRound, LayoutGrid, Link2, Plus, RefreshCw, Save, StickyNote, Table2, Trash2, Upload,
+  AlertTriangle, AlignCenterHorizontal, AlignCenterVertical, AlignEndVertical,
+  AlignHorizontalDistributeCenter, AlignLeft, AlignRight, AlignStartVertical,
+  AlignVerticalDistributeCenter, ArrowRightLeft, BookOpen, Check, CheckCircle2,
+  ChevronDown, ChevronRight, Copy, Database, Download, FileCode2, FileDown, FileText,
+  GitCompare, KeyRound, Layers, LayoutGrid, Link2, Palette, Plus, RefreshCw, Save,
+  ShieldCheck, StickyNote, Table2, Trash2, Upload, X,
 } from 'lucide-react';
 import {
   Background,
@@ -16,6 +20,8 @@ import {
   type Node,
   type NodeProps,
   type OnNodesChange,
+  type OnSelectionChangeParams,
+  type ReactFlowInstance,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import dagre from '@dagrejs/dagre';
@@ -28,22 +34,30 @@ import type {
   DbErNodeLayout,
   DbErNotation,
   DbErNote,
+  DbErNoteKind,
   DbErRelation,
   DbErSchema,
   DbErTable,
+  DbErTableShape,
   DbIndexDef,
   DbModel,
+  DbModelConvertResult,
   DbModelDictionaryFormat,
   DbModelDraft,
   DbModelSummary,
   DbModelSyncDirection,
   DbModelSyncPlanResult,
   DbModelType,
+  DbModelValidateResult,
+  DbModelValidationIssue,
+  DbModelValidationSeverity,
   DbSchemaDiffPlanResult,
 } from '@relaydock/protocol';
 import {
   dbErCardinalities,
   dbErNotations,
+  dbErNoteKinds,
+  dbErTableShapes,
   dbModelDictionaryFormats,
   dbModelTypes,
 } from '@relaydock/protocol';
@@ -63,10 +77,80 @@ import {
 
 export const ER_LOD_TABLE_THRESHOLD = 150;
 
+export type ErAlignMode =
+  | 'left'
+  | 'center_x'
+  | 'right'
+  | 'top'
+  | 'center_y'
+  | 'bottom'
+  | 'distribute_h'
+  | 'distribute_v';
+
+export const ER_TABLE_SHAPE_LABELS: Record<DbErTableShape, string> = {
+  table: '标准表 (Table)',
+  entity: '概念实体 (Entity)',
+  rounded: '圆角卡片 (Rounded)',
+  diamond: '菱形节点 (Diamond)',
+  stadium: '胶囊形状 (Stadium)',
+};
+
+export const ER_TABLE_COLOR_PRESETS: readonly { label: string; value: string }[] = [
+  { label: '默认', value: '' },
+  { label: '科技蓝', value: '#3b82f6' },
+  { label: '翡翠绿', value: '#10b981' },
+  { label: '琥珀橙', value: '#f59e0b' },
+  { label: '玫瑰红', value: '#ef4444' },
+  { label: '紫罗兰', value: '#8b5cf6' },
+  { label: '青碧色', value: '#06b6d4' },
+  { label: '靛灰', value: '#64748b' },
+];
+
+const ER_LAYER_COLOR_PRESETS: readonly { label: string; bg: string; border: string }[] = [
+  { label: '海洋蓝', bg: '#eff6ff', border: '#3b82f6' },
+  { label: '青草绿', bg: '#ecfdf5', border: '#10b981' },
+  { label: '暖琥珀', bg: '#fffbeb', border: '#f59e0b' },
+  { label: '薰衣草', bg: '#f5f3ff', border: '#8b5cf6' },
+  { label: '玫瑰粉', bg: '#fef2f2', border: '#ef4444' },
+  { label: '石板灰', bg: '#f1f5f9', border: '#64748b' },
+];
+
+const ER_NOTE_KIND_LABELS: Record<DbErNoteKind, string> = {
+  note: '便签 (Note)',
+  group: '分组框 (Group)',
+  label: '标题标签 (Label)',
+  layer: '图层分组框 (Layer Box)',
+};
+
+const ER_VALIDATION_SEVERITY_LABELS: Record<DbModelValidationSeverity, string> = {
+  error: '错误',
+  warning: '警告',
+  info: '提示',
+};
+
 const ALL_DIAGRAM_KEY = '__all__';
 const DEFAULT_TABLE_WIDTH = 248;
+const DEFAULT_TABLE_HEIGHT = 120;
 const DEFAULT_NOTE_WIDTH = 210;
 const DEFAULT_NOTE_HEIGHT = 110;
+const DEFAULT_LAYER_WIDTH = 480;
+const DEFAULT_LAYER_HEIGHT = 280;
+const DEFAULT_LAYER_COLLAPSED_HEIGHT = 38;
+
+const SAFE_COLOR_RE = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,24})$/;
+
+function safeSvgColor(value: string | undefined, fallback: string): string {
+  const trimmed = value?.trim() ?? '';
+  return SAFE_COLOR_RE.test(trimmed) ? trimmed : fallback;
+}
+
+function getVisibleTableColumns(table: DbErTable, fkSet: ReadonlySet<string>, modelType: DbModelType) {
+  const cols = table.columns ?? [];
+  if (modelType === 'conceptual') {
+    return cols.filter((c) => c.primaryKey || fkSet.has(c.name.toLowerCase())).slice(0, 12);
+  }
+  return cols.slice(0, 24);
+}
 
 interface ErTableNodeData extends Record<string, unknown> {
   table: DbErTable;
@@ -81,6 +165,7 @@ interface ErTableNodeData extends Record<string, unknown> {
 
 interface ErNoteNodeData extends Record<string, unknown> {
   note: DbErNote;
+  onPatchNote?: (noteId: string, patch: Partial<DbErNote>) => void;
 }
 
 type ErFlowNode = Node<ErTableNodeData, 'erTable'> | Node<ErNoteNodeData, 'erNote'>;
@@ -96,6 +181,82 @@ function estimateTableHeight(table: DbErTable, lodCompact: boolean): number {
   if (lodCompact) return 68;
   const cols = Math.min(table.columns?.length ?? 0, 18);
   return Math.max(96, 48 + cols * 24 + (table.columns.length > 18 ? 22 : 0));
+}
+
+export function alignErNodes(
+  nodes: DbErNodeLayout[],
+  selectedIds: readonly string[] | ReadonlySet<string>,
+  mode: ErAlignMode,
+): DbErNodeLayout[] {
+  const idSet = selectedIds instanceof Set ? selectedIds : new Set(selectedIds);
+  const selected = nodes
+    .map((node, index) => ({
+      node,
+      index,
+      w: node.width && node.width > 0 ? node.width : DEFAULT_TABLE_WIDTH,
+      h: node.height && node.height > 0 ? node.height : DEFAULT_TABLE_HEIGHT,
+    }))
+    .filter((entry) => idSet.has(entry.node.tableId));
+
+  const minRequired = mode === 'distribute_h' || mode === 'distribute_v' ? 3 : 2;
+  if (selected.length < minRequired) {
+    return nodes.map((n) => ({ ...n }));
+  }
+
+  const nextPosById = new Map<string, { x: number; y: number }>();
+
+  if (mode === 'left') {
+    const minX = Math.min(...selected.map((s) => s.node.x));
+    for (const s of selected) nextPosById.set(s.node.tableId, { x: Math.round(minX), y: s.node.y });
+  } else if (mode === 'right') {
+    const maxRight = Math.max(...selected.map((s) => s.node.x + s.w));
+    for (const s of selected) nextPosById.set(s.node.tableId, { x: Math.round(maxRight - s.w), y: s.node.y });
+  } else if (mode === 'center_x') {
+    const minX = Math.min(...selected.map((s) => s.node.x));
+    const maxRight = Math.max(...selected.map((s) => s.node.x + s.w));
+    const centerX = (minX + maxRight) / 2;
+    for (const s of selected) nextPosById.set(s.node.tableId, { x: Math.round(centerX - s.w / 2), y: s.node.y });
+  } else if (mode === 'top') {
+    const minY = Math.min(...selected.map((s) => s.node.y));
+    for (const s of selected) nextPosById.set(s.node.tableId, { x: s.node.x, y: Math.round(minY) });
+  } else if (mode === 'bottom') {
+    const maxBottom = Math.max(...selected.map((s) => s.node.y + s.h));
+    for (const s of selected) nextPosById.set(s.node.tableId, { x: s.node.x, y: Math.round(maxBottom - s.h) });
+  } else if (mode === 'center_y') {
+    const minY = Math.min(...selected.map((s) => s.node.y));
+    const maxBottom = Math.max(...selected.map((s) => s.node.y + s.h));
+    const centerY = (minY + maxBottom) / 2;
+    for (const s of selected) nextPosById.set(s.node.tableId, { x: s.node.x, y: Math.round(centerY - s.h / 2) });
+  } else if (mode === 'distribute_h') {
+    const sorted = [...selected].sort((a, b) => (a.node.x - b.node.x) || (a.index - b.index));
+    const first = sorted[0];
+    const last = sorted[sorted.length - 1];
+    const totalSpan = (last.node.x + last.w) - first.node.x;
+    const sumWidths = sorted.reduce((acc, s) => acc + s.w, 0);
+    const gap = (totalSpan - sumWidths) / (sorted.length - 1);
+    let cursor = first.node.x;
+    for (const s of sorted) {
+      nextPosById.set(s.node.tableId, { x: Math.round(cursor), y: s.node.y });
+      cursor += s.w + gap;
+    }
+  } else if (mode === 'distribute_v') {
+    const sorted = [...selected].sort((a, b) => (a.node.y - b.node.y) || (a.index - b.index));
+    const first = sorted[0];
+    const last = sorted[sorted.length - 1];
+    const totalSpan = (last.node.y + last.h) - first.node.y;
+    const sumHeights = sorted.reduce((acc, s) => acc + s.h, 0);
+    const gap = (totalSpan - sumHeights) / (sorted.length - 1);
+    let cursor = first.node.y;
+    for (const s of sorted) {
+      nextPosById.set(s.node.tableId, { x: s.node.x, y: Math.round(cursor) });
+      cursor += s.h + gap;
+    }
+  }
+
+  return nodes.map((n) => {
+    const pos = nextPosById.get(n.tableId);
+    return pos ? { ...n, x: pos.x, y: pos.y } : { ...n };
+  });
 }
 
 function formatCardinalityForNotation(cardinality: DbErCardinality, notation: DbErNotation, identifying?: boolean): string {
@@ -189,6 +350,8 @@ export function buildErSvgMarkup(
   const tables = model.schema?.tables ?? [];
   const relations = model.schema?.relations ?? [];
   const notes = model.diagram?.notes ?? [];
+  const layerNotes = notes.filter((n) => n.kind === 'layer');
+  const regularNotes = notes.filter((n) => n.kind !== 'layer');
   const notation = model.diagram?.notation ?? 'crows_foot';
   const posMap = resolveDiagramPositions(tables, model.diagram?.nodes ?? []);
   const lod = tables.length > ER_LOD_TABLE_THRESHOLD;
@@ -218,10 +381,14 @@ export function buildErSvgMarkup(
     maxY = Math.max(maxY, p.y + h + 60);
   }
   for (const note of notes) {
+    const nw = note.width ?? (note.kind === 'layer' ? DEFAULT_LAYER_WIDTH : DEFAULT_NOTE_WIDTH);
+    const nh = note.kind === 'layer'
+      ? (note.collapsed ? DEFAULT_LAYER_COLLAPSED_HEIGHT : (note.height ?? DEFAULT_LAYER_HEIGHT))
+      : (note.height ?? DEFAULT_NOTE_HEIGHT);
     minX = Math.min(minX, note.x - 40);
     minY = Math.min(minY, note.y - 40);
-    maxX = Math.max(maxX, note.x + (note.width ?? DEFAULT_NOTE_WIDTH) + 60);
-    maxY = Math.max(maxY, note.y + (note.height ?? DEFAULT_NOTE_HEIGHT) + 60);
+    maxX = Math.max(maxX, note.x + nw + 60);
+    maxY = Math.max(maxY, note.y + nh + 60);
   }
   const width = Math.max(800, Math.round(maxX - minX));
   const height = Math.max(520, Math.round(maxY - minY));
@@ -243,17 +410,43 @@ export function buildErSvgMarkup(
     `<text x="20" y="26" fill="${muted}" font-family="sans-serif" font-size="13" font-weight="600">${escapeXml(model.name)} · ${escapeXml(DB_MODEL_TYPE_LABELS[model.modelType])} · ${escapeXml(DB_ER_NOTATION_LABELS[notation])}</text>`,
   );
 
-  // Relations first so cards sit cleanly on top
+  // Layer Boxes sit behind relations and entity cards
+  for (const layer of layerNotes) {
+    const lx = Math.round(layer.x + ox);
+    const ly = Math.round(layer.y + oy);
+    const lw = Math.round(layer.width ?? DEFAULT_LAYER_WIDTH);
+    const lh = Math.round(layer.collapsed ? DEFAULT_LAYER_COLLAPSED_HEIGHT : (layer.height ?? DEFAULT_LAYER_HEIGHT));
+    const fillHex = safeSvgColor(layer.color, isLight ? '#eff6ff' : '#1e3a5f');
+    const borderHex = safeSvgColor(layer.borderColor ?? layer.color, accent);
+    const titleLabel = `${layer.text || '业务域图层'}${layer.collapsed ? '（已折叠）' : ''}`;
+    parts.push(
+      `<g class="db-er-layer-box" data-layer-id="${escapeXml(layer.id)}">`,
+      `<rect x="${lx}" y="${ly}" width="${lw}" height="${lh}" rx="10" fill="${fillHex}" fill-opacity="0.22" stroke="${borderHex}" stroke-width="1.8" stroke-dasharray="8,4"/>`,
+      `<rect x="${lx}" y="${ly}" width="${lw}" height="28" rx="10" fill="${borderHex}" fill-opacity="0.16"/>`,
+      `<text x="${lx + 12}" y="${ly + 19}" fill="${text}" font-family="sans-serif" font-size="12" font-weight="700">${escapeXml(titleLabel.slice(0, 80))}</text>`,
+      `</g>`,
+    );
+  }
+
+  // Relations sit above layer boxes and beneath entity cards
   for (const rel of relations) {
     const src = tableByName.get(rel.sourceTable.toLowerCase());
     const dst = tableByName.get(rel.targetTable.toLowerCase());
     if (!src || !dst) continue;
     const sp = posMap.get(src.id)!;
     const dp = posMap.get(dst.id)!;
-    const sx = sp.x + ox + (sp.width ?? DEFAULT_TABLE_WIDTH) / 2;
-    const sy = sp.y + oy + estimateTableHeight(src, lod) / 2;
-    const dx = dp.x + ox + (dp.width ?? DEFAULT_TABLE_WIDTH) / 2;
-    const dy = dp.y + oy + estimateTableHeight(dst, lod) / 2;
+    const sw = sp.width ?? DEFAULT_TABLE_WIDTH;
+    const dw = dp.width ?? DEFAULT_TABLE_WIDTH;
+    const sh = estimateTableHeight(src, lod);
+    const dh = estimateTableHeight(dst, lod);
+    const srcColName = rel.sourceColumns?.[0]?.toLowerCase();
+    const dstColName = rel.targetColumns?.[0]?.toLowerCase();
+    const srcColIdx = !lod && srcColName ? (src.columns ?? []).slice(0, 18).findIndex((c) => c.name.toLowerCase() === srcColName) : -1;
+    const dstColIdx = !lod && dstColName ? (dst.columns ?? []).slice(0, 18).findIndex((c) => c.name.toLowerCase() === dstColName) : -1;
+    const sx = sp.x + ox + (srcColIdx >= 0 ? sw : sw / 2);
+    const sy = sp.y + oy + (srcColIdx >= 0 ? 44 + srcColIdx * 22 : sh / 2);
+    const dx = dp.x + ox + (dstColIdx >= 0 ? 0 : dw / 2);
+    const dy = dp.y + oy + (dstColIdx >= 0 ? 44 + dstColIdx * 22 : dh / 2);
     const mx = Math.round((sx + dx) / 2);
     const my = Math.round((sy + dy) / 2);
     const dash = notation === 'idef1x' && !rel.identifying ? ' stroke-dasharray="6,4"' : '';
@@ -265,19 +458,7 @@ export function buildErSvgMarkup(
     );
   }
 
-  // Notes
-  for (const note of notes) {
-    const nx = Math.round(note.x + ox);
-    const ny = Math.round(note.y + oy);
-    const nw = Math.round(note.width ?? DEFAULT_NOTE_WIDTH);
-    const nh = Math.round(note.height ?? DEFAULT_NOTE_HEIGHT);
-    parts.push(
-      `<rect x="${nx}" y="${ny}" width="${nw}" height="${nh}" rx="6" fill="${noteBg}" stroke="${noteBorder}" stroke-width="1.2"/>`,
-      `<text x="${nx + 10}" y="${ny + 22}" fill="${text}" font-family="sans-serif" font-size="11">${escapeXml(note.text.slice(0, 80))}</text>`,
-    );
-  }
-
-  // Tables
+  // Tables (with shape & color rendering)
   for (const tbl of tables) {
     const p = posMap.get(tbl.id)!;
     const x = Math.round(p.x + ox);
@@ -286,34 +467,83 @@ export function buildErSvgMarkup(
     const h = Math.round(estimateTableHeight(tbl, lod));
     const fkSet = fkSetByTable.get(tbl.name.toLowerCase()) ?? new Set<string>();
     const title = model.modelType === 'conceptual' && tbl.logicalName ? tbl.logicalName : tbl.name;
+    const shape: DbErTableShape = tbl.shape && (dbErTableShapes as readonly string[]).includes(tbl.shape) ? tbl.shape : 'table';
+    const customColor = tbl.color?.trim() ? safeSvgColor(tbl.color, '') : '';
+    const tblStroke = customColor || border;
+    const shapeClass = `db-er-shape-${shape}`;
 
-    parts.push(
-      `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="7" fill="${cardBg}" stroke="${border}" stroke-width="1.4"/>`,
-      `<rect x="${x}" y="${y}" width="${w}" height="30" rx="7" fill="${cardHeader}"/>`,
-      `<line x1="${x}" y1="${y + 30}" x2="${x + w}" y2="${y + 30}" stroke="${border}" stroke-width="1"/>`,
-      `<text x="${x + 10}" y="${y + 20}" fill="${text}" font-family="sans-serif" font-size="12" font-weight="700">${escapeXml(title)}</text>`,
-    );
+    parts.push(`<g class="db-er-table-svg ${shapeClass}" data-table-id="${escapeXml(tbl.id)}" data-shape="${shape}">`);
 
-    if (lod) {
-      const pkCount = (tbl.columns ?? []).filter((c) => c.primaryKey).length;
+    if (shape === 'diamond') {
+      const cx = Math.round(x + w / 2);
+      const cy = Math.round(y + h / 2);
       parts.push(
-        `<text x="${x + 10}" y="${y + 50}" fill="${muted}" font-family="monospace" font-size="11">${tbl.columns.length} 列 · PK ${pkCount} · FK ${fkSet.size}</text>`,
+        `<polygon points="${cx},${y} ${x + w},${cy} ${cx},${y + h} ${x},${cy}" fill="${cardBg}" stroke="${tblStroke}" stroke-width="1.8"/>`,
+        `<text x="${cx}" y="${cy - 4}" text-anchor="middle" fill="${text}" font-family="sans-serif" font-size="12" font-weight="700">${escapeXml(title)}</text>`,
+        `<text x="${cx}" y="${cy + 14}" text-anchor="middle" fill="${muted}" font-family="monospace" font-size="10">${tbl.columns.length} 列 · FK ${fkSet.size}</text>`,
       );
     } else {
-      (tbl.columns ?? []).slice(0, 18).forEach((col, ci) => {
-        const cy = y + 48 + ci * 22;
-        const badges: string[] = [];
-        if (col.primaryKey) badges.push('PK');
-        if (fkSet.has(col.name.toLowerCase())) badges.push('FK');
-        if (!col.nullable) badges.push('NN');
-        const colName = model.modelType === 'conceptual' && col.logicalName ? col.logicalName : col.name;
-        const typeStr = model.modelType === 'conceptual' ? '' : col.type;
+      const rx = shape === 'rounded'
+        ? 18
+        : shape === 'stadium'
+          ? Math.round(Math.min(w, h) / 2)
+          : shape === 'entity'
+            ? 3
+            : 7;
+      const strokeW = shape === 'entity' ? '2.2' : '1.4';
+      parts.push(
+        `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${rx}" fill="${cardBg}" stroke="${tblStroke}" stroke-width="${strokeW}"/>`,
+      );
+      if (shape === 'entity') {
         parts.push(
-          `<text x="${x + 10}" y="${cy}" fill="${text}" font-family="monospace" font-size="11">${escapeXml(badges.length ? `[${badges.join('/')}] ` : '')}${escapeXml(colName)}</text>`,
-          ...(typeStr ? [`<text x="${x + w - 10}" y="${cy}" text-anchor="end" fill="${muted}" font-family="monospace" font-size="10">${escapeXml(typeStr)}</text>`] : []),
+          `<rect x="${x + 3}" y="${y + 3}" width="${Math.max(10, w - 6)}" height="${Math.max(10, h - 6)}" rx="2" fill="none" stroke="${tblStroke}" stroke-opacity="0.45" stroke-width="0.9"/>`,
         );
-      });
+      }
+      const headerRx = Math.min(rx, 14);
+      parts.push(
+        `<rect x="${x}" y="${y}" width="${w}" height="30" rx="${headerRx}" fill="${cardHeader}"/>`,
+        ...(customColor ? [`<rect x="${x}" y="${y}" width="${w}" height="4" rx="2" fill="${customColor}"/>`] : []),
+        `<line x1="${x}" y1="${y + 30}" x2="${x + w}" y2="${y + 30}" stroke="${tblStroke}" stroke-width="1"/>`,
+        `<text x="${x + 12}" y="${y + 20}" fill="${text}" font-family="sans-serif" font-size="12" font-weight="700">${escapeXml(title)}</text>`,
+      );
+
+      if (lod) {
+        const pkCount = (tbl.columns ?? []).filter((c) => c.primaryKey).length;
+        parts.push(
+          `<text x="${x + 12}" y="${y + 50}" fill="${muted}" font-family="monospace" font-size="11">${tbl.columns.length} 列 · PK ${pkCount} · FK ${fkSet.size}</text>`,
+        );
+      } else {
+        (tbl.columns ?? []).slice(0, 18).forEach((col, ci) => {
+          const cy = y + 48 + ci * 22;
+          const badges: string[] = [];
+          if (col.primaryKey) badges.push('PK');
+          if (fkSet.has(col.name.toLowerCase())) badges.push('FK');
+          if (!col.nullable) badges.push('NN');
+          const colName = model.modelType === 'conceptual' && col.logicalName ? col.logicalName : col.name;
+          const typeStr = model.modelType === 'conceptual' ? '' : col.type;
+          parts.push(
+            `<text x="${x + 12}" y="${cy}" fill="${text}" font-family="monospace" font-size="11">${escapeXml(badges.length ? `[${badges.join('/')}] ` : '')}${escapeXml(colName)}</text>`,
+            ...(typeStr ? [`<text x="${x + w - 12}" y="${cy}" text-anchor="end" fill="${muted}" font-family="monospace" font-size="10">${escapeXml(typeStr)}</text>`] : []),
+          );
+        });
+      }
     }
+
+    parts.push('</g>');
+  }
+
+  // Regular notes (sticky notes / groups / labels)
+  for (const note of regularNotes) {
+    const nx = Math.round(note.x + ox);
+    const ny = Math.round(note.y + oy);
+    const nw = Math.round(note.width ?? DEFAULT_NOTE_WIDTH);
+    const nh = Math.round(note.height ?? DEFAULT_NOTE_HEIGHT);
+    const fill = safeSvgColor(note.color, noteBg);
+    const stroke = safeSvgColor(note.borderColor ?? note.color, noteBorder);
+    parts.push(
+      `<rect x="${nx}" y="${ny}" width="${nw}" height="${nh}" rx="6" fill="${fill}" fill-opacity="0.9" stroke="${stroke}" stroke-width="1.2"/>`,
+      `<text x="${nx + 10}" y="${ny + 22}" fill="${text}" font-family="sans-serif" font-size="11">${escapeXml(note.text.slice(0, 80))}</text>`,
+    );
   }
 
   parts.push('</svg>');
@@ -327,6 +557,8 @@ export function renderErCanvasPngDataUrl(
   try {
     const tables = model.schema?.tables ?? [];
     const relations = model.schema?.relations ?? [];
+    const notes = model.diagram?.notes ?? [];
+    const layerNotes = notes.filter((n) => n.kind === 'layer');
     const posMap = resolveDiagramPositions(tables, model.diagram?.nodes ?? []);
     const lod = tables.length > ER_LOD_TABLE_THRESHOLD;
     let minX = 0;
@@ -339,6 +571,14 @@ export function renderErCanvasPngDataUrl(
       minY = Math.min(minY, p.y - 40);
       maxX = Math.max(maxX, p.x + (p.width ?? DEFAULT_TABLE_WIDTH) + 60);
       maxY = Math.max(maxY, p.y + estimateTableHeight(tbl, lod) + 60);
+    }
+    for (const layer of layerNotes) {
+      const lw = layer.width ?? DEFAULT_LAYER_WIDTH;
+      const lh = layer.collapsed ? DEFAULT_LAYER_COLLAPSED_HEIGHT : (layer.height ?? DEFAULT_LAYER_HEIGHT);
+      minX = Math.min(minX, layer.x - 40);
+      minY = Math.min(minY, layer.y - 40);
+      maxX = Math.max(maxX, layer.x + lw + 60);
+      maxY = Math.max(maxY, layer.y + lh + 60);
     }
     const width = Math.min(4096, Math.max(800, Math.round(maxX - minX)));
     const height = Math.min(4096, Math.max(520, Math.round(maxY - minY)));
@@ -355,6 +595,28 @@ export function renderErCanvasPngDataUrl(
     const ox = -minX;
     const oy = -minY;
     const tableByName = new Map(tables.map((t) => [t.name.toLowerCase(), t]));
+
+    // Render Layer Boxes behind relations and entity cards
+    for (const layer of layerNotes) {
+      const lx = layer.x + ox;
+      const ly = layer.y + oy;
+      const lw = layer.width ?? DEFAULT_LAYER_WIDTH;
+      const lh = layer.collapsed ? DEFAULT_LAYER_COLLAPSED_HEIGHT : (layer.height ?? DEFAULT_LAYER_HEIGHT);
+      ctx.save();
+      ctx.globalAlpha = 0.2;
+      ctx.fillStyle = safeSvgColor(layer.color, isLight ? '#eff6ff' : '#1e3a5f');
+      ctx.fillRect(lx, ly, lw, lh);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = safeSvgColor(layer.borderColor ?? layer.color, isLight ? '#2563eb' : '#60a5fa');
+      ctx.lineWidth = 1.6;
+      if (typeof ctx.setLineDash === 'function') ctx.setLineDash([8, 4]);
+      ctx.strokeRect(lx, ly, lw, lh);
+      if (typeof ctx.setLineDash === 'function') ctx.setLineDash([]);
+      ctx.fillStyle = isLight ? '#0f172a' : '#e6edf7';
+      ctx.font = 'bold 12px sans-serif';
+      ctx.fillText(layer.text || '业务域图层', lx + 12, ly + 19);
+      ctx.restore();
+    }
 
     ctx.strokeStyle = isLight ? '#2563eb' : '#60a5fa';
     ctx.lineWidth = 1.6;
@@ -377,12 +639,16 @@ export function renderErCanvasPngDataUrl(
       const w = p.width ?? DEFAULT_TABLE_WIDTH;
       const h = estimateTableHeight(tbl, lod);
       ctx.fillStyle = isLight ? '#ffffff' : '#1b2230';
-      ctx.strokeStyle = isLight ? '#cbd5e1' : '#36445a';
-      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = tbl.color ? safeSvgColor(tbl.color, isLight ? '#cbd5e1' : '#36445a') : (isLight ? '#cbd5e1' : '#36445a');
+      ctx.lineWidth = 1.4;
       ctx.fillRect(x, y, w, h);
       ctx.strokeRect(x, y, w, h);
       ctx.fillStyle = isLight ? '#e2e8f0' : '#263144';
       ctx.fillRect(x, y, w, 30);
+      if (tbl.color) {
+        ctx.fillStyle = safeSvgColor(tbl.color, '#3b82f6');
+        ctx.fillRect(x, y, w, 4);
+      }
       ctx.fillStyle = isLight ? '#0f172a' : '#e6edf7';
       ctx.font = 'bold 12px sans-serif';
       ctx.fillText(tbl.name, x + 10, y + 19);
@@ -442,16 +708,71 @@ const ErTableNodeCard = memo(function ErTableNodeCard({ data, selected }: NodePr
   const cols = table.columns ?? [];
   const pkCount = cols.filter((c) => c.primaryKey).length;
   const showFull = !lodCompact || selected;
-  const visibleCols = modelType === 'conceptual'
-    ? cols.filter((c) => c.primaryKey || fkSet.has(c.name.toLowerCase())).slice(0, 12)
-    : cols.slice(0, 24);
+  const visibleCols = useMemo(
+    () => getVisibleTableColumns(table, fkSet, modelType),
+    [fkSet, modelType, table],
+  );
   const displayName = modelType !== 'physical' && table.logicalName ? table.logicalName : table.name;
+  const shape: DbErTableShape = table.shape && (dbErTableShapes as readonly string[]).includes(table.shape) ? table.shape : 'table';
+
+  const shapeClass = shape === 'rounded'
+    ? ' db-er-shape-rounded'
+    : shape === 'diamond'
+      ? ' db-er-shape-diamond'
+      : shape === 'stadium'
+        ? ' db-er-shape-stadium'
+        : shape === 'entity'
+          ? ' db-er-shape-entity'
+          : '';
+
+  const nodeStyle: React.CSSProperties = {
+    position: 'relative',
+    ...(color ? { borderTopColor: color, ...(selected ? { borderColor: color } : {}) } : {}),
+    ...(shape === 'rounded' ? { borderRadius: 16 } : {}),
+    ...(shape === 'stadium' ? { borderRadius: 28, paddingLeft: 4, paddingRight: 4 } : {}),
+    ...(shape === 'diamond' ? { borderRadius: 3, borderStyle: 'double', borderWidth: 2 } : {}),
+    ...(shape === 'entity' ? { borderRadius: 4, borderWidth: 2 } : {}),
+  };
+
+  const headStyle: React.CSSProperties | undefined = color
+    ? {
+        background: `color-mix(in srgb, ${color} 14%, var(--surface-raised))`,
+        ...(shape === 'rounded' ? { borderRadius: '13px 13px 0 0' } : {}),
+        ...(shape === 'stadium' ? { borderRadius: '22px 22px 0 0' } : {}),
+      }
+    : shape === 'rounded'
+      ? { borderRadius: '13px 13px 0 0' }
+      : shape === 'stadium'
+        ? { borderRadius: '22px 22px 0 0' }
+        : undefined;
+
+  const renderedColHandles = new Set<string>();
 
   return (
-    <div className={`db-er-table-node${selected ? ' is-selected' : ''}${lodCompact ? ' is-lod' : ''}`} style={color ? { borderTopColor: color } : undefined}>
-      <Handle type="target" position={Position.Left} className="db-er-handle" />
-      <header className="db-er-table-head">
-        <Table2 size={13} aria-hidden="true" />
+    <div
+      className={`db-er-table-node${shapeClass}${selected ? ' is-selected' : ''}${lodCompact ? ' is-lod' : ''}`}
+      data-table-id={table.id}
+      data-shape={shape}
+      style={nodeStyle}
+    >
+      {/* Table-level fallback handles (used in LOD mode or when a column is hidden) */}
+      <Handle type="target" position={Position.Left} className="db-er-handle" style={{ top: 18 }} />
+      <header className="db-er-table-head" style={headStyle}>
+        {shape === 'diamond' ? (
+          <span
+            aria-hidden="true"
+            style={{
+              display: 'inline-block',
+              width: 10,
+              height: 10,
+              transform: 'rotate(45deg)',
+              border: `1.5px solid ${color || 'var(--accent)'}`,
+              flexShrink: 0,
+            }}
+          />
+        ) : (
+          <Table2 size={13} aria-hidden="true" />
+        )}
         <div className="db-er-table-titles">
           <strong title={table.name}>{displayName}</strong>
           {modelType === 'logical' && table.logicalName && table.logicalName !== table.name && (
@@ -463,11 +784,28 @@ const ErTableNodeCard = memo(function ErTableNodeCard({ data, selected }: NodePr
 
       {showFull ? (
         <ul className="db-er-col-list">
-          {visibleCols.map((col) => {
+          {visibleCols.map((col, ci) => {
             const isFk = fkSet.has(col.name.toLowerCase());
             const colLabel = modelType === 'conceptual' && col.logicalName ? col.logicalName : col.name;
+            const colNameTrimmed = col.name.trim();
+            const shouldAttachHandles = Boolean(colNameTrimmed) && !renderedColHandles.has(colNameTrimmed);
+            if (shouldAttachHandles) renderedColHandles.add(colNameTrimmed);
             return (
-              <li key={col.id ?? col.name} className="db-er-col-row">
+              <li
+                key={col.id ?? `${col.name}-${ci}`}
+                className="db-er-col-row"
+                data-col-name={col.name}
+                style={{ position: 'relative' }}
+              >
+                {shouldAttachHandles && (
+                  <Handle
+                    type="target"
+                    position={Position.Left}
+                    id={`col-l-${col.name}`}
+                    className="db-er-handle db-er-col-handle"
+                    style={{ left: -5, top: '50%', transform: 'translateY(-50%)', width: 7, height: 7 }}
+                  />
+                )}
                 <span className="db-er-col-badges">
                   {col.primaryKey && <span className="db-er-badge is-pk" title="主键">PK</span>}
                   {isFk && <span className="db-er-badge is-fk" title="外键">FK</span>}
@@ -477,6 +815,15 @@ const ErTableNodeCard = memo(function ErTableNodeCard({ data, selected }: NodePr
                 <span className="db-er-col-name" title={col.comment || col.name}>{colLabel}</span>
                 {showTypes && modelType !== 'conceptual' && (
                   <code className="db-er-col-type">{modelType === 'logical' ? (col.canonicalType ?? col.type) : col.type}</code>
+                )}
+                {shouldAttachHandles && (
+                  <Handle
+                    type="source"
+                    position={Position.Right}
+                    id={`col-r-${col.name}`}
+                    className="db-er-handle db-er-col-handle"
+                    style={{ right: -5, top: '50%', transform: 'translateY(-50%)', width: 7, height: 7 }}
+                  />
                 )}
               </li>
             );
@@ -495,15 +842,119 @@ const ErTableNodeCard = memo(function ErTableNodeCard({ data, selected }: NodePr
           <span>共 {cols.length} 列</span>
         </div>
       )}
-      <Handle type="source" position={Position.Right} className="db-er-handle" />
+      <Handle type="source" position={Position.Right} className="db-er-handle" style={{ top: 18 }} />
     </div>
   );
 });
 
 const ErNoteNodeCard = memo(function ErNoteNodeCard({ data, selected }: NodeProps<Node<ErNoteNodeData, 'erNote'>>) {
-  const { note } = data;
+  const { note, onPatchNote } = data;
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [draftTitle, setDraftTitle] = useState(note.text);
+
+  useEffect(() => {
+    setDraftTitle(note.text);
+  }, [note.text]);
+
+  if (note.kind === 'layer') {
+    const borderCol = note.borderColor?.trim() || note.color?.trim() || '#3b82f6';
+    const bgCol = note.color?.trim() || '#eff6ff';
+    const boxWidth = note.width ?? DEFAULT_LAYER_WIDTH;
+    const boxHeight = note.collapsed ? DEFAULT_LAYER_COLLAPSED_HEIGHT : (note.height ?? DEFAULT_LAYER_HEIGHT);
+
+    return (
+      <div
+        className={`db-er-layer-box${selected ? ' is-selected' : ''}${note.collapsed ? ' is-collapsed' : ''}`}
+        data-layer-id={note.id}
+        style={{
+          width: boxWidth,
+          height: boxHeight,
+          border: `2px ${selected ? 'solid' : 'dashed'} ${borderCol}`,
+          borderRadius: 10,
+          background: `color-mix(in srgb, ${bgCol} 18%, transparent)`,
+          boxSizing: 'border-box',
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+          color: 'var(--text)',
+        }}
+      >
+        <div
+          className="db-er-layer-head"
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setDraftTitle(note.text);
+            setEditingTitle(true);
+          }}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '6px 10px',
+            background: `color-mix(in srgb, ${borderCol} 16%, transparent)`,
+            borderBottom: note.collapsed ? 'none' : `1px dashed color-mix(in srgb, ${borderCol} 50%, transparent)`,
+            fontSize: '0.76rem',
+            fontWeight: 700,
+            userSelect: 'none',
+          }}
+        >
+          <button
+            type="button"
+            className="db-icon-btn nodrag"
+            aria-label={note.collapsed ? '展开图层框' : '折叠图层框'}
+            onClick={(e) => {
+              e.stopPropagation();
+              onPatchNote?.(note.id, { collapsed: !note.collapsed });
+            }}
+          >
+            {note.collapsed ? <ChevronRight size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+          </button>
+          <Layers size={13} aria-hidden="true" style={{ color: borderCol, flexShrink: 0 }} />
+          {editingTitle ? (
+            <input
+              aria-label="编辑图层标题"
+              className="db-mini-input nodrag"
+              autoFocus
+              value={draftTitle}
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => setDraftTitle(e.currentTarget.value)}
+              onBlur={() => {
+                setEditingTitle(false);
+                onPatchNote?.(note.id, { text: draftTitle.trim() || '业务域图层' });
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  setEditingTitle(false);
+                  onPatchNote?.(note.id, { text: draftTitle.trim() || '业务域图层' });
+                } else if (e.key === 'Escape') {
+                  setDraftTitle(note.text);
+                  setEditingTitle(false);
+                }
+              }}
+              style={{ flex: 1, minWidth: 80 }}
+            />
+          ) : (
+            <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {note.text || '业务域图层'}
+            </span>
+          )}
+          <small style={{ color: 'var(--muted)', fontWeight: 400, fontFamily: 'var(--mono)', fontSize: '0.68rem' }}>
+            {boxWidth}×{note.height ?? DEFAULT_LAYER_HEIGHT}
+          </small>
+        </div>
+        {!note.collapsed && <div className="db-er-layer-body" style={{ flex: 1 }} />}
+      </div>
+    );
+  }
+
   return (
-    <div className={`db-er-note-node${selected ? ' is-selected' : ''}`} style={note.color ? { borderColor: note.color } : undefined}>
+    <div
+      className={`db-er-note-node${selected ? ' is-selected' : ''}`}
+      style={{
+        ...(note.borderColor ? { borderColor: note.borderColor } : note.color ? { borderColor: note.color } : {}),
+        ...(note.width ? { width: note.width } : {}),
+      }}
+    >
       <div className="db-er-note-head">
         <StickyNote size={12} aria-hidden="true" />
         <span>{note.kind === 'group' ? '分组标注' : note.kind === 'label' ? '标签' : '便签'}</span>
@@ -592,6 +1043,7 @@ export function sanitizeModelDraft(model: DbModel): DbModelDraft {
       ...(tbl.comment?.trim() ? { comment: tbl.comment.trim() } : {}),
       ...(tbl.color?.trim() ? { color: tbl.color.trim() } : {}),
       ...(tbl.group?.trim() ? { group: tbl.group.trim() } : {}),
+      ...(tbl.shape && (dbErTableShapes as readonly string[]).includes(tbl.shape) ? { shape: tbl.shape } : {}),
       columns: (tbl.columns ?? []).map((col) => ({
         ...(col.id ? { id: col.id } : {}),
         name: col.name.trim() || 'col',
@@ -670,7 +1122,9 @@ export function sanitizeModelDraft(model: DbModel): DbModelDraft {
         ...(note.width && note.width > 0 ? { width: note.width } : {}),
         ...(note.height && note.height > 0 ? { height: note.height } : {}),
         ...(note.color?.trim() ? { color: note.color.trim() } : {}),
-        ...(note.kind ? { kind: note.kind } : {}),
+        ...(note.borderColor?.trim() ? { borderColor: note.borderColor.trim() } : {}),
+        ...(note.collapsed !== undefined ? { collapsed: Boolean(note.collapsed) } : {}),
+        ...(note.kind && (dbErNoteKinds as readonly string[]).includes(note.kind) ? { kind: note.kind } : {}),
       })),
     } : {}),
     ...(validViewport ? { viewport: validViewport } : {}),
@@ -688,6 +1142,82 @@ export function sanitizeModelDraft(model: DbModel): DbModelDraft {
     ...(model.description?.trim() ? { description: model.description.trim() } : {}),
     schema,
     diagram,
+  };
+}
+
+function normalizeLoadedModel(model: DbModel): DbModel {
+  return {
+    ...model,
+    schema: {
+      ...model.schema,
+      tables: model.schema?.tables ?? [],
+      relations: model.schema?.relations ?? [],
+    },
+    diagram: {
+      ...model.diagram,
+      notation: model.diagram?.notation ?? 'crows_foot',
+      nodes: model.diagram?.nodes ?? [],
+      notes: model.diagram?.notes ?? [],
+      showTypes: model.diagram?.showTypes ?? true,
+      showComments: model.diagram?.showComments ?? false,
+      showCardinality: model.diagram?.showCardinality ?? true,
+    },
+  };
+}
+
+function hydrateConvertedModel(res: DbModelConvertResult, prev: DbModel): DbModel {
+  if (res.savedModel) {
+    return normalizeLoadedModel(res.savedModel);
+  }
+  const draft = res.model;
+  const nextTables = draft.schema?.tables ?? [];
+  const nextRelations = draft.schema?.relations ?? [];
+  const rawNodes = draft.diagram?.nodes && draft.diagram.nodes.length > 0
+    ? draft.diagram.nodes
+    : (prev.diagram?.nodes ?? []);
+  const resolvedMap = resolveDiagramPositions(nextTables, rawNodes);
+  const nextNodes = nextTables.map((t) => resolvedMap.get(t.id)!);
+  const nextNotes = draft.diagram?.notes && draft.diagram.notes.length > 0
+    ? draft.diagram.notes
+    : (prev.diagram?.notes ?? []);
+  return normalizeLoadedModel({
+    id: draft.id ?? prev.id,
+    name: draft.name || prev.name,
+    modelType: draft.modelType,
+    targetEngine: draft.targetEngine ?? prev.targetEngine,
+    targetVersion: draft.targetVersion ?? prev.targetVersion,
+    description: draft.description ?? prev.description,
+    schema: {
+      ...draft.schema,
+      tables: nextTables,
+      relations: nextRelations,
+    },
+    diagram: {
+      ...prev.diagram,
+      ...(draft.diagram ?? {}),
+      notation: draft.diagram?.notation ?? prev.diagram?.notation ?? 'crows_foot',
+      nodes: nextNodes,
+      notes: nextNotes,
+    },
+    versionRev: prev.versionRev,
+    createdAt: prev.createdAt,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+function modelToSummary(model: DbModel): DbModelSummary {
+  return {
+    id: model.id,
+    name: model.name,
+    modelType: model.modelType,
+    ...(model.targetEngine ? { targetEngine: model.targetEngine } : {}),
+    ...(model.targetVersion ? { targetVersion: model.targetVersion } : {}),
+    ...(model.description ? { description: model.description } : {}),
+    tableCount: model.schema?.tables?.length ?? 0,
+    relationCount: model.schema?.relations?.length ?? 0,
+    versionRev: model.versionRev,
+    createdAt: model.createdAt,
+    updatedAt: model.updatedAt,
   };
 }
 
@@ -741,6 +1271,24 @@ export function DbModelerPane({
 
   const [selectedKind, setSelectedKind] = useState<'none' | 'table' | 'relation' | 'note'>('none');
   const [selectedId, setSelectedId] = useState<string>();
+  const [selectedTableIds, setSelectedTableIds] = useState<string[]>([]);
+
+  // Wave R4: C -> L -> P Model Convert modal state
+  const [convertModalOpen, setConvertModalOpen] = useState(false);
+  const [convertTargetType, setConvertTargetType] = useState<DbModelType>('physical');
+  const [convertTargetEngine, setConvertTargetEngine] = useState<DbEngine>(relationalConns[0]?.engine ?? 'mysql');
+  const [convertSplitM2M, setConvertSplitM2M] = useState(true);
+  const [convertSaveAsNew, setConvertSaveAsNew] = useState(false);
+  const [convertNewName, setConvertNewName] = useState('');
+  const [convertBusy, setConvertBusy] = useState(false);
+  const [convertResult, setConvertResult] = useState<DbModelConvertResult>();
+
+  // Wave R4: Model Validator diagnostic panel state
+  const [validatorOpen, setValidatorOpen] = useState(false);
+  const [validatorBusy, setValidatorBusy] = useState(false);
+  const [validationResult, setValidationResult] = useState<DbModelValidateResult>();
+  const [validationSeverityFilter, setValidationSeverityFilter] = useState<'all' | DbModelValidationSeverity>('all');
+  const [activeIssueId, setActiveIssueId] = useState<string>();
 
   // Modals
   const [reverseDbModalOpen, setReverseDbModalOpen] = useState(false);
@@ -791,6 +1339,8 @@ export function DbModelerPane({
   const [newRelDstCol, setNewRelDstCol] = useState('');
   const [newRelCard, setNewRelCard] = useState<DbErCardinality>('1:N');
 
+  const flowInstanceRef = useRef<ReactFlowInstance<ErFlowNode, Edge> | null>(null);
+  const flowHostRef = useRef<HTMLDivElement | null>(null);
   const lastReverseNonce = useRef(0);
   const onModelsChangedRef = useRef(onModelsChanged);
   onModelsChangedRef.current = onModelsChanged;
@@ -819,27 +1369,14 @@ export function DbModelerPane({
     try {
       const res = await api.call('db.model.get', { id });
       if (res?.model) {
-        setActiveModel({
-          ...res.model,
-          schema: {
-            ...res.model.schema,
-            tables: res.model.schema?.tables ?? [],
-            relations: res.model.schema?.relations ?? [],
-          },
-          diagram: {
-            ...res.model.diagram,
-            notation: res.model.diagram?.notation ?? 'crows_foot',
-            nodes: res.model.diagram?.nodes ?? [],
-            notes: res.model.diagram?.notes ?? [],
-            showTypes: res.model.diagram?.showTypes ?? true,
-            showComments: res.model.diagram?.showComments ?? false,
-            showCardinality: res.model.diagram?.showCardinality ?? true,
-          },
-        });
+        setActiveModel(normalizeLoadedModel(res.model));
         setDirty(false);
         setSelectedKind('none');
         setSelectedId(undefined);
+        setSelectedTableIds([]);
         setActiveDiagram(ALL_DIAGRAM_KEY);
+        setValidationResult(undefined);
+        setActiveIssueId(undefined);
       }
     } catch (cause) {
       setError(faultText(cause));
@@ -884,6 +1421,8 @@ export function DbModelerPane({
   const relations = activeModel.schema?.relations ?? [];
   const diagramNodes = activeModel.diagram?.nodes ?? [];
   const diagramNotes = activeModel.diagram?.notes ?? [];
+  const layerNotes = useMemo(() => diagramNotes.filter((n) => n.kind === 'layer'), [diagramNotes]);
+  const regularNotes = useMemo(() => diagramNotes.filter((n) => n.kind !== 'layer'), [diagramNotes]);
   const notation = activeModel.diagram?.notation ?? 'crows_foot';
   const isLodActive = forceLod || tables.length > ER_LOD_TABLE_THRESHOLD;
 
@@ -906,15 +1445,42 @@ export function DbModelerPane({
     return map;
   }, [relations]);
 
+  const mutateModel = useCallback((updater: (prev: DbModel) => DbModel) => {
+    setActiveModel((prev) => updater(prev));
+    setDirty(true);
+    setConflictAlert(undefined);
+  }, []);
+
+  const patchNoteById = useCallback((noteId: string, patch: Partial<DbErNote>) => {
+    mutateModel((prev) => ({
+      ...prev,
+      diagram: {
+        ...prev.diagram,
+        notes: (prev.diagram?.notes ?? []).map((n) => (n.id === noteId ? { ...n, ...patch } : n)),
+      },
+    }));
+  }, [mutateModel]);
+
+  const selectedTableIdSet = useMemo(() => new Set(selectedTableIds), [selectedTableIds]);
+
   const flowNodes = useMemo<ErFlowNode[]>(() => {
     const posMap = resolveDiagramPositions(tables, diagramNodes);
+    const layerFlowNodes: ErFlowNode[] = layerNotes.map((note) => ({
+      id: note.id,
+      type: 'erNote',
+      position: { x: note.x, y: note.y },
+      selected: selectedKind === 'note' && selectedId === note.id,
+      zIndex: 0,
+      data: { note, onPatchNote: patchNoteById },
+    }));
     const tblNodes: ErFlowNode[] = visibleTables.map((tbl) => {
       const pos = posMap.get(tbl.id)!;
       return {
         id: tbl.id,
         type: 'erTable',
         position: { x: pos.x, y: pos.y },
-        selected: selectedKind === 'table' && selectedId === tbl.id,
+        selected: selectedTableIdSet.has(tbl.id) || (selectedKind === 'table' && selectedId === tbl.id),
+        zIndex: 10,
         data: {
           table: tbl,
           fkColumns: fkColsByTableName.get(tbl.name.toLowerCase()) ?? [],
@@ -927,25 +1493,29 @@ export function DbModelerPane({
         },
       };
     });
-    const noteNodes: ErFlowNode[] = diagramNotes.map((note) => ({
+    const noteNodes: ErFlowNode[] = regularNotes.map((note) => ({
       id: note.id,
       type: 'erNote',
       position: { x: note.x, y: note.y },
       selected: selectedKind === 'note' && selectedId === note.id,
-      data: { note },
+      zIndex: 20,
+      data: { note, onPatchNote: patchNoteById },
     }));
-    return [...tblNodes, ...noteNodes];
+    return [...layerFlowNodes, ...tblNodes, ...noteNodes];
   }, [
     activeModel.diagram?.showComments,
     activeModel.diagram?.showTypes,
     activeModel.modelType,
     diagramNodes,
-    diagramNotes,
     fkColsByTableName,
     isLodActive,
+    layerNotes,
     notation,
+    patchNoteById,
+    regularNotes,
     selectedId,
     selectedKind,
+    selectedTableIdSet,
     tables,
     visibleTables,
   ]);
@@ -959,10 +1529,25 @@ export function DbModelerPane({
       if (!src || !dst) continue;
       const isSelected = selectedKind === 'relation' && selectedId === rel.id;
       const dashed = notation === 'idef1x' && !rel.identifying;
+
+      const srcCol = rel.sourceColumns?.[0]?.trim();
+      const dstCol = rel.targetColumns?.[0]?.trim();
+      const srcFkSet = new Set((fkColsByTableName.get(src.name.toLowerCase()) ?? []).map((c) => c.toLowerCase()));
+      const dstFkSet = new Set((fkColsByTableName.get(dst.name.toLowerCase()) ?? []).map((c) => c.toLowerCase()));
+      const srcVisibleCols = getVisibleTableColumns(src, srcFkSet, activeModel.modelType);
+      const dstVisibleCols = getVisibleTableColumns(dst, dstFkSet, activeModel.modelType);
+      const srcShowFull = !isLodActive || selectedTableIdSet.has(src.id) || (selectedKind === 'table' && selectedId === src.id);
+      const dstShowFull = !isLodActive || selectedTableIdSet.has(dst.id) || (selectedKind === 'table' && selectedId === dst.id);
+      const srcMatch = srcShowFull && srcCol ? srcVisibleCols.find((c) => c.name === srcCol || c.name.toLowerCase() === srcCol.toLowerCase()) : undefined;
+      const dstMatch = dstShowFull && dstCol ? dstVisibleCols.find((c) => c.name === dstCol || c.name.toLowerCase() === dstCol.toLowerCase()) : undefined;
+
       out.push({
         id: rel.id,
         source: src.id,
         target: dst.id,
+        ...(srcMatch ? { sourceHandle: `col-r-${srcMatch.name}` } : {}),
+        ...(dstMatch ? { targetHandle: `col-l-${dstMatch.name}` } : {}),
+        zIndex: 5,
         label: activeModel.diagram?.showCardinality !== false
           ? formatCardinalityForNotation(rel.cardinality, notation, rel.identifying)
           : undefined,
@@ -976,15 +1561,40 @@ export function DbModelerPane({
       });
     }
     return out;
-  }, [activeModel.diagram?.showCardinality, notation, relations, selectedId, selectedKind, visibleTables]);
-
-  const mutateModel = useCallback((updater: (prev: DbModel) => DbModel) => {
-    setActiveModel((prev) => updater(prev));
-    setDirty(true);
-    setConflictAlert(undefined);
-  }, []);
+  }, [
+    activeModel.diagram?.showCardinality,
+    activeModel.modelType,
+    fkColsByTableName,
+    isLodActive,
+    notation,
+    relations,
+    selectedId,
+    selectedKind,
+    selectedTableIdSet,
+    visibleTables,
+  ]);
 
   const handleNodesChange: OnNodesChange<ErFlowNode> = useCallback((changes) => {
+    const selectChanges = changes.getByType('select');
+    if (selectChanges.length > 0) {
+      const tableIdSet = new Set(tables.map((t) => t.id));
+      setSelectedTableIds((prev) => {
+        const next = new Set(prev);
+        let changed = false;
+        for (const sc of selectChanges) {
+          if (!tableIdSet.has(sc.id)) continue;
+          if (sc.selected && !next.has(sc.id)) {
+            next.add(sc.id);
+            changed = true;
+          } else if (!sc.selected && next.has(sc.id)) {
+            next.delete(sc.id);
+            changed = true;
+          }
+        }
+        return changed ? Array.from(next) : prev;
+      });
+    }
+
     const positionChanges = changes.getByType('position').filter((c) => Boolean(c.position));
     if (positionChanges.length === 0) return;
     const posById = new Map<string, { x: number; y: number }>();
@@ -1017,17 +1627,45 @@ export function DbModelerPane({
         },
       };
     });
-  }, [mutateModel]);
+  }, [mutateModel, tables]);
+
+  const handleSelectionChange = useCallback((params: OnSelectionChangeParams<ErFlowNode, Edge>) => {
+    const pickedTables = params.nodes.filter((n) => n.type === 'erTable').map((n) => n.id);
+    if (pickedTables.length > 0) {
+      setSelectedTableIds(pickedTables);
+      if (pickedTables.length === 1) {
+        setSelectedKind('table');
+        setSelectedId(pickedTables[0]);
+      }
+    }
+  }, []);
 
   const handleConnect = useCallback((connection: Connection) => {
     if (!connection.source || !connection.target || connection.source === connection.target) return;
     const srcTbl = tables.find((t) => t.id === connection.source);
     const dstTbl = tables.find((t) => t.id === connection.target);
     if (!srcTbl || !dstTbl) return;
-    const dstPk = dstTbl.columns.find((c) => c.primaryKey)?.name ?? dstTbl.columns[0]?.name ?? 'id';
-    const srcCol = srcTbl.columns.find((c) => c.name.toLowerCase() === `${dstTbl.name.toLowerCase()}_id`)?.name
+
+    const parseColHandle = (handleId?: string | null) => {
+      if (!handleId) return undefined;
+      if (handleId.startsWith('col-r-') || handleId.startsWith('col-l-')) {
+        return handleId.slice(6);
+      }
+      return undefined;
+    };
+
+    const handleSrcCol = parseColHandle(connection.sourceHandle);
+    const handleDstCol = parseColHandle(connection.targetHandle);
+
+    const dstPk = (handleDstCol && dstTbl.columns.find((c) => c.name === handleDstCol)?.name)
+      ?? dstTbl.columns.find((c) => c.primaryKey)?.name
+      ?? dstTbl.columns[0]?.name
+      ?? 'id';
+    const srcCol = (handleSrcCol && srcTbl.columns.find((c) => c.name === handleSrcCol)?.name)
+      ?? srcTbl.columns.find((c) => c.name.toLowerCase() === `${dstTbl.name.toLowerCase()}_id`)?.name
       ?? srcTbl.columns[0]?.name
       ?? `${dstTbl.name}_id`;
+
     const newRel: DbErRelation = {
       id: makeId('rel'),
       name: `fk_${srcTbl.name}_${dstTbl.name}`,
@@ -1049,6 +1687,7 @@ export function DbModelerPane({
     }));
     setSelectedKind('relation');
     setSelectedId(newRel.id);
+    setSelectedTableIds([]);
     setNotice(`已创建外键关系 ${srcTbl.name}.${srcCol} → ${dstTbl.name}.${dstPk}`);
   }, [mutateModel, tables]);
 
@@ -1086,6 +1725,7 @@ export function DbModelerPane({
     }));
     setSelectedKind('table');
     setSelectedId(tblId);
+    setSelectedTableIds([tblId]);
   }
 
   function handleAddNote() {
@@ -1109,6 +1749,61 @@ export function DbModelerPane({
     }));
     setSelectedKind('note');
     setSelectedId(noteId);
+    setSelectedTableIds([]);
+  }
+
+  function handleAddLayerBox() {
+    const layerId = makeId('layer');
+    const preset = ER_LAYER_COLOR_PRESETS[layerNotes.length % ER_LAYER_COLOR_PRESETS.length];
+    const layer: DbErNote = {
+      id: layerId,
+      text: `业务域图层 ${layerNotes.length + 1}`,
+      x: 32 + layerNotes.length * 40,
+      y: 32 + layerNotes.length * 40,
+      width: DEFAULT_LAYER_WIDTH,
+      height: DEFAULT_LAYER_HEIGHT,
+      kind: 'layer',
+      color: preset.bg,
+      borderColor: preset.border,
+      collapsed: false,
+    };
+    mutateModel((prev) => ({
+      ...prev,
+      diagram: {
+        ...prev.diagram,
+        notes: [...(prev.diagram?.notes ?? []), layer],
+      },
+    }));
+    setSelectedKind('note');
+    setSelectedId(layerId);
+    setSelectedTableIds([]);
+    setNotice(`已新建图层分组框「${layer.text}」，双击标题或在右侧属性面板可编辑样式与尺寸。`);
+  }
+
+  function handleAlignSelected(mode: ErAlignMode) {
+    const minRequired = mode === 'distribute_h' || mode === 'distribute_v' ? 3 : 2;
+    if (selectedTableIds.length < minRequired) return;
+    const posMap = resolveDiagramPositions(tables, diagramNodes);
+    const fullNodes = tables.map((t) => posMap.get(t.id)!);
+    const aligned = alignErNodes(fullNodes, selectedTableIds, mode);
+    mutateModel((prev) => ({
+      ...prev,
+      diagram: {
+        ...prev.diagram,
+        nodes: aligned,
+      },
+    }));
+    const modeLabelMap: Record<ErAlignMode, string> = {
+      left: '左对齐',
+      center_x: '水平居中对齐',
+      right: '右对齐',
+      top: '顶对齐',
+      center_y: '垂直居中对齐',
+      bottom: '底对齐',
+      distribute_h: '水平等距分布',
+      distribute_v: '垂直等距分布',
+    };
+    setNotice(`已执行「${modeLabelMap[mode]}」（${selectedTableIds.length} 个实体）。`);
   }
 
   function handleAutoLayout(dir: 'LR' | 'TB' = layoutDir) {
@@ -1121,6 +1816,169 @@ export function DbModelerPane({
       },
     }));
     setNotice(`已完成 Dagre 自动布局（${dir === 'LR' ? '水平从左到右' : '垂直自上而下'}）。`);
+  }
+
+  function handleOpenConvertModal() {
+    const nextType: DbModelType = activeModel.modelType === 'conceptual'
+      ? 'logical'
+      : activeModel.modelType === 'logical'
+        ? 'physical'
+        : 'logical';
+    setConvertTargetType(nextType);
+    setConvertTargetEngine(activeModel.targetEngine ?? relationalConns[0]?.engine ?? 'mysql');
+    setConvertSplitM2M(true);
+    setConvertSaveAsNew(false);
+    setConvertNewName(`${activeModel.name}（${DB_MODEL_TYPE_LABELS[nextType]}）`);
+    setConvertResult(undefined);
+    setError('');
+    setConvertModalOpen(true);
+  }
+
+  async function handleConvertModel(e: React.FormEvent) {
+    e.preventDefault();
+    if (convertBusy) return;
+    setConvertBusy(true);
+    setError('');
+    try {
+      const res = await api.call('db.model.convert', {
+        ...(activeModel.id ? { modelId: activeModel.id } : {}),
+        model: sanitizeModelDraft(activeModel),
+        targetModelType: convertTargetType,
+        targetEngine: convertTargetEngine,
+        splitManyToMany: convertSplitM2M,
+        saveAsNew: convertSaveAsNew,
+        ...(convertSaveAsNew && convertNewName.trim() ? { newName: convertNewName.trim() } : {}),
+      });
+      setConvertResult(res);
+      const nextModel = hydrateConvertedModel(res, activeModel);
+      setActiveModel(nextModel);
+      setDirty(!res.savedModel);
+      setSelectedKind('none');
+      setSelectedId(undefined);
+      setSelectedTableIds([]);
+      setActiveDiagram(ALL_DIAGRAM_KEY);
+      setValidationResult(undefined);
+      setActiveIssueId(undefined);
+
+      const summaryItem = modelToSummary(nextModel);
+      if (res.savedModel) {
+        const list = await refreshModelList();
+        if (!list.some((m) => m.id === summaryItem.id)) {
+          const merged = [summaryItem, ...list];
+          setModels(merged);
+          onModelsChangedRef.current?.(merged);
+        }
+      } else if (nextModel.id) {
+        setModels((prev) => {
+          const exists = prev.some((m) => m.id === nextModel.id);
+          const next = exists
+            ? prev.map((m) => (m.id === nextModel.id ? summaryItem : m))
+            : [summaryItem, ...prev];
+          onModelsChangedRef.current?.(next);
+          return next;
+        });
+      }
+
+      const junctionCount = res.createdJunctionTables?.length ?? 0;
+      const junctionText = junctionCount > 0 ? `，拆分生成 ${junctionCount} 张中间表（${res.createdJunctionTables.join('、')}）` : '';
+      setNotice(`层级转换完成：已转换为「${DB_MODEL_TYPE_LABELS[nextModel.modelType]}」，完成 ${res.typeMappings ?? 0} 处类型映射${junctionText}。`);
+      onLog?.('success', 'ER 层级转换', `转换「${nextModel.name}」为 ${DB_MODEL_TYPE_LABELS[nextModel.modelType]}（映射 ${res.typeMappings ?? 0} 处，中间表 ${junctionCount} 张）`);
+    } catch (cause) {
+      setError(faultText(cause));
+    } finally {
+      setConvertBusy(false);
+    }
+  }
+
+  async function handleValidateModel() {
+    if (validatorBusy) return;
+    setValidatorBusy(true);
+    setError('');
+    try {
+      const res = await api.call('db.model.validate', {
+        ...(activeModel.id ? { modelId: activeModel.id } : {}),
+        model: sanitizeModelDraft(activeModel),
+        ...(activeModel.targetEngine ? { targetEngine: activeModel.targetEngine } : {}),
+      });
+      setValidationResult(res);
+      setValidationSeverityFilter('all');
+      setValidatorOpen(true);
+      setActiveIssueId(undefined);
+      if (res.valid && (res.issues?.length ?? 0) === 0) {
+        setNotice('模型校验通过：未发现错误、警告或结构建议。');
+      } else {
+        setNotice(`模型校验完成：${res.errorCount} 项错误、${res.warningCount} 项警告、${res.infoCount} 项提示。`);
+      }
+    } catch (cause) {
+      setError(faultText(cause));
+    } finally {
+      setValidatorBusy(false);
+    }
+  }
+
+  function focusCanvasPoint(x: number, y: number) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const host = flowHostRef.current;
+    if (!host || host.clientWidth <= 0 || host.clientHeight <= 0) return;
+    try {
+      void flowInstanceRef.current?.setCenter(x, y, { zoom: 1, duration: 260 });
+    } catch {
+      // Ignore viewport focus errors in headless/JSDOM test environments
+    }
+  }
+
+  function handleFocusValidationIssue(issue: DbModelValidationIssue) {
+    setActiveIssueId(issue.id);
+    const posMap = resolveDiagramPositions(tables, diagramNodes);
+    const issueTableKey = issue.tableName?.trim().toLowerCase();
+    const matchedTable = issueTableKey
+      ? (tables.find((t) => t.name.toLowerCase() === issueTableKey)
+        ?? tables.find((t) => t.id === issue.tableName))
+      : undefined;
+    const matchedRelation = issue.relationId
+      ? relations.find((r) => r.id === issue.relationId || r.name === issue.relationId)
+      : undefined;
+
+    // Prefer relation when it's explicitly a relation-level issue (no columnName or no matching table)
+    if (matchedRelation && (!matchedTable || !issue.columnName)) {
+      const src = tables.find((t) => t.name.toLowerCase() === matchedRelation.sourceTable.toLowerCase());
+      const dst = tables.find((t) => t.name.toLowerCase() === matchedRelation.targetTable.toLowerCase());
+      if (activeDiagram !== ALL_DIAGRAM_KEY) {
+        setActiveDiagram(ALL_DIAGRAM_KEY);
+      }
+      setSelectedKind('relation');
+      setSelectedId(matchedRelation.id);
+      setSelectedTableIds([]);
+      if (src && dst) {
+        const sp = posMap.get(src.id);
+        const dp = posMap.get(dst.id);
+        if (sp && dp) {
+          focusCanvasPoint((sp.x + dp.x) / 2 + DEFAULT_TABLE_WIDTH / 2, (sp.y + dp.y) / 2 + 60);
+        }
+      }
+      return;
+    }
+
+    if (matchedTable) {
+      if (activeDiagram !== ALL_DIAGRAM_KEY && !visibleTables.some((t) => t.id === matchedTable.id)) {
+        setActiveDiagram(ALL_DIAGRAM_KEY);
+      }
+      setSelectedKind('table');
+      setSelectedId(matchedTable.id);
+      setSelectedTableIds([matchedTable.id]);
+      const p = posMap.get(matchedTable.id);
+      if (p) {
+        focusCanvasPoint(p.x + (p.width ?? DEFAULT_TABLE_WIDTH) / 2, p.y + estimateTableHeight(matchedTable, isLodActive) / 2);
+      }
+      return;
+    }
+
+    if (matchedRelation) {
+      if (activeDiagram !== ALL_DIAGRAM_KEY) setActiveDiagram(ALL_DIAGRAM_KEY);
+      setSelectedKind('relation');
+      setSelectedId(matchedRelation.id);
+      setSelectedTableIds([]);
+    }
   }
 
   async function handleSaveModel(forceOverwrite = false) {
@@ -1190,12 +2048,15 @@ export function DbModelerPane({
         ...(revName.trim() ? { name: revName.trim() } : {}),
         modelType: revModelType,
       });
-      setActiveModel(res.model);
+      setActiveModel(normalizeLoadedModel(res.model));
       setDirty(false);
       setReverseDbModalOpen(false);
       setSelectedKind('none');
       setSelectedId(undefined);
+      setSelectedTableIds([]);
       setActiveDiagram(ALL_DIAGRAM_KEY);
+      setValidationResult(undefined);
+      setActiveIssueId(undefined);
       const warnSuffix = res.warnings && res.warnings.length > 0 ? `（告警：${res.warnings.join('；')}）` : '';
       setNotice(`逆向建模完成：识别 ${res.tableCount} 张表、${res.relationCount} 条外键关系${warnSuffix}。`);
       onLog?.('success', 'ER 逆向', `实库逆向生成「${res.model.name}」(${res.tableCount} 表)`);
@@ -1239,14 +2100,17 @@ export function DbModelerPane({
         modelType: sqlRevType,
         ...(sqlRevFileToken ? { fileToken: sqlRevFileToken } : { sqlText: sqlRevText }),
       });
-      setActiveModel(res.model);
+      setActiveModel(normalizeLoadedModel(res.model));
       setDirty(false);
       setReverseSqlModalOpen(false);
       setSqlRevFileToken('');
       setSqlRevFileName('');
       setSelectedKind('none');
       setSelectedId(undefined);
+      setSelectedTableIds([]);
       setActiveDiagram(ALL_DIAGRAM_KEY);
+      setValidationResult(undefined);
+      setActiveIssueId(undefined);
       setNotice(`已从 SQL 逆向生成模型「${res.model.name}」（${res.tableCount} 张表、${res.relationCount} 条关系）。`);
       await refreshModelList();
     } catch (cause) {
@@ -1472,6 +2336,7 @@ export function DbModelerPane({
         nodes: (prev.diagram?.nodes ?? []).filter((n) => n.tableId !== tableId),
       },
     }));
+    setSelectedTableIds((prev) => prev.filter((id) => id !== tableId));
     if (selectedId === tableId) {
       setSelectedKind('none');
       setSelectedId(undefined);
@@ -1505,13 +2370,7 @@ export function DbModelerPane({
 
   function updateSelectedNote(patch: Partial<DbErNote>) {
     if (!selectedNote) return;
-    mutateModel((prev) => ({
-      ...prev,
-      diagram: {
-        ...prev.diagram,
-        notes: (prev.diagram?.notes ?? []).map((n) => (n.id === selectedNote.id ? { ...n, ...patch } : n)),
-      },
-    }));
+    patchNoteById(selectedNote.id, patch);
   }
 
   function deleteNote(noteId: string) {
@@ -1534,6 +2393,16 @@ export function DbModelerPane({
     return tables.filter((t) => `${t.name} ${t.logicalName ?? ''} ${t.comment ?? ''}`.toLowerCase().includes(q));
   }, [entityFilter, tables]);
 
+  const filteredValidationIssues = useMemo(() => {
+    const list = validationResult?.issues ?? [];
+    if (validationSeverityFilter === 'all') return list;
+    return list.filter((item) => item.severity === validationSeverityFilter);
+  }, [validationResult, validationSeverityFilter]);
+
+  const canAlign = selectedTableIds.length >= 2;
+  const canDistribute = selectedTableIds.length >= 3;
+  const allVisibleSelected = visibleTables.length >= 2 && visibleTables.every((t) => selectedTableIdSet.has(t.id));
+
   return (
     <div className="db-p4-pane db-er-pane" aria-label="ER 数据建模工作台">
       {/* Top Toolbar */}
@@ -1543,13 +2412,19 @@ export function DbModelerPane({
             aria-label="模型名称"
             className="db-mini-input db-er-name-input"
             value={activeModel.name}
-            onChange={(e) => mutateModel((prev) => ({ ...prev, name: e.currentTarget.value }))}
+            onChange={(e) => {
+              const val = e.currentTarget.value;
+              mutateModel((prev) => ({ ...prev, name: val }));
+            }}
           />
           <select
             aria-label="模型层次"
             className="db-tb-select"
             value={activeModel.modelType}
-            onChange={(e) => mutateModel((prev) => ({ ...prev, modelType: e.currentTarget.value as DbModelType }))}
+            onChange={(e) => {
+              const val = e.currentTarget.value as DbModelType;
+              mutateModel((prev) => ({ ...prev, modelType: val }));
+            }}
           >
             {dbModelTypes.map((mt) => (
               <option key={mt} value={mt}>{DB_MODEL_TYPE_LABELS[mt]}</option>
@@ -1559,10 +2434,13 @@ export function DbModelerPane({
             aria-label="ER 记法"
             className="db-tb-select"
             value={notation}
-            onChange={(e) => mutateModel((prev) => ({
-              ...prev,
-              diagram: { ...prev.diagram, notation: e.currentTarget.value as DbErNotation },
-            }))}
+            onChange={(e) => {
+              const val = e.currentTarget.value as DbErNotation;
+              mutateModel((prev) => ({
+                ...prev,
+                diagram: { ...prev.diagram, notation: val },
+              }));
+            }}
           >
             {dbErNotations.map((nt) => (
               <option key={nt} value={nt}>{DB_ER_NOTATION_LABELS[nt]}</option>
@@ -1572,7 +2450,10 @@ export function DbModelerPane({
             aria-label="目标方言引擎"
             className="db-tb-select"
             value={activeModel.targetEngine ?? 'mysql'}
-            onChange={(e) => mutateModel((prev) => ({ ...prev, targetEngine: e.currentTarget.value as DbEngine }))}
+            onChange={(e) => {
+              const val = e.currentTarget.value as DbEngine;
+              mutateModel((prev) => ({ ...prev, targetEngine: val }));
+            }}
           >
             {DB_ENGINES.filter((eng) => eng.isRelational).map((eng) => (
               <option key={eng.id} value={eng.id}>{eng.label}</option>
@@ -1581,6 +2462,32 @@ export function DbModelerPane({
           <button type="button" className="db-tb-btn is-primary" disabled={saving} onClick={() => void handleSaveModel(false)}>
             {saving ? <Spinner /> : <Save size={13} aria-hidden="true" />}
             <span>保存{dirty ? ' *' : ''}</span>
+          </button>
+          <button
+            type="button"
+            className="db-tb-btn"
+            title="概念模型、逻辑模型与物理模型一键转换"
+            onClick={handleOpenConvertModal}
+          >
+            <ArrowRightLeft size={13} aria-hidden="true" /><span>层级转换 (C→L→P)</span>
+          </button>
+          <button
+            type="button"
+            className="db-tb-btn"
+            title="校验当前 ER 模型的主键、外键、索引与方言兼容性"
+            disabled={validatorBusy}
+            onClick={() => void handleValidateModel()}
+          >
+            {validatorBusy ? <Spinner /> : <ShieldCheck size={13} aria-hidden="true" />}
+            <span>模型校验</span>
+          </button>
+          <button
+            type="button"
+            className="db-tb-btn"
+            title="在画布中新建业务域图层分组框 (Layer Box)"
+            onClick={handleAddLayerBox}
+          >
+            <Layers size={13} aria-hidden="true" /><span>新建图层框</span>
           </button>
           <button
             type="button"
@@ -1678,7 +2585,7 @@ export function DbModelerPane({
 
       {/* Main 3-Column ER Modeler Body */}
       <div className="db-er-body">
-        {/* Left Rail: Models + Diagrams + Entities */}
+        {/* Left Rail: Models + Diagrams + Layer Boxes + Entities */}
         <aside className="db-er-left" aria-label="模型与实体列表">
           <div className="db-er-section">
             <div className="db-er-section-head">
@@ -1691,7 +2598,10 @@ export function DbModelerPane({
                   setDirty(true);
                   setSelectedKind('none');
                   setSelectedId(undefined);
+                  setSelectedTableIds([]);
                   setActiveDiagram(ALL_DIAGRAM_KEY);
+                  setValidationResult(undefined);
+                  setActiveIssueId(undefined);
                 }}
               >
                 <Plus size={12} aria-hidden="true" />新建
@@ -1775,6 +2685,46 @@ export function DbModelerPane({
             </div>
           </div>
 
+          {layerNotes.length > 0 && (
+            <div className="db-er-section">
+              <div className="db-er-section-head">
+                <strong>图层分组框 ({layerNotes.length})</strong>
+                <button type="button" className="db-tb-btn" onClick={handleAddLayerBox}>
+                  <Plus size={12} aria-hidden="true" />图层
+                </button>
+              </div>
+              <ul className="db-simple-list">
+                {layerNotes.map((layer) => (
+                  <li key={layer.id} className="db-simple-row">
+                    <button
+                      type="button"
+                      className={`db-simple-main${selectedKind === 'note' && selectedId === layer.id ? ' is-selected' : ''}`}
+                      onClick={() => {
+                        setSelectedKind('note');
+                        setSelectedId(layer.id);
+                        setSelectedTableIds([]);
+                      }}
+                    >
+                      <Layers size={12} aria-hidden="true" style={{ color: layer.borderColor || 'var(--accent)' }} />
+                      <div>
+                        <strong>{layer.text || '业务域图层'}</strong>
+                        <small>{layer.width ?? DEFAULT_LAYER_WIDTH}×{layer.height ?? DEFAULT_LAYER_HEIGHT}{layer.collapsed ? ' · 已折叠' : ''}</small>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      className="db-icon-btn"
+                      aria-label={`删除图层 ${layer.text || layer.id}`}
+                      onClick={() => deleteNote(layer.id)}
+                    >
+                      <Trash2 size={11} aria-hidden="true" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <div className="db-er-section db-er-entities-section">
             <div className="db-er-section-head">
               <strong>实体 ({tables.length})</strong>
@@ -1812,40 +2762,69 @@ export function DbModelerPane({
               onChange={(e) => setEntityFilter(e.currentTarget.value)}
             />
             <ul className="db-simple-list db-er-entity-list">
-              {filteredEntityList.map((tbl) => (
-                <li key={tbl.id} className="db-simple-row">
-                  <button
-                    type="button"
-                    className={`db-simple-main${selectedKind === 'table' && selectedId === tbl.id ? ' is-selected' : ''}`}
-                    onClick={() => {
-                      setSelectedKind('table');
-                      setSelectedId(tbl.id);
-                    }}
-                  >
-                    <Table2 size={12} aria-hidden="true" />
-                    <div>
-                      <strong>{tbl.name}</strong>
-                      <small>{tbl.columns.length} 列{tbl.logicalName ? ` · ${tbl.logicalName}` : ''}</small>
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    className="db-icon-btn"
-                    aria-label={`删除实体 ${tbl.name}`}
-                    onClick={() => deleteTable(tbl.id)}
-                  >
-                    <Trash2 size={11} aria-hidden="true" />
-                  </button>
-                </li>
-              ))}
+              {filteredEntityList.map((tbl) => {
+                const isMultiChecked = selectedTableIdSet.has(tbl.id);
+                return (
+                  <li key={tbl.id} className="db-simple-row">
+                    <input
+                      type="checkbox"
+                      aria-label={`多选实体 ${tbl.name}`}
+                      checked={isMultiChecked}
+                      onChange={(e) => {
+                        const checked = e.currentTarget.checked;
+                        setSelectedTableIds((prev) => {
+                          if (checked) return prev.includes(tbl.id) ? prev : [...prev, tbl.id];
+                          return prev.filter((id) => id !== tbl.id);
+                        });
+                        if (checked) {
+                          setSelectedKind('table');
+                          setSelectedId(tbl.id);
+                        }
+                      }}
+                      style={{ flexShrink: 0 }}
+                    />
+                    <button
+                      type="button"
+                      className={`db-simple-main${(selectedKind === 'table' && selectedId === tbl.id) || isMultiChecked ? ' is-selected' : ''}`}
+                      onClick={(e) => {
+                        if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                          setSelectedTableIds((prev) => (prev.includes(tbl.id) ? prev.filter((id) => id !== tbl.id) : [...prev, tbl.id]));
+                          setSelectedKind('table');
+                          setSelectedId(tbl.id);
+                        } else {
+                          setSelectedKind('table');
+                          setSelectedId(tbl.id);
+                          setSelectedTableIds([tbl.id]);
+                        }
+                      }}
+                    >
+                      <Table2 size={12} aria-hidden="true" style={tbl.color ? { color: tbl.color } : undefined} />
+                      <div>
+                        <strong>{tbl.name}</strong>
+                        <small>{tbl.columns.length} 列{tbl.logicalName ? ` · ${tbl.logicalName}` : ''}</small>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      className="db-icon-btn"
+                      aria-label={`删除实体 ${tbl.name}`}
+                      onClick={() => deleteTable(tbl.id)}
+                    >
+                      <Trash2 size={11} aria-hidden="true" />
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           </div>
         </aside>
 
-        {/* Central React Flow Canvas */}
+        {/* Central React Flow Canvas + Alignment Bar + Validator Diagnostic Panel */}
         <div className="db-er-canvas-wrap">
           <div className="db-er-canvas-status">
-            <span>实体：{visibleTables.length}/{tables.length} · 关系：{relations.length} · 便签：{diagramNotes.length} · 版本 v{activeModel.versionRev}</span>
+            <span>
+              实体：{visibleTables.length}/{tables.length} · 关系：{relations.length} · 图层：{layerNotes.length} · 便签：{regularNotes.length} · 版本 v{activeModel.versionRev}
+            </span>
             <div className="db-toolbar-group">
               {tables.length > ER_LOD_TABLE_THRESHOLD && (
                 <Badge tone="info">自动远景 LOD 简化渲染 (&gt;{ER_LOD_TABLE_THRESHOLD} 表)</Badge>
@@ -1856,24 +2835,113 @@ export function DbModelerPane({
               </label>
             </div>
           </div>
-          <div className="db-er-flow-host">
+
+          {/* Multi-select Alignment & Distribution Toolbar */}
+          <div
+            className="db-er-align-bar"
+            role="toolbar"
+            aria-label="实体对齐与等距分布工具条"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 6,
+              padding: '4px 10px',
+              borderBottom: '1px solid var(--divider)',
+              background: 'var(--chrome)',
+              fontSize: '0.73rem',
+              flexShrink: 0,
+            }}
+          >
+            <div className="db-toolbar-group" style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+              <span style={{ color: 'var(--muted)' }}>对齐与分布：</span>
+              <button type="button" className="db-tb-btn" disabled={!canAlign} title="左对齐（需选中 ≥2 个实体）" aria-label="左对齐" onClick={() => handleAlignSelected('left')}>
+                <AlignLeft size={13} aria-hidden="true" /><span>左对齐</span>
+              </button>
+              <button type="button" className="db-tb-btn" disabled={!canAlign} title="水平居中对齐（需选中 ≥2 个实体）" aria-label="水平居中对齐" onClick={() => handleAlignSelected('center_x')}>
+                <AlignCenterHorizontal size={13} aria-hidden="true" /><span>水平居中</span>
+              </button>
+              <button type="button" className="db-tb-btn" disabled={!canAlign} title="右对齐（需选中 ≥2 个实体）" aria-label="右对齐" onClick={() => handleAlignSelected('right')}>
+                <AlignRight size={13} aria-hidden="true" /><span>右对齐</span>
+              </button>
+              <button type="button" className="db-tb-btn" disabled={!canAlign} title="顶对齐（需选中 ≥2 个实体）" aria-label="顶对齐" onClick={() => handleAlignSelected('top')}>
+                <AlignStartVertical size={13} aria-hidden="true" /><span>顶对齐</span>
+              </button>
+              <button type="button" className="db-tb-btn" disabled={!canAlign} title="垂直居中对齐（需选中 ≥2 个实体）" aria-label="垂直居中对齐" onClick={() => handleAlignSelected('center_y')}>
+                <AlignCenterVertical size={13} aria-hidden="true" /><span>垂直居中</span>
+              </button>
+              <button type="button" className="db-tb-btn" disabled={!canAlign} title="底对齐（需选中 ≥2 个实体）" aria-label="底对齐" onClick={() => handleAlignSelected('bottom')}>
+                <AlignEndVertical size={13} aria-hidden="true" /><span>底对齐</span>
+              </button>
+              <span className="db-tb-sep" />
+              <button type="button" className="db-tb-btn" disabled={!canDistribute} title="水平等距分布（需选中 ≥3 个实体）" aria-label="水平等距分布" onClick={() => handleAlignSelected('distribute_h')}>
+                <AlignHorizontalDistributeCenter size={13} aria-hidden="true" /><span>水平分布</span>
+              </button>
+              <button type="button" className="db-tb-btn" disabled={!canDistribute} title="垂直等距分布（需选中 ≥3 个实体）" aria-label="垂直等距分布" onClick={() => handleAlignSelected('distribute_v')}>
+                <AlignVerticalDistributeCenter size={13} aria-hidden="true" /><span>垂直分布</span>
+              </button>
+            </div>
+            <div className="db-toolbar-group" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {selectedTableIds.length >= 2 ? (
+                <Badge tone="info">已选 {selectedTableIds.length} 个实体</Badge>
+              ) : (
+                <span style={{ color: 'var(--muted)' }}>勾选左侧复选框或按住 Shift 多选实体</span>
+              )}
+              {visibleTables.length >= 2 && (
+                <button
+                  type="button"
+                  className="db-tb-btn"
+                  onClick={() => {
+                    if (allVisibleSelected) {
+                      setSelectedTableIds([]);
+                    } else {
+                      setSelectedTableIds(visibleTables.map((t) => t.id));
+                      setSelectedKind('table');
+                      setSelectedId(visibleTables[0]?.id);
+                    }
+                  }}
+                >
+                  {allVisibleSelected ? '取消全选' : '全选实体'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="db-er-flow-host" ref={flowHostRef}>
             <ReactFlow
               nodes={flowNodes}
               edges={flowEdges}
               nodeTypes={ER_NODE_TYPES}
+              onInit={(inst) => { flowInstanceRef.current = inst; }}
               onNodesChange={handleNodesChange}
+              onSelectionChange={handleSelectionChange}
               onConnect={handleConnect}
-              onNodeClick={(_e, node) => {
-                setSelectedKind(node.type === 'erNote' ? 'note' : 'table');
-                setSelectedId(node.id);
+              multiSelectionKeyCode={['Shift', 'Control', 'Meta']}
+              onNodeClick={(e, node) => {
+                if (node.type === 'erNote') {
+                  setSelectedKind('note');
+                  setSelectedId(node.id);
+                  setSelectedTableIds([]);
+                } else if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                  setSelectedTableIds((prev) => (prev.includes(node.id) ? prev.filter((id) => id !== node.id) : [...prev, node.id]));
+                  setSelectedKind('table');
+                  setSelectedId(node.id);
+                } else {
+                  setSelectedKind('table');
+                  setSelectedId(node.id);
+                  setSelectedTableIds([node.id]);
+                }
               }}
               onEdgeClick={(_e, edge) => {
                 setSelectedKind('relation');
                 setSelectedId(edge.id);
+                setSelectedTableIds([]);
               }}
               onPaneClick={() => {
                 setSelectedKind('none');
                 setSelectedId(undefined);
+                setSelectedTableIds([]);
               }}
               fitView
               proOptions={{ hideAttribution: true }}
@@ -1883,6 +2951,116 @@ export function DbModelerPane({
               <MiniMap pannable zoomable />
             </ReactFlow>
           </div>
+
+          {/* Model Validator Diagnostic Panel */}
+          {validatorOpen && validationResult && (
+            <section
+              className="db-er-validator-panel"
+              aria-label="模型校验诊断面板"
+              style={{
+                flexShrink: 0,
+                maxHeight: 220,
+                display: 'flex',
+                flexDirection: 'column',
+                borderTop: '1px solid var(--divider)',
+                background: 'var(--chrome)',
+                padding: '8px 10px',
+                gap: 6,
+                overflow: 'hidden',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                }}
+              >
+                <div className="db-toolbar-group" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <ShieldCheck size={14} aria-hidden="true" />模型校验诊断
+                  </strong>
+                  <Badge tone="error">错误 {validationResult.errorCount}</Badge>
+                  <Badge tone="warn">警告 {validationResult.warningCount}</Badge>
+                  <Badge tone="info">提示 {validationResult.infoCount}</Badge>
+                  {validationResult.valid && (validationResult.issues?.length ?? 0) === 0 && (
+                    <Badge tone="good">校验通过</Badge>
+                  )}
+                </div>
+                <div className="db-toolbar-group" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  {(['all', 'error', 'warning', 'info'] as const).map((sev) => (
+                    <button
+                      key={sev}
+                      type="button"
+                      className={`db-p3-chip${validationSeverityFilter === sev ? ' is-selected' : ''}`}
+                      onClick={() => setValidationSeverityFilter(sev)}
+                    >
+                      {sev === 'all' ? '全部' : ER_VALIDATION_SEVERITY_LABELS[sev]}
+                    </button>
+                  ))}
+                  <button type="button" className="db-tb-btn" disabled={validatorBusy} onClick={() => void handleValidateModel()}>
+                    <RefreshCw size={12} aria-hidden="true" />重新校验
+                  </button>
+                  <button type="button" className="db-icon-btn" aria-label="关闭校验面板" onClick={() => setValidatorOpen(false)}>
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+
+              {filteredValidationIssues.length === 0 ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--good)', fontSize: '0.76rem', padding: '6px 4px' }}>
+                  <CheckCircle2 size={14} aria-hidden="true" />
+                  <span>{(validationResult.issues?.length ?? 0) === 0 ? '当前 ER 模型校验通过，未发现结构、主键、外键或方言兼容问题。' : '当前筛选级别下无校验问题。'}</span>
+                </div>
+              ) : (
+                <ul
+                  className="db-simple-list"
+                  style={{ overflowY: 'auto', margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: 4 }}
+                >
+                  {filteredValidationIssues.map((issue) => {
+                    const tone = issue.severity === 'error' ? 'error' : issue.severity === 'warning' ? 'warn' : 'info';
+                    const targetLabel = issue.tableName
+                      ? (issue.columnName ? `${issue.tableName}.${issue.columnName}` : issue.tableName)
+                      : (issue.relationId ?? '');
+                    return (
+                      <li key={issue.id}>
+                        <button
+                          type="button"
+                          className={`db-simple-main${activeIssueId === issue.id ? ' is-selected' : ''}`}
+                          onClick={() => handleFocusValidationIssue(issue)}
+                          style={{
+                            width: '100%',
+                            textAlign: 'left',
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: 8,
+                            padding: '6px 8px',
+                            borderRadius: 6,
+                            border: '1px solid var(--divider)',
+                            background: activeIssueId === issue.id ? 'var(--surface-raised)' : 'var(--field)',
+                          }}
+                        >
+                          <Badge tone={tone}>{ER_VALIDATION_SEVERITY_LABELS[issue.severity]}</Badge>
+                          <div style={{ display: 'grid', gap: 2, flex: 1, minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <code style={{ fontSize: '0.72rem', fontWeight: 700 }}>{issue.code}</code>
+                              {targetLabel && <small style={{ color: 'var(--accent)', fontFamily: 'var(--mono)' }}>{targetLabel}</small>}
+                              <span style={{ fontSize: '0.76rem' }}>{issue.message}</span>
+                            </div>
+                            {issue.suggestion && (
+                              <small style={{ color: 'var(--muted)', fontSize: '0.71rem' }}>建议：{issue.suggestion}</small>
+                            )}
+                          </div>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+          )}
         </div>
 
         {/* Right Property Inspector */}
@@ -1919,6 +3097,68 @@ export function DbModelerPane({
                     }}
                   />
                 </label>
+                <label className="db-field">
+                  <span>实体形状</span>
+                  <select
+                    aria-label="实体形状"
+                    value={selectedTable.shape ?? 'table'}
+                    onChange={(e) => {
+                      const val = e.currentTarget.value as DbErTableShape;
+                      updateSelectedTable((t) => ({ ...t, shape: val }));
+                    }}
+                  >
+                    {dbErTableShapes.map((sh) => (
+                      <option key={sh} value={sh}>{ER_TABLE_SHAPE_LABELS[sh]}</option>
+                    ))}
+                  </select>
+                </label>
+                <div className="db-field">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <Palette size={12} aria-hidden="true" />实体配色
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                    {ER_TABLE_COLOR_PRESETS.map((preset) => {
+                      const isActive = (selectedTable.color ?? '') === preset.value;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          title={preset.label}
+                          aria-label={`实体配色 ${preset.label}`}
+                          onClick={() => updateSelectedTable((t) => ({ ...t, color: preset.value || undefined }))}
+                          style={{
+                            width: 20,
+                            height: 20,
+                            borderRadius: 4,
+                            padding: 0,
+                            cursor: 'pointer',
+                            background: preset.value || 'var(--surface-raised)',
+                            border: isActive ? '2px solid var(--text)' : '1px solid var(--line)',
+                          }}
+                        />
+                      );
+                    })}
+                    <input
+                      type="color"
+                      aria-label="实体自定义配色"
+                      value={selectedTable.color || '#3b82f6'}
+                      onChange={(e) => {
+                        const val = e.currentTarget.value;
+                        updateSelectedTable((t) => ({ ...t, color: val }));
+                      }}
+                      style={{ width: 28, height: 22, padding: 0, border: '1px solid var(--line)', borderRadius: 4, cursor: 'pointer' }}
+                    />
+                    {selectedTable.color && (
+                      <button
+                        type="button"
+                        className="db-tb-btn"
+                        onClick={() => updateSelectedTable((t) => ({ ...t, color: undefined }))}
+                      >
+                        重置
+                      </button>
+                    )}
+                  </div>
+                </div>
                 <label className="db-field">
                   <span>所属画布 (Layer)</span>
                   <select
@@ -2207,9 +3447,9 @@ export function DbModelerPane({
           ) : selectedNote ? (
             <div className="db-er-insp-scroll">
               <div className="db-er-section-head">
-                <strong>便签属性</strong>
+                <strong>{selectedNote.kind === 'layer' ? '图层框属性' : '便签属性'}</strong>
                 <button type="button" className="db-tb-btn is-danger" onClick={() => deleteNote(selectedNote.id)}>
-                  <Trash2 size={12} aria-hidden="true" />删除便签
+                  <Trash2 size={12} aria-hidden="true" />{selectedNote.kind === 'layer' ? '删除图层框' : '删除便签'}
                 </button>
               </div>
               <div className="db-er-prop-grid">
@@ -2218,22 +3458,130 @@ export function DbModelerPane({
                   <select
                     aria-label="便签类型"
                     value={selectedNote.kind ?? 'note'}
-                    onChange={(e) => updateSelectedNote({ kind: e.currentTarget.value as DbErNote['kind'] })}
+                    onChange={(e) => {
+                      const nextKind = e.currentTarget.value as DbErNoteKind;
+                      updateSelectedNote({
+                        kind: nextKind,
+                        ...(nextKind === 'layer' ? {
+                          width: selectedNote.width ?? DEFAULT_LAYER_WIDTH,
+                          height: selectedNote.height ?? DEFAULT_LAYER_HEIGHT,
+                          borderColor: selectedNote.borderColor ?? '#3b82f6',
+                          color: selectedNote.color ?? '#eff6ff',
+                        } : {}),
+                      });
+                    }}
                   >
-                    <option value="note">便签 (Note)</option>
-                    <option value="group">分组框 (Group)</option>
-                    <option value="label">标题标签 (Label)</option>
+                    {dbErNoteKinds.map((k) => (
+                      <option key={k} value={k}>{ER_NOTE_KIND_LABELS[k]}</option>
+                    ))}
                   </select>
                 </label>
                 <label className="db-field">
-                  <span>便签内容</span>
-                  <textarea
-                    aria-label="便签内容"
-                    rows={5}
-                    value={selectedNote.text}
-                    onChange={(e) => updateSelectedNote({ text: e.currentTarget.value })}
-                  />
+                  <span>{selectedNote.kind === 'layer' ? '图层标题' : '便签内容'}</span>
+                  {selectedNote.kind === 'layer' ? (
+                    <input
+                      aria-label="图层标题"
+                      value={selectedNote.text}
+                      placeholder="例如：订单核心域"
+                      onChange={(e) => updateSelectedNote({ text: e.currentTarget.value })}
+                    />
+                  ) : (
+                    <textarea
+                      aria-label="便签内容"
+                      rows={5}
+                      value={selectedNote.text}
+                      onChange={(e) => updateSelectedNote({ text: e.currentTarget.value })}
+                    />
+                  )}
                 </label>
+
+                {selectedNote.kind === 'layer' && (
+                  <>
+                    <div className="db-field">
+                      <span>预设主题</span>
+                      <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                        {ER_LAYER_COLOR_PRESETS.map((preset) => (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            title={preset.label}
+                            aria-label={`图层配色 ${preset.label}`}
+                            onClick={() => updateSelectedNote({ color: preset.bg, borderColor: preset.border })}
+                            style={{
+                              width: 22,
+                              height: 20,
+                              borderRadius: 4,
+                              padding: 0,
+                              cursor: 'pointer',
+                              background: preset.bg,
+                              border: `2px dashed ${preset.border}`,
+                            }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                      <label className="db-field">
+                        <span>边框颜色</span>
+                        <input
+                          type="color"
+                          aria-label="图层边框色"
+                          value={selectedNote.borderColor || '#3b82f6'}
+                          onChange={(e) => updateSelectedNote({ borderColor: e.currentTarget.value })}
+                          style={{ width: '100%', height: 28, padding: 2 }}
+                        />
+                      </label>
+                      <label className="db-field">
+                        <span>背景颜色</span>
+                        <input
+                          type="color"
+                          aria-label="图层背景色"
+                          value={selectedNote.color || '#eff6ff'}
+                          onChange={(e) => updateSelectedNote({ color: e.currentTarget.value })}
+                          style={{ width: '100%', height: 28, padding: 2 }}
+                        />
+                      </label>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                      <label className="db-field">
+                        <span>宽度 (px)</span>
+                        <input
+                          type="number"
+                          aria-label="图层宽度"
+                          min={160}
+                          max={2400}
+                          value={selectedNote.width ?? DEFAULT_LAYER_WIDTH}
+                          onChange={(e) => {
+                            const val = Number(e.currentTarget.value);
+                            if (Number.isFinite(val) && val >= 160) updateSelectedNote({ width: Math.round(val) });
+                          }}
+                        />
+                      </label>
+                      <label className="db-field">
+                        <span>高度 (px)</span>
+                        <input
+                          type="number"
+                          aria-label="图层高度"
+                          min={80}
+                          max={1800}
+                          value={selectedNote.height ?? DEFAULT_LAYER_HEIGHT}
+                          onChange={(e) => {
+                            const val = Number(e.currentTarget.value);
+                            if (Number.isFinite(val) && val >= 80) updateSelectedNote({ height: Math.round(val) });
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <label className="db-inline-mini-check">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(selectedNote.collapsed)}
+                        onChange={(e) => updateSelectedNote({ collapsed: e.currentTarget.checked })}
+                      />
+                      折叠图层框
+                    </label>
+                  </>
+                )}
               </div>
             </div>
           ) : (
@@ -2249,14 +3597,20 @@ export function DbModelerPane({
                     rows={3}
                     placeholder="记录业务域说明或版本演进备注…"
                     value={activeModel.description ?? ''}
-                    onChange={(e) => mutateModel((prev) => ({ ...prev, description: e.currentTarget.value }))}
+                    onChange={(e) => {
+                      const val = e.currentTarget.value;
+                      mutateModel((prev) => ({ ...prev, description: val }));
+                    }}
                   />
                 </label>
                 <label className="db-inline-mini-check">
                   <input
                     type="checkbox"
                     checked={activeModel.diagram?.showTypes !== false}
-                    onChange={(e) => mutateModel((prev) => ({ ...prev, diagram: { ...prev.diagram, showTypes: e.currentTarget.checked } }))}
+                    onChange={(e) => {
+                      const checked = e.currentTarget.checked;
+                      mutateModel((prev) => ({ ...prev, diagram: { ...prev.diagram, showTypes: checked } }));
+                    }}
                   />
                   显示列数据类型
                 </label>
@@ -2264,7 +3618,10 @@ export function DbModelerPane({
                   <input
                     type="checkbox"
                     checked={Boolean(activeModel.diagram?.showComments)}
-                    onChange={(e) => mutateModel((prev) => ({ ...prev, diagram: { ...prev.diagram, showComments: e.currentTarget.checked } }))}
+                    onChange={(e) => {
+                      const checked = e.currentTarget.checked;
+                      mutateModel((prev) => ({ ...prev, diagram: { ...prev.diagram, showComments: checked } }));
+                    }}
                   />
                   显示表备注
                 </label>
@@ -2272,16 +3629,131 @@ export function DbModelerPane({
                   <input
                     type="checkbox"
                     checked={activeModel.diagram?.showCardinality !== false}
-                    onChange={(e) => mutateModel((prev) => ({ ...prev, diagram: { ...prev.diagram, showCardinality: e.currentTarget.checked } }))}
+                    onChange={(e) => {
+                      const checked = e.currentTarget.checked;
+                      mutateModel((prev) => ({ ...prev, diagram: { ...prev.diagram, showCardinality: checked } }));
+                    }}
                   />
                   显示关系基数标签
                 </label>
               </div>
-              <p className="db-muted-pad">点击画布中的实体表、关系连线或便签以编辑详细属性；拖动表左右连接点即可新建外键关系。</p>
+              <p className="db-muted-pad">点击画布中的实体表、关系连线、图层框或便签以编辑详细属性；从任意列左右连接点拖线即可精准建立列对列外键关系。</p>
             </div>
           )}
         </aside>
       </div>
+
+      {/* Modal: C -> L -> P Model Level Conversion */}
+      {convertModalOpen && (
+        <Modal
+          title="模型层级一键转换 (C → L → P)"
+          description="在概念模型、逻辑模型与物理模型之间一键转换，自动按目标数据库方言映射数据类型，并可将 N:M 多对多关系拆分为中间关联表。"
+          onDismiss={() => setConvertModalOpen(false)}
+          busy={convertBusy}
+        >
+          <div className="rd-dialog-body">
+            <form id="db-er-convert-form" className="rd-form" onSubmit={(e) => void handleConvertModel(e)}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.8rem', marginBottom: 4 }}>
+                <span>当前层级：</span>
+                <Badge tone="info">{DB_MODEL_TYPE_LABELS[activeModel.modelType]}</Badge>
+                <span>→</span>
+                <Badge tone="good">{DB_MODEL_TYPE_LABELS[convertTargetType]}</Badge>
+              </div>
+              <div className="rd-fields">
+                <label>
+                  目标层级
+                  <select
+                    aria-label="转换目标层级"
+                    value={convertTargetType}
+                    onChange={(e) => {
+                      const nextMt = e.currentTarget.value as DbModelType;
+                      setConvertTargetType(nextMt);
+                      setConvertNewName(`${activeModel.name}（${DB_MODEL_TYPE_LABELS[nextMt]}）`);
+                    }}
+                  >
+                    {dbModelTypes.map((mt) => (
+                      <option key={mt} value={mt}>{DB_MODEL_TYPE_LABELS[mt]}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  目标数据库引擎
+                  <select
+                    aria-label="转换目标引擎"
+                    value={convertTargetEngine}
+                    onChange={(e) => setConvertTargetEngine(e.currentTarget.value as DbEngine)}
+                  >
+                    {DB_ENGINES.filter((eng) => eng.isRelational).map((eng) => (
+                      <option key={eng.id} value={eng.id}>{eng.label}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <label className="rd-check">
+                <input
+                  type="checkbox"
+                  checked={convertSplitM2M}
+                  onChange={(e) => setConvertSplitM2M(e.currentTarget.checked)}
+                />
+                自动拆分 N:M 多对多关系为中间关联表 (Junction Table)
+              </label>
+              <label className="rd-check">
+                <input
+                  type="checkbox"
+                  checked={convertSaveAsNew}
+                  onChange={(e) => setConvertSaveAsNew(e.currentTarget.checked)}
+                />
+                另存为新模型（保留当前模型不覆盖）
+              </label>
+              {convertSaveAsNew && (
+                <label>
+                  新模型名称
+                  <input
+                    aria-label="另存新模型名称"
+                    value={convertNewName}
+                    placeholder={`${activeModel.name}（${DB_MODEL_TYPE_LABELS[convertTargetType]}）`}
+                    onChange={(e) => setConvertNewName(e.currentTarget.value)}
+                  />
+                </label>
+              )}
+            </form>
+
+            {convertResult && (
+              <div className="db-p3-card" style={{ marginTop: 10, display: 'grid', gap: 8 }}>
+                <div className="db-p3-card-head">
+                  <strong>转换摘要</strong>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <Badge tone="good">类型映射 {convertResult.typeMappings ?? 0} 处</Badge>
+                    <Badge tone="info">生成中间表 {convertResult.createdJunctionTables?.length ?? 0} 张</Badge>
+                  </div>
+                </div>
+                {(convertResult.createdJunctionTables?.length ?? 0) > 0 ? (
+                  <div style={{ display: 'grid', gap: 4 }}>
+                    <small style={{ color: 'var(--muted)' }}>自动生成的 N:M 中间关联表：</small>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {convertResult.createdJunctionTables.map((jt) => (
+                        <Badge key={jt} tone="info">{jt}</Badge>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <small style={{ color: 'var(--muted)' }}>本次转换未生成新的中间关联表。</small>
+                )}
+                {(convertResult.warnings?.length ?? 0) > 0 && (
+                  <Notice tone="warn">{convertResult.warnings.join('；')}</Notice>
+                )}
+                <small style={{ color: 'var(--good)' }}>已将转换后的模型立即载入画布与模型列表。</small>
+              </div>
+            )}
+          </div>
+          <footer className="rd-dialog-footer">
+            <button type="button" className="rd-button" disabled={convertBusy} onClick={() => setConvertModalOpen(false)}>关闭</button>
+            <button type="submit" form="db-er-convert-form" className="rd-button primary" disabled={convertBusy}>
+              {convertBusy ? <Spinner /> : <ArrowRightLeft size={14} aria-hidden="true" />}开始转换
+            </button>
+          </footer>
+        </Modal>
+      )}
 
       {/* Modal: Reverse Engineer from Live DB */}
       {reverseDbModalOpen && (

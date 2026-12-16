@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -108,7 +110,7 @@ func (w *sqlFileWriter) Abort() {
 }
 
 func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state.DbJob, spec JobSpec) (map[string]any, int, error) {
-	if _, ok := m.transition(job.ID, state.DbJobStatePreflight, "preflight", "正在建立源库与目标连接并分析表拓扑...", 5); !ok {
+	if _, ok := m.transition(job.ID, state.DbJobStatePreflight, "preflight", "正在建立源库与目标连接并分析对象拓扑...", 5); !ok {
 		return nil, 0, errors.New("无法更新任务状态")
 	}
 
@@ -147,6 +149,11 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 	}
 	defer srcConn.Close()
 
+	// Dispatch NoSQL homogeneous transfer (MongoDB -> MongoDB, Redis -> Redis).
+	if strings.EqualFold(srcConn.Engine(), "mongodb") || strings.EqualFold(srcConn.Engine(), "redis") {
+		return m.executeNoSQLTransfer(ctx, rj, job, spec, opts, srcConn, includeStruct)
+	}
+
 	srcDB := firstNonEmptyStr(spec.DatabaseName, srcConn.DatabaseName())
 	srcSchema := firstNonEmptyStr(spec.SchemaName, srcConn.SchemaName())
 	tgtDB := firstNonEmptyStr(opts.TargetDatabase, spec.DatabaseName)
@@ -158,7 +165,6 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 	var sqlOut *sqlFileWriter
 
 	if opts.ToSQLFile {
-		// Determine target dialect from target connection if specified, else source dialect.
 		if strings.TrimSpace(spec.TargetConnectionID) != "" {
 			tModel, err := m.store.GetDbConnection(ctx, spec.TargetConnectionID)
 			if err != nil {
@@ -224,22 +230,92 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 		return nil, 0, rpc.Error("DB_ENGINE_UNSUPPORTED", "源库或目标库不支持关系型数据传输")
 	}
 
-	// Resolve tables to transfer.
-	tableNames := append([]string(nil), opts.Tables...)
-	if len(tableNames) == 0 {
-		tableNames = append(tableNames, spec.Objects...)
-	}
-	if len(tableNames) == 0 {
-		objs, _, _, lErr := srcConn.Introspector().ListObjects(ctx, srcDB, srcSchema, "table", "", 2000, 0)
-		if lErr != nil {
-			return nil, 0, lErr
+	// Determine requested object kinds.
+	kindSet := map[string]bool{}
+	for _, k := range opts.ObjectKinds {
+		if t := strings.ToLower(strings.TrimSpace(k)); t != "" {
+			kindSet[t] = true
 		}
+	}
+	if len(opts.Tables) > 0 || len(spec.Objects) > 0 || len(kindSet) == 0 {
+		kindSet["table"] = true
+	}
+	if len(opts.Views) > 0 {
+		kindSet["view"] = true
+	}
+	if len(opts.Routines) > 0 {
+		kindSet["function"] = true
+		kindSet["procedure"] = true
+	}
+	if len(opts.Triggers) > 0 {
+		kindSet["trigger"] = true
+	}
+	if len(opts.Events) > 0 {
+		kindSet["event"] = true
+	}
+	if len(opts.Sequences) > 0 {
+		kindSet["sequence"] = true
+	}
+
+	// Optional consistent read-only snapshot transaction on source (lockSourceTables).
+	if opts.LockSourceTables && srcConn.Capabilities().Transactions && !srcConn.InTransaction() {
+		if txErr := srcConn.TxBegin(ctx, true, "REPEATABLE READ"); txErr == nil {
+			m.appendLog(job.ID, "info", "已开启源库只读一致性快照事务（lockSourceTables）")
+			defer func() {
+				_ = srcConn.TxRollback(context.Background(), "")
+			}()
+		} else {
+			m.appendLog(job.ID, "warn", "源库开启一致性快照事务失败，将回退普通流式读取："+sqlutil.RedactSQL(txErr.Error()))
+		}
+	}
+
+	// Discover tables to transfer.
+	var tableNames []string
+	if kindSet["table"] {
+		tableNames = append(tableNames, opts.Tables...)
+		if len(tableNames) == 0 {
+			tableNames = append(tableNames, spec.Objects...)
+		}
+		if len(tableNames) == 0 {
+			objs, _, _, lErr := srcConn.Introspector().ListObjects(ctx, srcDB, srcSchema, "table", "", 2000, 0)
+			if lErr != nil {
+				return nil, 0, lErr
+			}
+			for _, o := range objs {
+				tableNames = append(tableNames, o.Name)
+			}
+		}
+	}
+
+	discoverKind := func(kind string, explicit []string, capOK bool) []string {
+		if !kindSet[kind] || !capOK {
+			return nil
+		}
+		if len(explicit) > 0 {
+			return append([]string(nil), explicit...)
+		}
+		objs, _, _, err := srcConn.Introspector().ListObjects(ctx, srcDB, srcSchema, kind, "", 2000, 0)
+		if err != nil {
+			return nil
+		}
+		out := make([]string, 0, len(objs))
 		for _, o := range objs {
-			tableNames = append(tableNames, o.Name)
+			out = append(out, o.Name)
 		}
+		return out
 	}
-	if len(tableNames) == 0 {
-		return nil, 0, rpc.Error("BAD_PARAMS", "数据传输未找到任何源表")
+
+	seqNames := discoverKind("sequence", opts.Sequences, srcConn.Capabilities().Sequences)
+	viewNames := discoverKind("view", opts.Views, srcConn.Capabilities().Views)
+	mviewNames := discoverKind("materialized_view", nil, srcConn.Capabilities().MaterializedViews)
+	funcNames := discoverKind("function", opts.Routines, srcConn.Capabilities().Routines)
+	procNames := discoverKind("procedure", opts.Routines, srcConn.Capabilities().Routines)
+	trigNames := discoverKind("trigger", opts.Triggers, srcConn.Capabilities().Triggers)
+	eventNames := discoverKind("event", opts.Events, srcConn.Capabilities().Events)
+
+	if len(tableNames) == 0 && len(seqNames) == 0 && len(viewNames) == 0 && len(mviewNames) == 0 &&
+		len(funcNames) == 0 && len(procNames) == 0 && len(trigNames) == 0 && len(eventNames) == 0 {
+		return nil, 0, rpc.Error("BAD_PARAMS", "数据传输未找到任何可传输对象")
 	}
 
 	// Inspect all source tables and sort by FK topology.
@@ -265,7 +341,7 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 		m.appendLog(job.ID, "warn", w)
 	}
 
-	if _, ok := m.transition(job.ID, state.DbJobStateRunning, "running", fmt.Sprintf("开始传输 %d 张表（%s → %s）", len(topoOrder), srcConn.Engine(), tgtEngine), 10); !ok {
+	if _, ok := m.transition(job.ID, state.DbJobStateRunning, "running", fmt.Sprintf("开始传输 %d 张表及附加对象（%s → %s）", len(topoOrder), srcConn.Engine(), tgtEngine), 10); !ok {
 		return nil, 0, errors.New("无法更新任务状态")
 	}
 
@@ -277,36 +353,107 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 		return err
 	}
 
-	// Disable FK checks on SQLite during bulk transfer if deferIndexes or dropTarget.
-	if tgtEngine == "sqlite" && !opts.ToSQLFile && tgtConn != nil {
-		_, _, _ = tgtConn.Exec(ctx, "PRAGMA foreign_keys = OFF")
-		defer func() {
-			_, _, _ = tgtConn.Exec(context.Background(), "PRAGMA foreign_keys = ON")
-		}()
+	warnings := 0
+	tgtFamily := driver.BaseSQLFamily(tgtEngine)
+
+	// Disable FK checks on target if requested (or legacy SQLite defer/drop behavior).
+	// For live connections, ALWAYS restore in defer; for toSqlFile, write restore statements explicitly before sqlOut.Commit().
+	var fkRestoreStmts []string
+	disableFK := opts.DisableForeignKeyChecks || (tgtFamily == "sqlite" && !opts.ToSQLFile && (opts.DeferIndexes || opts.DropTarget))
+	if disableFK {
+		switch tgtFamily {
+		case "sqlite":
+			if err := execOrWrite("PRAGMA foreign_keys = OFF"); err == nil {
+				fkRestoreStmts = append(fkRestoreStmts, "PRAGMA foreign_keys = ON")
+			}
+		case "mysql":
+			if err := execOrWrite("SET FOREIGN_KEY_CHECKS = 0"); err == nil {
+				fkRestoreStmts = append(fkRestoreStmts, "SET FOREIGN_KEY_CHECKS = 1")
+			}
+		case "postgresql":
+			if err := execOrWrite("SET session_replication_role = 'replica'"); err == nil {
+				fkRestoreStmts = append(fkRestoreStmts, "SET session_replication_role = 'origin'")
+			} else {
+				m.appendLog(job.ID, "warn", "目标库权限不足以设置 session_replication_role = replica，将继续按外键拓扑顺序写入")
+			}
+		case "mssql":
+			for _, tn := range topoOrder {
+				qt := tgtDialect.QuoteTable(tgtDB, tgtSchema, tn)
+				if err := execOrWrite(fmt.Sprintf("ALTER TABLE %s NOCHECK CONSTRAINT ALL", qt)); err == nil {
+					fkRestoreStmts = append(fkRestoreStmts, fmt.Sprintf("ALTER TABLE %s WITH CHECK CHECK CONSTRAINT ALL", qt))
+				}
+			}
+		}
+		if !opts.ToSQLFile && len(fkRestoreStmts) > 0 {
+			defer func() {
+				if tgtConn == nil {
+					return
+				}
+				for _, stmt := range fkRestoreStmts {
+					_, _, _ = tgtConn.Exec(context.Background(), stmt)
+				}
+			}()
+		}
 	}
 
-	warnings := 0
 	var deferredStmts []string
+	transferredTriggers := map[string]bool{}
+	objectCounts := map[string]int{
+		"sequences": 0,
+		"tables":    len(topoOrder),
+		"views":     0,
+		"routines":  0,
+		"triggers":  0,
+		"events":    0,
+	}
 
-	// 1. Optional DROP target tables in REVERSE FK order.
+	// 1. Optional DROP target objects in reverse dependency order.
 	if opts.DropTarget {
+		for _, ev := range eventNames {
+			_ = execOrWrite(fmt.Sprintf("DROP EVENT IF EXISTS %s", tgtDialect.QuoteIdent(ev)))
+		}
+		for _, tr := range trigNames {
+			if tgtFamily == "sqlite" || tgtFamily == "mysql" {
+				_ = execOrWrite(fmt.Sprintf("DROP TRIGGER IF EXISTS %s", tgtDialect.QuoteTable(tgtDB, tgtSchema, tr)))
+			}
+		}
+		for _, vw := range viewNames {
+			_ = execOrWrite(dropObjStmt(tgtDialect, tgtDB, tgtSchema, "VIEW", vw))
+		}
 		for i := len(topoOrder) - 1; i >= 0; i-- {
 			tn := topoOrder[i]
-			dropSQL := fmt.Sprintf("DROP TABLE IF EXISTS %s", tgtDialect.QuoteTable(tgtDB, tgtSchema, tn))
-			if tgtEngine == "oracle" {
-				dropSQL = fmt.Sprintf("DROP TABLE %s", tgtDialect.QuoteTable(tgtDB, tgtSchema, tn))
-			}
+			dropSQL := dropObjStmt(tgtDialect, tgtDB, tgtSchema, "TABLE", tn)
 			if err := execOrWrite(dropSQL); err != nil {
 				warnings++
 				m.appendLog(job.ID, "warn", fmt.Sprintf("删除目标表 %s 跳过：%s", tn, sqlutil.RedactSQL(err.Error())))
-				if !continueOnError && tgtEngine != "oracle" {
+				if !continueOnError && tgtFamily != "oracle" {
 					return nil, warnings, err
+				}
+			}
+		}
+		for _, sq := range seqNames {
+			_ = execOrWrite(dropObjStmt(tgtDialect, tgtDB, tgtSchema, "SEQUENCE", sq))
+		}
+	}
+
+	// 2. Sequences FIRST (before tables that may reference sequence defaults).
+	if includeStruct && len(seqNames) > 0 {
+		for _, sq := range seqNames {
+			if ddl, dErr := srcConn.Introspector().GetDDL(ctx, srcDB, srcSchema, "sequence", sq); dErr == nil && strings.TrimSpace(ddl) != "" {
+				if err := execOrWrite(ddl); err != nil {
+					warnings++
+					m.appendLog(job.ID, "warn", fmt.Sprintf("创建序列 %s 失败：%s", sq, sqlutil.RedactSQL(err.Error())))
+					if !continueOnError {
+						return nil, warnings, err
+					}
+				} else {
+					objectCounts["sequences"]++
 				}
 			}
 		}
 	}
 
-	// 2. Structure creation (deferring secondary indexes/FKs/triggers if deferIndexes is true).
+	// 3. Table structure creation in FK topological order (deferring triggers until after data load).
 	if includeStruct {
 		for _, tn := range topoOrder {
 			if err := ctx.Err(); err != nil {
@@ -316,10 +463,13 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 			mapped := syncengine.MapTableForTarget(srcConn.Engine(), tgtEngine, ti, tgtDB, tgtSchema, opts.TypeOverrides)
 
 			tableToCreate := mapped
+			// Always defer triggers until after data load when includeData is enabled so triggers don't double-fire!
+			if opts.DeferIndexes || includeData {
+				tableToCreate.Triggers = nil
+			}
 			if opts.DeferIndexes {
 				tableToCreate.Indexes = nil
-				tableToCreate.Triggers = nil
-				if tgtEngine != "sqlite" {
+				if tgtFamily != "sqlite" {
 					tableToCreate.ForeignKeys = nil
 				}
 			}
@@ -361,7 +511,7 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 						deferredStmts = append(deferredStmts, pIdx.Statements...)
 					}
 				}
-				if tgtEngine != "sqlite" {
+				if tgtFamily != "sqlite" {
 					for _, fk := range mapped.ForeignKeys {
 						fkCopy := fk
 						if pFK, err := driver.PreviewDDL(tgtDialect, driver.DDLChangeSpec{
@@ -375,6 +525,8 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 						}
 					}
 				}
+			}
+			if opts.DeferIndexes || (includeData && len(mapped.Triggers) > 0 && kindSet["trigger"]) {
 				for _, trg := range mapped.Triggers {
 					trgCopy := trg
 					trgCopy.TableName = mapped.Name
@@ -386,13 +538,14 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 						Trigger:    &trgCopy,
 					}); err == nil {
 						deferredStmts = append(deferredStmts, pTrg.Statements...)
+						transferredTriggers[strings.ToLower(trg.Name)] = true
 					}
 				}
 			}
 		}
 	}
 
-	// 3. Data streaming transfer per table in FK topological order.
+	// 4. Table data streaming transfer in FK topological order.
 	var totalRows int64
 	if includeData {
 		for idx, tn := range topoOrder {
@@ -400,103 +553,20 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 				return nil, warnings, err
 			}
 			ti := srcMeta[strings.ToLower(tn)]
-			colNames := make([]string, 0, len(ti.Columns))
-			for _, c := range ti.Columns {
-				if strings.TrimSpace(c.GeneratedExpr) != "" {
-					continue
-				}
-				colNames = append(colNames, c.Name)
-			}
-			if len(colNames) == 0 {
-				continue
-			}
-
-			srcQCols := quoteIdentSlice(srcConn.Dialect(), colNames)
-			selectSQL := fmt.Sprintf("SELECT %s FROM %s", strings.Join(srcQCols, ", "), srcConn.Dialect().QuoteTable(srcDB, srcSchema, tn))
-			stream, err := srcConn.Query(ctx, selectSQL)
-			if err != nil {
-				warnings++
-				m.appendLog(job.ID, "error", fmt.Sprintf("读取源表 %s 失败：%s", tn, sqlutil.RedactSQL(err.Error())))
-				if !continueOnError {
-					return nil, warnings, err
-				}
-				continue
+			tableRows, wCnt, tErr := m.transferOneTableData(
+				ctx, job.ID,
+				srcConn, tgtConn, tgtDialect,
+				srcDB, srcSchema, tn,
+				tgtDB, tgtSchema, tn,
+				ti, opts, batchSize, continueOnError, sqlOut,
+			)
+			warnings += wCnt
+			totalRows += tableRows
+			if tErr != nil {
+				return nil, warnings, tErr
 			}
 
-			tgtTarget := tgtDialect.QuoteTable(tgtDB, tgtSchema, tn)
-			tgtQCols := quoteIdentSlice(tgtDialect, colNames)
-			colListSQL := strings.Join(tgtQCols, ", ")
-
-			batch := make([][]any, 0, batchSize)
-			var tableRows int64
-
-			flushBatch := func() error {
-				if len(batch) == 0 {
-					return nil
-				}
-				if opts.ToSQLFile {
-					for _, row := range batch {
-						vals := make([]string, len(colNames))
-						for i := range colNames {
-							var v any
-							if i < len(row) {
-								v = row[i]
-							}
-							vals[i] = tgtDialect.FormatLiteral(v)
-						}
-						stmt := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", tgtTarget, colListSQL, strings.Join(vals, ", "))
-						if err := sqlOut.WriteStatement(stmt); err != nil {
-							return err
-						}
-					}
-					tableRows += int64(len(batch))
-					totalRows += int64(len(batch))
-					batch = batch[:0]
-					return nil
-				}
-
-				wErrCount, err := insertBatchTx(ctx, tgtConn, tgtTarget, colListSQL, len(colNames), batch, continueOnError, func(e error) {
-					m.appendLog(job.ID, "warn", fmt.Sprintf("写入表 %s 某行失败：%s", tn, sqlutil.RedactSQL(e.Error())))
-				})
-				warnings += wErrCount
-				if err != nil {
-					return err
-				}
-				inserted := int64(len(batch) - wErrCount)
-				tableRows += inserted
-				totalRows += inserted
-				batch = batch[:0]
-				return nil
-			}
-
-			for stream.Next() {
-				if err := ctx.Err(); err != nil {
-					_ = stream.Close()
-					return nil, warnings, err
-				}
-				row, rErr := stream.ScanRow(nil)
-				if rErr != nil {
-					_ = stream.Close()
-					return nil, warnings, rErr
-				}
-				batch = append(batch, row)
-				if len(batch) >= batchSize {
-					if fErr := flushBatch(); fErr != nil {
-						_ = stream.Close()
-						return nil, warnings, fErr
-					}
-				}
-			}
-			sErr := stream.Err()
-			_ = stream.Close()
-			if sErr != nil {
-				return nil, warnings, sErr
-			}
-			if fErr := flushBatch(); fErr != nil {
-				return nil, warnings, fErr
-			}
-
-			pct := 20.0 + 65.0*float64(idx+1)/float64(max(len(topoOrder), 1))
+			pct := 20.0 + 55.0*float64(idx+1)/float64(max(len(topoOrder), 1))
 			msg := fmt.Sprintf("已传输表 %s（%d 行）", tn, tableRows)
 			m.appendLog(job.ID, "info", msg)
 			if updated, ok := m.transition(job.ID, state.DbJobStateRunning, "transferring", msg, pct); ok {
@@ -506,9 +576,9 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 		}
 	}
 
-	// 4. Deferred indexes / foreign keys / triggers after data load.
+	// 5. Deferred indexes / foreign keys / table triggers after data load.
 	if len(deferredStmts) > 0 {
-		m.transition(job.ID, state.DbJobStateRunning, "indexing", fmt.Sprintf("正在重建延迟的 %d 条索引/外键/触发器...", len(deferredStmts)), 90)
+		m.transition(job.ID, state.DbJobStateRunning, "indexing", fmt.Sprintf("正在重建延迟的 %d 条索引/外键/触发器...", len(deferredStmts)), 80)
 		for _, st := range deferredStmts {
 			if err := ctx.Err(); err != nil {
 				return nil, warnings, err
@@ -523,15 +593,83 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 		}
 	}
 
+	// 6. Optional resetSequences / auto-increment reseed after bulk data load.
+	sequencesReset := 0
+	if opts.ResetSequences && includeData && len(topoOrder) > 0 {
+		for _, tn := range topoOrder {
+			ti := srcMeta[strings.ToLower(tn)]
+			if ok, wMsg := m.resetTableSequence(ctx, tgtConn, tgtDialect, tgtDB, tgtSchema, tn, ti, opts.ToSQLFile, sqlOut); ok {
+				sequencesReset++
+			} else if wMsg != "" {
+				m.appendLog(job.ID, "warn", wMsg)
+			}
+		}
+	}
+
+	// 7. Views & Materialized Views -> Routines -> Triggers -> Events (strict post-table dependency order).
+	transferDDLObjects := func(kind, countKey string, names []string, skipSet map[string]bool) error {
+		for _, objName := range names {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if skipSet != nil && skipSet[strings.ToLower(objName)] {
+				objectCounts[countKey]++
+				continue
+			}
+			ddl, dErr := srcConn.Introspector().GetDDL(ctx, srcDB, srcSchema, kind, objName)
+			if dErr != nil || strings.TrimSpace(ddl) == "" {
+				continue
+			}
+			if err := execOrWrite(ddl); err != nil {
+				warnings++
+				m.appendLog(job.ID, "warn", fmt.Sprintf("传输 %s %s 失败：%s", kind, objName, sqlutil.RedactSQL(err.Error())))
+				if !continueOnError {
+					return err
+				}
+				continue
+			}
+			objectCounts[countKey]++
+		}
+		return nil
+	}
+
+	if includeStruct {
+		if err := transferDDLObjects("view", "views", viewNames, nil); err != nil {
+			return nil, warnings, err
+		}
+		if err := transferDDLObjects("materialized_view", "views", mviewNames, nil); err != nil {
+			return nil, warnings, err
+		}
+		if err := transferDDLObjects("function", "routines", funcNames, nil); err != nil {
+			return nil, warnings, err
+		}
+		if err := transferDDLObjects("procedure", "routines", procNames, nil); err != nil {
+			return nil, warnings, err
+		}
+		if err := transferDDLObjects("trigger", "triggers", trigNames, transferredTriggers); err != nil {
+			return nil, warnings, err
+		}
+		if err := transferDDLObjects("event", "events", eventNames, nil); err != nil {
+			return nil, warnings, err
+		}
+	}
+
 	summary := map[string]any{
 		"tablesTransferred": len(topoOrder),
 		"topoOrder":         topoOrder,
 		"rowsTransferred":   totalRows,
 		"deferredIndexes":   len(deferredStmts),
+		"sequencesReset":    sequencesReset,
+		"objects":           objectCounts,
 		"toSqlFile":         opts.ToSQLFile,
 		"warnings":          warnings,
 	}
 	if opts.ToSQLFile {
+		for _, stmt := range fkRestoreStmts {
+			if err := sqlOut.WriteStatement(stmt); err != nil {
+				return nil, warnings, err
+			}
+		}
 		if err := sqlOut.Commit(); err != nil {
 			return nil, warnings, err
 		}
@@ -540,6 +678,442 @@ func (m *Manager) executeTransfer(ctx context.Context, rj *runningJob, job state
 		summary["statementsWritten"] = sqlOut.stmts
 	}
 	return summary, warnings, nil
+}
+
+func (m *Manager) executeNoSQLTransfer(
+	ctx context.Context,
+	rj *runningJob,
+	job state.DbJob,
+	spec JobSpec,
+	opts syncengine.TransferJobOptions,
+	srcConn driver.PinnedConn,
+	includeStruct bool,
+) (map[string]any, int, error) {
+	tgtCfg, err := m.resolve(ctx, spec.TargetConnectionID, opts.TargetDatabase, opts.TargetSchema, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	if tgtCfg.ReadOnly {
+		if tgtCfg.Dialer != nil {
+			tgtCfg.Dialer.Close()
+		}
+		return nil, 0, rpc.Error("DB_READ_ONLY", "目标数据库连接处于只读模式，禁止执行数据传输")
+	}
+	tgtDrv, err := driver.Get(tgtCfg.Engine)
+	if err != nil {
+		if tgtCfg.Dialer != nil {
+			tgtCfg.Dialer.Close()
+		}
+		return nil, 0, err
+	}
+	tgtConn, err := tgtDrv.OpenPinned(ctx, tgtCfg)
+	if err != nil {
+		if tgtCfg.Dialer != nil {
+			tgtCfg.Dialer.Close()
+		}
+		return nil, 0, err
+	}
+	defer tgtConn.Close()
+	rj.setConn(tgtConn)
+	defer rj.setConn(nil)
+
+	if strings.EqualFold(srcConn.Engine(), "mongodb") {
+		srcDoc := srcConn.Document()
+		tgtDoc := tgtConn.Document()
+		if srcDoc == nil || tgtDoc == nil {
+			return nil, 0, rpc.Error("DB_ENGINE_UNSUPPORTED", "源库或目标库不支持 MongoDB 集合迁移")
+		}
+		srcDB := firstNonEmptyStr(spec.DatabaseName, srcConn.DatabaseName(), "test")
+		tgtDB := firstNonEmptyStr(opts.TargetDatabase, spec.DatabaseName, tgtConn.DatabaseName(), srcDB)
+		cols := append([]string(nil), opts.Tables...)
+		if len(cols) == 0 {
+			cols = append(cols, spec.Objects...)
+		}
+		if len(cols) == 0 && srcConn.Introspector() != nil {
+			if objs, _, _, lErr := srcConn.Introspector().ListObjects(ctx, srcDB, "", "collection", "", 1000, 0); lErr == nil {
+				for _, o := range objs {
+					cols = append(cols, o.Name)
+				}
+			}
+		}
+		if _, ok := m.transition(job.ID, state.DbJobStateRunning, "transferring", fmt.Sprintf("正在迁移 %d 个 MongoDB 集合...", len(cols)), 15); !ok {
+			return nil, 0, errors.New("无法更新任务状态")
+		}
+		var totalDocs, totalIndexes int64
+		for _, colName := range cols {
+			res, tErr := srcDoc.TransferCollection(ctx, tgtDoc, driver.MongoTransferOptions{
+				SourceDatabase:   srcDB,
+				SourceCollection: colName,
+				TargetDatabase:   tgtDB,
+				TargetCollection: colName,
+				Mode:             "upsert",
+				CopyIndexes:      includeStruct,
+				CopyValidation:   includeStruct,
+				DropTarget:       opts.DropTarget,
+				Confirmed:        true,
+			}, false)
+			if tErr != nil {
+				return nil, 0, tErr
+			}
+			totalDocs += res.CopiedDocs
+			totalIndexes += int64(res.CopiedIndexes)
+		}
+		return map[string]any{
+			"engine":                 "mongodb",
+			"collectionsTransferred": len(cols),
+			"rowsTransferred":        totalDocs,
+			"indexesCopied":          totalIndexes,
+		}, 0, nil
+	}
+
+	// Redis -> Redis transfer via KVExecutor.KeySync
+	srcKV := srcConn.KV()
+	tgtKV := tgtConn.KV()
+	if srcKV == nil || tgtKV == nil {
+		return nil, 0, rpc.Error("DB_ENGINE_UNSUPPORTED", "源库或目标库不支持 Redis 键迁移")
+	}
+	rawTargets := make([]string, 0, len(opts.Tables))
+	for _, t := range opts.Tables {
+		if trimmed := strings.TrimSpace(t); trimmed != "" {
+			rawTargets = append(rawTargets, trimmed)
+		}
+	}
+	if len(rawTargets) == 0 {
+		for _, obj := range spec.Objects {
+			if trimmed := strings.TrimSpace(obj); trimmed != "" {
+				rawTargets = append(rawTargets, trimmed)
+			}
+		}
+	}
+
+	var pattern string
+	var keys []string
+	var statusMsg string
+	switch {
+	case len(rawTargets) == 0:
+		pattern = "*"
+		statusMsg = "正在同步 Redis 键（匹配：*）..."
+	case len(rawTargets) == 1 && strings.ContainsAny(rawTargets[0], "*?["):
+		pattern = rawTargets[0]
+		statusMsg = fmt.Sprintf("正在同步 Redis 键（匹配：%s）...", pattern)
+	default:
+		keys = rawTargets
+		statusMsg = fmt.Sprintf("正在传输 %d 个指定 Redis 键...", len(keys))
+	}
+
+	if _, ok := m.transition(job.ID, state.DbJobStateRunning, "transferring", statusMsg, 20); !ok {
+		return nil, 0, errors.New("无法更新任务状态")
+	}
+	syncRes, sErr := srcKV.KeySync(ctx, tgtKV, driver.RedisKeySyncOptions{
+		SourceDB:        parseRedisDBNumber(spec.DatabaseName),
+		TargetDB:        parseRedisDBNumber(opts.TargetDatabase),
+		Action:          "transfer",
+		Pattern:         pattern,
+		Keys:            keys,
+		PreserveTTL:     true,
+		ReplaceExisting: opts.DropTarget,
+		Confirmed:       true,
+	}, false)
+	if sErr != nil {
+		return nil, 0, sErr
+	}
+	return map[string]any{
+		"engine":          "redis",
+		"keysTransferred": syncRes.Transferred,
+		"rowsTransferred": syncRes.Transferred,
+		"skipped":         syncRes.Skipped,
+	}, 0, nil
+}
+
+func parseRedisDBNumber(raw string) *int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	s = strings.TrimPrefix(strings.ToLower(s), "db")
+	if s == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return nil
+	}
+	return &n
+}
+
+func (m *Manager) transferOneTableData(
+	ctx context.Context,
+	jobID string,
+	srcConn, tgtConn driver.PinnedConn,
+	tgtDialect driver.Dialect,
+	srcDB, srcSchema, srcTable string,
+	tgtDB, tgtSchema, tgtTable string,
+	ti driver.TableInspect,
+	opts syncengine.TransferJobOptions,
+	batchSize int,
+	continueOnError bool,
+	sqlOut *sqlFileWriter,
+) (tableRows int64, warnings int, err error) {
+	colNames := make([]string, 0, len(ti.Columns))
+	hasIdentityCol := false
+	for _, c := range ti.Columns {
+		if strings.TrimSpace(c.GeneratedExpr) != "" {
+			continue
+		}
+		if c.AutoIncrement {
+			hasIdentityCol = true
+		}
+		colNames = append(colNames, c.Name)
+	}
+	if len(colNames) == 0 {
+		return 0, 0, nil
+	}
+
+	srcQCols := quoteIdentSlice(srcConn.Dialect(), colNames)
+	selectSQL := fmt.Sprintf("SELECT %s FROM %s", strings.Join(srcQCols, ", "), srcConn.Dialect().QuoteTable(srcDB, srcSchema, srcTable))
+	stream, qErr := srcConn.Query(ctx, selectSQL)
+	if qErr != nil {
+		warnings++
+		m.appendLog(jobID, "error", fmt.Sprintf("读取源表 %s 失败：%s", srcTable, sqlutil.RedactSQL(qErr.Error())))
+		if !continueOnError {
+			return 0, warnings, qErr
+		}
+		return 0, warnings, nil
+	}
+	defer stream.Close()
+
+	tgtTarget := tgtDialect.QuoteTable(tgtDB, tgtSchema, tgtTable)
+	tgtQCols := quoteIdentSlice(tgtDialect, colNames)
+	colListSQL := strings.Join(tgtQCols, ", ")
+
+	// Optional MSSQL SET IDENTITY_INSERT <tbl> ON + guaranteed per-table defer OFF.
+	if opts.EnableIdentityInsert && driver.BaseSQLFamily(tgtDialect.Engine()) == "mssql" && hasIdentityCol {
+		onStmt := fmt.Sprintf("SET IDENTITY_INSERT %s ON", tgtTarget)
+		offStmt := fmt.Sprintf("SET IDENTITY_INSERT %s OFF", tgtTarget)
+		if opts.ToSQLFile {
+			_ = sqlOut.WriteStatement(onStmt)
+			defer func() { _ = sqlOut.WriteStatement(offStmt) }()
+		} else if tgtConn != nil {
+			if _, _, iErr := tgtConn.Exec(ctx, onStmt); iErr == nil {
+				defer func() { _, _, _ = tgtConn.Exec(context.Background(), offStmt) }()
+			}
+		}
+	}
+
+	batch := make([][]any, 0, batchSize)
+	flushBatch := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if opts.ToSQLFile {
+			for _, row := range batch {
+				vals := make([]string, len(colNames))
+				for i := range colNames {
+					var v any
+					if i < len(row) {
+						v = row[i]
+					}
+					vals[i] = tgtDialect.FormatLiteral(v)
+				}
+				stmt := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", tgtTarget, colListSQL, strings.Join(vals, ", "))
+				if err := sqlOut.WriteStatement(stmt); err != nil {
+					return err
+				}
+			}
+			tableRows += int64(len(batch))
+			batch = batch[:0]
+			return nil
+		}
+
+		// Use high-speed bulk path when requested!
+		if opts.UseBulkFastPath {
+			copied, _, bulkErr := execBulkBatchFastPath(
+				ctx, tgtConn, tgtDialect,
+				tgtDB, tgtSchema, tgtTable, tgtTarget,
+				colNames, nil, nil,
+				"append", batch, true,
+			)
+			if bulkErr == nil {
+				tableRows += copied
+				batch = batch[:0]
+				return nil
+			}
+			if errors.Is(bulkErr, context.Canceled) || ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// Fall back smoothly to transactional row-by-row insert if bulk path hits type/error constraint.
+		}
+
+		wErrCount, iErr := insertBatchTx(ctx, tgtConn, tgtTarget, colListSQL, len(colNames), batch, continueOnError, func(e error) {
+			m.appendLog(jobID, "warn", fmt.Sprintf("写入表 %s 某行失败：%s", tgtTable, sqlutil.RedactSQL(e.Error())))
+		})
+		warnings += wErrCount
+		if iErr != nil {
+			return iErr
+		}
+		tableRows += int64(len(batch) - wErrCount)
+		batch = batch[:0]
+		return nil
+	}
+
+	for stream.Next() {
+		if err := ctx.Err(); err != nil {
+			return tableRows, warnings, err
+		}
+		row, rErr := driver.ScanStreamRowRaw(stream)
+		if rErr != nil {
+			return tableRows, warnings, rErr
+		}
+		batch = append(batch, row)
+		if len(batch) >= batchSize {
+			if fErr := flushBatch(); fErr != nil {
+				return tableRows, warnings, fErr
+			}
+		}
+	}
+	if sErr := stream.Err(); sErr != nil {
+		return tableRows, warnings, sErr
+	}
+	if fErr := flushBatch(); fErr != nil {
+		return tableRows, warnings, fErr
+	}
+	return tableRows, warnings, nil
+}
+
+func (m *Manager) resetTableSequence(
+	ctx context.Context,
+	tgtConn driver.PinnedConn,
+	tgtDialect driver.Dialect,
+	tgtDB, tgtSchema, tblName string,
+	ti driver.TableInspect,
+	toSQLFile bool,
+	sqlOut *sqlFileWriter,
+) (bool, string) {
+	// Find auto-increment or integer single-PK column.
+	autoCol := ""
+	for _, c := range ti.Columns {
+		if c.AutoIncrement {
+			autoCol = c.Name
+			break
+		}
+	}
+	if autoCol == "" && len(ti.PrimaryKey) == 1 {
+		for _, c := range ti.Columns {
+			if strings.EqualFold(c.Name, ti.PrimaryKey[0]) && strings.Contains(strings.ToUpper(c.Type), "INT") {
+				autoCol = c.Name
+				break
+			}
+		}
+	}
+	if autoCol == "" {
+		return false, ""
+	}
+
+	family := driver.BaseSQLFamily(tgtDialect.Engine())
+	quotedTbl := tgtDialect.QuoteTable(tgtDB, tgtSchema, tblName)
+	quotedCol := tgtDialect.QuoteIdent(autoCol)
+
+	if toSQLFile {
+		switch family {
+		case "postgresql":
+			stmt := fmt.Sprintf("SELECT setval(pg_get_serial_sequence(%s, %s), COALESCE((SELECT MAX(%s) FROM %s), 1), true)",
+				tgtDialect.FormatLiteral(quotedTbl), tgtDialect.FormatLiteral(autoCol), quotedCol, quotedTbl)
+			_ = sqlOut.WriteStatement(stmt)
+			return true, ""
+		case "sqlite":
+			stmt := fmt.Sprintf("UPDATE sqlite_sequence SET seq = COALESCE((SELECT MAX(%s) FROM %s), 0) WHERE name = %s",
+				quotedCol, quotedTbl, tgtDialect.FormatLiteral(tblName))
+			_ = sqlOut.WriteStatement(stmt)
+			return true, ""
+		}
+		return false, ""
+	}
+
+	if tgtConn == nil {
+		return false, ""
+	}
+
+	queryMax := func() (int64, bool) {
+		st, err := tgtConn.Query(ctx, fmt.Sprintf("SELECT COALESCE(MAX(%s), 0) FROM %s", quotedCol, quotedTbl))
+		if err != nil {
+			return 0, false
+		}
+		defer st.Close()
+		if st.Next() {
+			r, rErr := driver.ScanStreamRowRaw(st)
+			if rErr == nil && len(r) > 0 {
+				switch v := r[0].(type) {
+				case int64:
+					return v, true
+				case int:
+					return int64(v), true
+				case float64:
+					return int64(v), true
+				}
+			}
+		}
+		return 0, false
+	}
+
+	switch family {
+	case "postgresql":
+		maxVal, ok := queryMax()
+		if !ok || maxVal <= 0 {
+			return false, ""
+		}
+		stmt := fmt.Sprintf("SELECT setval(pg_get_serial_sequence(%s, %s), %d, true)",
+			tgtDialect.FormatLiteral(quotedTbl), tgtDialect.FormatLiteral(autoCol), maxVal)
+		st, err := tgtConn.Query(ctx, stmt)
+		if err != nil {
+			return false, fmt.Sprintf("重置表 %s 序列失败：%s", tblName, sqlutil.RedactSQL(err.Error()))
+		}
+		_ = st.Close()
+		return true, ""
+
+	case "sqlite":
+		// Only update sqlite_sequence if sqlite_sequence table exists and tracks this table.
+		maxVal, ok := queryMax()
+		if !ok {
+			return false, ""
+		}
+		aff, _, err := tgtConn.Exec(ctx, "UPDATE sqlite_sequence SET seq = ? WHERE name = ?", maxVal, tblName)
+		if err != nil {
+			return false, ""
+		}
+		if aff > 0 {
+			return true, ""
+		}
+		return false, ""
+
+	case "mysql":
+		maxVal, ok := queryMax()
+		if !ok {
+			return false, ""
+		}
+		if _, _, err := tgtConn.Exec(ctx, fmt.Sprintf("ALTER TABLE %s AUTO_INCREMENT = %d", quotedTbl, maxVal+1)); err != nil {
+			return false, fmt.Sprintf("重置表 %s AUTO_INCREMENT 失败：%s", tblName, sqlutil.RedactSQL(err.Error()))
+		}
+		return true, ""
+
+	case "mssql":
+		maxVal, ok := queryMax()
+		if !ok {
+			return false, ""
+		}
+		if _, _, err := tgtConn.Exec(ctx, fmt.Sprintf("DBCC CHECKIDENT (%s, RESEED, %d)", tgtDialect.FormatLiteral(quotedTbl), maxVal)); err != nil {
+			return false, fmt.Sprintf("重置表 %s IDENTITY 种子失败：%s", tblName, sqlutil.RedactSQL(err.Error()))
+		}
+		return true, ""
+	}
+	return false, ""
+}
+
+func dropObjStmt(d driver.Dialect, db, schema, kindWord, name string) string {
+	target := d.QuoteTable(db, schema, name)
+	if driver.BaseSQLFamily(d.Engine()) == "oracle" {
+		return fmt.Sprintf("DROP %s %s", kindWord, target)
+	}
+	return fmt.Sprintf("DROP %s IF EXISTS %s", kindWord, target)
 }
 
 func insertBatchTx(
@@ -625,3 +1199,5 @@ func firstNonEmptyStr(vals ...string) string {
 	}
 	return ""
 }
+
+var _ = slices.Contains[[]string, string]

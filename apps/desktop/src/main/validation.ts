@@ -13,23 +13,39 @@ import {
   dbBiFilterOperators,
   dbBiReportFormats,
   dbBiSourceTypes,
+  dbConnectionProxySchemes,
   dbDataFileFormats,
   dbDataGenGenerators,
   dbDdlActions,
+  dbDocFormats,
   dbEngines,
   dbEnvTags,
   dbErCardinalities,
   dbErNotations,
+  dbErNoteKinds,
+  dbErTableShapes,
   dbEsMethods,
+  dbHttpTunnelScriptTypes,
+  dbImportWriteModes,
   dbJobKinds,
   dbMaintainActions,
   dbModelDictionaryFormats,
   dbModelSyncDirections,
   dbModelTypes,
+  dbMonitorAlertMetrics,
+  dbMonitorAlertOperators,
+  dbMongoCollectionKinds,
+  dbMongoTimeSeriesGranularities,
+  dbObjectKinds,
   dbPrivilegeScopes,
   dbProfileKinds,
+  dbRedisKeySyncActions,
+  dbRedisKeyTypes,
+  dbRedisMutateActions,
+  dbRedisSnapshotActions,
   dbSearchMatchModes,
   dbSearchScopes,
+  dbSyncDirections,
   dbTlsModes,
   dbTransportModes,
   dbWorkspaceConflictPolicies,
@@ -374,10 +390,7 @@ const dbTransportMode = oneOf(dbTransportModes);
 const dbTlsMode = oneOf(dbTlsModes);
 const dbEnvTag = oneOf(dbEnvTags);
 const dbAuthMode = oneOf(['password', 'none', 'token', 'windows', 'kerberos', 'aws_iam', 'x509']);
-const dbObjectKind = oneOf([
-  'database', 'schema', 'table', 'view', 'materialized_view', 'function',
-  'procedure', 'trigger', 'event', 'sequence', 'index', 'collection', 'redis_db', 'redis_key',
-]);
+const dbObjectKind = oneOf(dbObjectKinds);
 const dbCanonicalType = oneOf([
   'int', 'uint', 'decimal', 'float', 'bool', 'string', 'text', 'binary', 'date', 'time',
   'datetime', 'timestamp', 'json', 'uuid', 'geo', 'enum', 'array', 'document', 'unknown',
@@ -385,11 +398,12 @@ const dbCanonicalType = oneOf([
 const dbFilterOperator = oneOf([
   'eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'like', 'not_like', 'in', 'not_in', 'is_null', 'is_not_null', 'between',
 ]);
-const dbRedisKeyType = oneOf(['string', 'hash', 'list', 'set', 'zset', 'stream', 'json', 'none', 'unknown']);
-const dbRedisMutateAction = oneOf([
-  'set_string', 'rename', 'delete', 'expire', 'persist', 'hash_set', 'hash_del',
-  'list_push', 'list_set', 'list_rem', 'set_add', 'set_rem', 'zset_add', 'zset_rem', 'stream_add', 'stream_del',
-]);
+const dbRedisKeyType = oneOf(dbRedisKeyTypes);
+const dbRedisMutateAction = oneOf(dbRedisMutateActions);
+const dbRedisSnapshotAction = oneOf(dbRedisSnapshotActions);
+const dbRedisKeySyncAction = oneOf(dbRedisKeySyncActions);
+const dbMongoCollectionKind = oneOf(dbMongoCollectionKinds);
+const dbMongoTimeSeriesGranularity = oneOf(dbMongoTimeSeriesGranularities);
 const dbJobKind = oneOf(dbJobKinds);
 const dbDdlAction = oneOf(dbDdlActions);
 const dbMaintainAction = oneOf(dbMaintainActions);
@@ -401,16 +415,28 @@ const dbMongoMutateOp = oneOf([
 const dbBackupFormat = oneOf([
   'sql', 'sql_gz', 'native', 'custom', 'tar', 'archive', 'sqlite_file', 'json', 'bson',
 ]);
-const dbImportWriteMode = oneOf(['append', 'update', 'upsert', 'delete_insert', 'copy']);
+const dbImportWriteMode = oneOf(dbImportWriteModes);
+const dbSyncDirection = oneOf(dbSyncDirections);
+const dbDirectedSyncDirection = oneOf(['source_to_target', 'target_to_source']);
+const dbDocFormat = oneOf(dbDocFormats);
 const dbColor = str(64);
 const dbIdent = str(512, 1);
 const dbObjectName = str(4096, 1);
 const dbOptName = str(512);
 const dbSortOrder = num(-1_000_000, 1_000_000);
+const dbFixedWidths = arr(num(1, 4096), 256, 1);
+const dbColumnMappings = stringMap(2048, dbIdent, dbIdent);
 const dbNoCtrlStr = (max: number, min = 0): Rule => (value, budget) =>
   str(max, min)(value, budget) && typeof value === 'string' && !hasControlChar(value);
 const dbNonBlankStr = (max: number): Rule => (value, budget) =>
   dbNoCtrlStr(max, 1)(value, budget) && typeof value === 'string' && value.trim().length > 0;
+const dbEsIndexName: Rule = (value, budget) =>
+  dbNonBlankStr(512)(value, budget) &&
+  typeof value === 'string' &&
+  !/[\s/\\?#]/u.test(value) &&
+  !value.includes('..');
+const dbOptionalEsIndexName: Rule = (value, budget) =>
+  value === '' || dbEsIndexName(value, budget);
 
 const dbHttpTunnelUrl: Rule = (value, budget) => {
   if (!dbNoCtrlStr(4096, 1)(value, budget) || typeof value !== 'string') return false;
@@ -613,6 +639,7 @@ const dbTlsDraft = shape({ mode: dbTlsMode }, {
   clearKeyPassphrase: bool,
 });
 
+const dbHttpTunnelScriptType = oneOf(dbHttpTunnelScriptTypes);
 const dbHttpTunnelDraft = shape({ url: dbHttpTunnelUrl }, {
   authMode: oneOf(['none', 'basic', 'bearer', 'shared_secret']),
   username: label,
@@ -620,7 +647,31 @@ const dbHttpTunnelDraft = shape({ url: dbHttpTunnelUrl }, {
   allowInsecureHttp: bool,
   headers: stringMap(64, dbNoCtrlStr(128, 1), dbNoCtrlStr(4096)),
   clearSecret: bool,
+  scriptType: dbHttpTunnelScriptType,
+  encoding: dbNoCtrlStr(64),
+  useBase64: bool,
 });
+
+const dbConnectionProxyScheme = oneOf(dbConnectionProxySchemes);
+const dbConnectionProxyHost: Rule = (value, budget) => {
+  if (!dbNoCtrlStr(512)(value, budget) || typeof value !== 'string') return false;
+  if (value === '') return true;
+  return !/[\s@/\\?#]/u.test(value) && !value.includes('://');
+};
+const dbConnectionProxyDraftShape = shape({
+  enabled: bool,
+  scheme: dbConnectionProxyScheme,
+  host: dbConnectionProxyHost,
+  port,
+}, {
+  username: dbNoCtrlStr(256),
+});
+// Strictly forbid any password/secret/hasPassword fields inside connection.proxy;
+// per-connection proxy passwords pass exclusively via top-level proxyPassword on db.connection.{probe,save}.
+const dbConnectionProxyDraft: Rule = (value, budget) =>
+  dbConnectionProxyDraftShape(value, budget) &&
+  isRecord(value) &&
+  (value.enabled !== true || (typeof value.host === 'string' && value.host.trim().length > 0));
 
 const dbConnectionDraftShape = shape({
   name: str(512, 1),
@@ -650,7 +701,10 @@ const dbConnectionDraftShape = shape({
   tlsMode: dbTlsMode,
   tls: dbTlsDraft,
   httpTunnel: dbHttpTunnelDraft,
+  proxy: dbConnectionProxyDraft,
   options: dbEngineOptions,
+  hideSystemDatabases: bool,
+  cloudPreset: dbNoCtrlStr(128),
   sourceHostId: str(256),
   sourceAppId: str(256),
   sortOrder: dbSortOrder,
@@ -664,16 +718,22 @@ const dbConnectionDraft: Rule = (value, budget) => {
   return true;
 };
 
+const dbProxyPassword = dbNoCtrlStr(4096);
+
 const dbConnectionProbeShape = shape({}, {
   connection: dbConnectionDraft,
   connectionId: id,
   acceptSshFingerprint: str(1024),
   replaceSshFingerprint: bool,
+  proxyPassword: dbProxyPassword,
+  clearProxyPassword: bool,
 });
 
 const dbConnectionSaveShape = shape({}, {
   probeId: id,
   connection: dbConnectionDraft,
+  proxyPassword: dbProxyPassword,
+  clearProxyPassword: bool,
 });
 
 const dbLobRef = shape({
@@ -830,8 +890,55 @@ const dbSequenceDef = shape({
   cycle: bool,
   ownedBy: str(512),
   restartWith: num(Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER),
+  currentValue: num(Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER),
+  isCalled: bool,
   comment: str(4096),
 });
+
+const DB_PARTITION_MAX_DEPTH = 3;
+const DB_PARTITION_MAX_COUNT = 256;
+
+const dbPartitionScalarFields: Fields = {
+  method: str(64),
+  expression: str(4096),
+  values: str(4096),
+  tablespace: str(256),
+  comment: str(4096),
+  rowCountEstimate: num(0, Number.MAX_SAFE_INTEGER),
+  dataBytes: num(0, Number.MAX_SAFE_INTEGER),
+};
+
+function validateDbPartitionDef(
+  value: unknown,
+  budget: Budget,
+  depth: number,
+  state: { count: number },
+): boolean {
+  if (depth > DB_PARTITION_MAX_DEPTH) return false;
+  if (++state.count > DB_PARTITION_MAX_COUNT) return false;
+  return shape(
+    { name: dbIdent },
+    {
+      ...dbPartitionScalarFields,
+      subpartitions: (subVal, subBudget) => validateDbPartitionList(subVal, subBudget, depth + 1, state),
+    },
+  )(value, budget);
+}
+
+function validateDbPartitionList(
+  value: unknown,
+  budget: Budget,
+  depth: number,
+  state: { count: number },
+): boolean {
+  if (!Array.isArray(value) || value.length > DB_PARTITION_MAX_COUNT) return false;
+  for (let i = 0; i < value.length; i++) {
+    if (!Object.hasOwn(value, i) || !validateDbPartitionDef(value[i], budget, depth, state)) return false;
+  }
+  return true;
+}
+
+const dbPartitions: Rule = (value, budget) => validateDbPartitionList(value, budget, 1, { count: 0 });
 
 const dbTableInspect = shape({
   name: dbIdent,
@@ -853,6 +960,18 @@ const dbTableInspect = shape({
   dataBytes: num(0, Number.MAX_SAFE_INTEGER),
   indexBytes: num(0, Number.MAX_SAFE_INTEGER),
   autoIncrement: num(0, Number.MAX_SAFE_INTEGER),
+  rowFormat: str(64),
+  tablespace: str(256),
+  compression: str(64),
+  fillfactor: num(0, 100),
+  unlogged: bool,
+  withoutRowId: bool,
+  strict: bool,
+  partitionStrategy: str(64),
+  partitionExpression: str(4096),
+  subpartitionStrategy: str(64),
+  subpartitionExpression: str(4096),
+  partitions: dbPartitions,
   view: dbViewDef,
   routine: dbRoutineDef,
   event: dbEventDef,
@@ -896,6 +1015,27 @@ const dbDdlChangeSpec = shape({
   comment: str(4096),
   storageEngine: str(128),
   autoIncrement: num(0, Number.MAX_SAFE_INTEGER),
+  rowFormat: str(64),
+  tablespace: str(256),
+  compression: str(64),
+  fillfactor: num(0, 100),
+  unlogged: bool,
+  withoutRowId: bool,
+  strict: bool,
+  partitionStrategy: str(64),
+  partitionExpression: str(4096),
+  subpartitionStrategy: str(64),
+  subpartitionExpression: str(4096),
+  partitions: dbPartitions,
+  concurrently: bool,
+  withData: bool,
+  enabled: bool,
+  sequenceValue: num(Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER),
+  sequenceIsCalled: bool,
+  packageSpec: text,
+  packageBody: text,
+  synonymTarget: str(1024),
+  isPublic: bool,
   index: dbIndexDef,
   foreignKey: dbForeignKeyDef,
   checkConstraint: dbCheckConstraintDef,
@@ -909,11 +1049,53 @@ const dbDdlChangeSpec = shape({
   sql: text,
 });
 
+const dbRoutineExecuteArg = shape({
+  name: dbIdent,
+}, {
+  mode: oneOf(['IN', 'OUT', 'INOUT']),
+  type: str(256),
+  value: dbCellValue,
+  isNull: bool,
+});
+
+const dbMongoCreateCollectionShape = shape({
+  sessionId: id,
+  database: dbNonBlankStr(512),
+  name: dbNonBlankStr(512),
+}, {
+  kind: dbMongoCollectionKind,
+  cappedSizeBytes: num(1, Number.MAX_SAFE_INTEGER),
+  cappedMaxDocs: num(1, Number.MAX_SAFE_INTEGER),
+  timeField: dbNoCtrlStr(512),
+  metaField: dbNoCtrlStr(512),
+  granularity: dbMongoTimeSeriesGranularity,
+  expireAfterSeconds: num(0, 2_147_483_647),
+  viewOn: dbNoCtrlStr(512),
+  pipelineJson: text,
+  validatorJson: text,
+  validationLevel: oneOf(['off', 'strict', 'moderate']),
+  validationAction: oneOf(['error', 'warn']),
+});
+
+const dbRedisSnapshotShape = shape({
+  sessionId: id,
+  action: dbRedisSnapshotAction,
+}, {
+  db: num(0, 1024),
+  pattern: str(1024),
+  outputToken: token,
+  fileToken: token,
+  replaceExisting: bool,
+  confirmed: bool,
+});
+
 const dbSavedQueryParam = shape({ name: str(128, 1) }, {
   type: dbCanonicalType,
   defaultValue: str(4096),
   required: bool,
 });
+
+const dbFilterLogic = oneOf(['AND', 'OR']);
 
 const dbDataFilter = shape({
   column: dbIdent,
@@ -921,13 +1103,54 @@ const dbDataFilter = shape({
 }, {
   value: dbCellValue,
   values: arr(dbCellValue, 1024),
-  logic: oneOf(['AND', 'OR']),
+  logic: dbFilterLogic,
 });
+
+const DB_FILTER_GROUP_MAX_DEPTH = 8;
+const DB_FILTER_GROUP_MAX_CONDITIONS = 128;
+const DB_FILTER_GROUP_MAX_GROUPS = 128;
+
+function validateDbDataFilterGroup(
+  value: unknown,
+  budget: Budget,
+  depth: number,
+  state: { conditions: number; groups: number },
+): boolean {
+  if (depth > DB_FILTER_GROUP_MAX_DEPTH) return false;
+  if (!isRecord(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== 2 || !owns(value, 'logic') || !owns(value, 'conditions')) return false;
+  if (!dbFilterLogic(value.logic, budget)) return false;
+  if (!Array.isArray(value.conditions) || value.conditions.length > DB_FILTER_GROUP_MAX_CONDITIONS) return false;
+  if (++state.groups > DB_FILTER_GROUP_MAX_GROUPS) return false;
+  for (let i = 0; i < value.conditions.length; i++) {
+    if (!Object.hasOwn(value.conditions, i)) return false;
+    const item = value.conditions[i];
+    if (!isRecord(item)) return false;
+    if (owns(item, 'conditions')) {
+      if (!validateDbDataFilterGroup(item, budget, depth + 1, state)) return false;
+    } else {
+      if (++state.conditions > DB_FILTER_GROUP_MAX_CONDITIONS) return false;
+      if (!dbDataFilter(item, budget)) return false;
+    }
+  }
+  return true;
+}
+
+const dbDataFilterGroup: Rule = (value, budget) =>
+  validateDbDataFilterGroup(value, budget, 1, { conditions: 0, groups: 0 });
 
 const dbDataSort = shape({
   column: dbIdent,
   direction: oneOf(['asc', 'desc']),
 });
+
+const DB_HEX_UPDATE_MAX_CHARS = 1024 * 1024;
+const dbHexValue: Rule = (value, budget) =>
+  str(DB_HEX_UPDATE_MAX_CHARS)(value, budget) &&
+  typeof value === 'string' &&
+  value.length % 2 === 0 &&
+  /^[0-9a-fA-F]*$/u.test(value);
 
 const dbDataChangeShape = shape({
   op: oneOf(['insert', 'update', 'delete']),
@@ -936,11 +1159,13 @@ const dbDataChangeShape = shape({
   original: dbCellRecord,
   values: dbCellRecord,
   blobTokens: stringMap(128, dbIdent, token),
+  hexUpdates: stringMap(128, dbIdent, dbHexValue),
 });
 
 const dbDataChange: Rule = (value, budget) =>
   dbDataChangeShape(value, budget) && isRecord(value) &&
-  !(value.op === 'delete' && isRecord(value.blobTokens) && Object.keys(value.blobTokens).length > 0);
+  !(value.op === 'delete' && isRecord(value.blobTokens) && Object.keys(value.blobTokens).length > 0) &&
+  !(value.op === 'delete' && value.hexUpdates !== undefined);
 
 const dbProfileSpecJson: Rule = (value, budget) =>
   str(256 * 1024, 1)(value, budget) &&
@@ -977,6 +1202,14 @@ const dbImportColumnMapping = shape({
   dateFormat: str(128),
 });
 
+const dbImportSheetMapping = shape({
+  sheet: dbNonBlankStr(256),
+  targetTable: dbIdent,
+}, {
+  createTable: bool,
+  columnMappings: arr(dbImportColumnMapping, 2048),
+});
+
 const dbImportJobOptions = shape({
   format: dbDataFileFormat,
 }, {
@@ -994,6 +1227,13 @@ const dbImportJobOptions = shape({
   batchSize: num(1, 100_000),
   continueOnError: bool,
   truncateFirst: bool,
+  fixedWidths: dbFixedWidths,
+  sheetMappings: arr(dbImportSheetMapping, 256),
+  useBulkFastPath: bool,
+  errorOutputToken: token,
+  mongoCollection: dbNoCtrlStr(512),
+  redisDb: num(0, 1024),
+  esIndex: dbOptionalEsIndexName,
 });
 
 const dbExportJobOptions = shape({
@@ -1011,6 +1251,13 @@ const dbExportJobOptions = shape({
   querySql: text,
   nullRepresentation: str(64),
   batchSize: num(1, 100_000),
+  fixedWidths: dbFixedWidths,
+  sqlWriteMode: oneOf(['insert', 'replace', 'insert_ignore']),
+  multiSheetWorkbook: bool,
+  mongoCollection: dbNoCtrlStr(512),
+  redisDb: num(0, 1024),
+  redisPattern: str(1024),
+  esIndex: dbOptionalEsIndexName,
 });
 
 const dbBackupJobOptions = shape({}, {
@@ -1021,6 +1268,13 @@ const dbBackupJobOptions = shape({}, {
   comment: str(4096),
   useNativeTool: bool,
   singleTransaction: bool,
+  includeViews: bool,
+  includeRoutines: bool,
+  includeTriggers: bool,
+  includeEvents: bool,
+  includeSequences: bool,
+  retentionMaxCount: num(0, 10_000),
+  retentionMaxDays: num(0, 3650),
 });
 
 const dbRestoreJobOptions = shape({}, {
@@ -1032,6 +1286,13 @@ const dbRestoreJobOptions = shape({}, {
   dropExisting: bool,
 });
 
+const dbSchemaTableMapping = shape({
+  sourceTable: dbIdent,
+  targetTable: dbIdent,
+}, {
+  columnMappings: dbColumnMappings,
+});
+
 const dbSchemaDiffOptions = shape({}, {
   ignoreComments: bool,
   ignoreAutoIncrement: bool,
@@ -1040,6 +1301,8 @@ const dbSchemaDiffOptions = shape({}, {
   ignoreTriggers: bool,
   ignoreViews: bool,
   includeDrops: bool,
+  direction: dbSyncDirection,
+  tableMappings: arr(dbSchemaTableMapping, 2000),
 });
 
 const dbDataDiffTableSpec = shape({
@@ -1048,6 +1311,7 @@ const dbDataDiffTableSpec = shape({
   targetTable: dbOptName,
   matchKeys: arr(dbIdent, 128),
   columns: arr(dbIdent, 2048),
+  columnMappings: dbColumnMappings,
   whereClause: str(65536),
 });
 
@@ -1058,6 +1322,7 @@ const dbDataDiffOptions = shape({}, {
   compareUpdates: bool,
   compareInserts: bool,
   throttleMs: num(0, 60_000),
+  direction: dbSyncDirection,
 });
 
 const dbDataGenGenerator = oneOf(dbDataGenGenerators);
@@ -1104,12 +1369,23 @@ const dbDataGenTableRule = shape({
 
 const dbTransferJobOptions = shape({}, {
   tables: arr(dbIdent, 2000),
+  objectKinds: arr(dbObjectKind, 32),
+  views: arr(dbIdent, 2000),
+  routines: arr(dbIdent, 2000),
+  triggers: arr(dbIdent, 2000),
+  events: arr(dbIdent, 2000),
+  sequences: arr(dbIdent, 2000),
   targetDatabase: dbOptName,
   targetSchema: dbOptName,
   includeStructure: bool,
   includeData: bool,
   dropTarget: bool,
   deferIndexes: bool,
+  lockSourceTables: bool,
+  disableForeignKeyChecks: bool,
+  enableIdentityInsert: bool,
+  resetSequences: bool,
+  useBulkFastPath: bool,
   batchSize: num(1, 100_000),
   typeOverrides: stringMap(256, str(256, 1), dbNoCtrlStr(256, 1)),
   continueOnError: bool,
@@ -1122,6 +1398,8 @@ const dbSchemaSyncJobOptions = shape({}, {
   targetSchema: dbOptName,
   itemIds: arr(id, 5000),
   statements: arr(str(MAX_FRAME - 1, 1), 5000),
+  direction: dbSyncDirection,
+  itemDirections: stringMap(5000, id, dbDirectedSyncDirection),
   continueOnError: bool,
   toSqlFile: bool,
 });
@@ -1134,6 +1412,11 @@ const dbDataSyncTableOption = shape({
 }, {
   targetTable: dbOptName,
   matchKeys: arr(dbIdent, 128),
+  columnMappings: dbColumnMappings,
+  direction: dbSyncDirection,
+  selectedRowIds: arr(id, 10_000),
+  excludedRowIds: arr(id, 10_000),
+  rowDirections: stringMap(10_000, id, dbDirectedSyncDirection),
 });
 
 const dbDataSyncJobOptions = shape({
@@ -1162,7 +1445,7 @@ const dbPrivilegeScope = oneOf(dbPrivilegeScopes);
 const dbAdminChangeAction = oneOf(dbAdminChangeActions);
 const dbAdminPassword = dbNoCtrlStr(4096);
 
-const dbAdminChangeSpec = shape({
+const dbAdminChangeSpecShape = shape({
   action: dbAdminChangeAction,
   principalName: dbNonBlankStr(256),
 }, {
@@ -1187,9 +1470,20 @@ const dbAdminChangeSpec = shape({
   privileges: arr(dbNonBlankStr(128), 256),
   withGrantOption: bool,
   redisAclRules: arr(dbNonBlankStr(1024), 256),
+  sourceUser: dbNoCtrlStr(256),
+  sourceHost: dbNoCtrlStr(256),
+  copyGrants: bool,
   ifExists: bool,
   ifNotExists: bool,
 });
+
+const dbAdminChangeSpec: Rule = (value, budget) => {
+  if (!dbAdminChangeSpecShape(value, budget) || !isRecord(value)) return false;
+  if (value.action === 'clone_user' && (typeof value.sourceUser !== 'string' || value.sourceUser.trim().length === 0)) {
+    return false;
+  }
+  return true;
+};
 
 const dbSearchScope = oneOf(dbSearchScopes);
 const dbSearchMatchMode = oneOf(dbSearchMatchModes);
@@ -1218,6 +1512,7 @@ const dbJobSpecShape = shape({
   objects: arr(dbIdent, 2000),
   sourceToken: token,
   outputToken: token,
+  errorOutputToken: token,
   executionLocation: oneOf(['local', 'remote_host']),
   remoteHostId: id,
   remotePath: path,
@@ -1250,6 +1545,14 @@ const dbJobSpec: Rule = (value, budget) => {
     isRecord(value.restoreOptions) &&
     value.restoreOptions.mode !== undefined &&
     value.mode !== value.restoreOptions.mode
+  ) {
+    return false;
+  }
+  if (
+    value.errorOutputToken !== undefined &&
+    isRecord(value.importOptions) &&
+    value.importOptions.errorOutputToken !== undefined &&
+    value.errorOutputToken !== value.importOptions.errorOutputToken
   ) {
     return false;
   }
@@ -1286,6 +1589,8 @@ const dialogPrintPdfShape = shape({
 const dbModelType = oneOf(dbModelTypes);
 const dbErNotation = oneOf(dbErNotations);
 const dbErCardinality = oneOf(dbErCardinalities);
+const dbErTableShape = oneOf(dbErTableShapes);
+const dbErNoteKind = oneOf(dbErNoteKinds);
 const dbModelSyncDirection = oneOf(dbModelSyncDirections);
 const dbModelDictionaryFormat = oneOf(dbModelDictionaryFormats);
 
@@ -1324,6 +1629,7 @@ const dbErTable = shape({
   checks: arr(dbCheckConstraintDef, 256),
   color: dbColor,
   group: str(256),
+  shape: dbErTableShape,
 });
 
 const dbErRelation = shape({
@@ -1370,7 +1676,9 @@ const dbErNote = shape({
   width: floatNum(1, 100_000),
   height: floatNum(1, 100_000),
   color: dbColor,
-  kind: oneOf(['note', 'group', 'label']),
+  borderColor: dbColor,
+  collapsed: bool,
+  kind: dbErNoteKind,
 });
 
 const dbErDiagram = shape({
@@ -1433,6 +1741,23 @@ const dbModelExportDictionaryShape = shape({
   modelId: id,
   schema: dbErSchema,
   title: dbNonBlankStr(256),
+});
+
+const dbModelValidateShape = shape({}, {
+  modelId: id,
+  model: dbModelDraft,
+  targetEngine: dbEngine,
+});
+
+const dbModelConvertShape = shape({
+  targetModelType: dbModelType,
+}, {
+  modelId: id,
+  model: dbModelDraft,
+  targetEngine: dbEngine,
+  splitManyToMany: bool,
+  saveAsNew: bool,
+  newName: dbNoCtrlStr(240),
 });
 
 const dbBiSourceType = oneOf(dbBiSourceTypes);
@@ -1520,6 +1845,8 @@ const dbBiDatasourceQueryShape = shape({
   filters: arr(dbBiFilter, 128),
   aggregations: arr(dbBiAggregation, 64),
   groupBy: arr(dbIdent, 64),
+  calculatedFields: arr(dbBiField, 128),
+  pushdownGroupBy: bool,
   limit: num(1, 100_000),
   timeoutMs: num(100, 300_000),
 });
@@ -1531,7 +1858,7 @@ const dbBiChartOptionValue: Rule = (value, budget) => {
   return false;
 };
 
-const dbBiChartConfig = shape({
+const dbBiChartConfigShape = shape({
   id,
   title: dbNonBlankStr(240),
   chartType: dbBiChartType,
@@ -1540,11 +1867,17 @@ const dbBiChartConfig = shape({
   subtitle: str(512),
   xField: dbOptName,
   yFields: arr(dbIdent, 64),
+  y2Fields: arr(dbIdent, 64),
+  sizeField: dbOptName,
   seriesField: dbOptName,
   valueField: dbOptName,
   categoryField: dbOptName,
   pivotRows: arr(dbIdent, 32),
   pivotCols: arr(dbIdent, 32),
+  pivotShowSubtotals: bool,
+  pivotColorScale: bool,
+  gaugeMin: floatNum(-Number.MAX_VALUE, Number.MAX_VALUE),
+  gaugeMax: floatNum(-Number.MAX_VALUE, Number.MAX_VALUE),
   aggregations: arr(dbBiAggregation, 64),
   filters: arr(dbBiFilter, 128),
   groupBy: arr(dbIdent, 64),
@@ -1560,6 +1893,14 @@ const dbBiChartConfig = shape({
   kpiCompareField: dbOptName,
   options: stringMap(64, str(128, 1), dbBiChartOptionValue),
 });
+
+const dbBiChartConfig: Rule = (value, budget) => {
+  if (!dbBiChartConfigShape(value, budget) || !isRecord(value)) return false;
+  if (typeof value.gaugeMin === 'number' && typeof value.gaugeMax === 'number' && value.gaugeMin > value.gaugeMax) {
+    return false;
+  }
+  return true;
+};
 
 const dbBiLayoutItem = shape({
   chartId: id,
@@ -1579,6 +1920,15 @@ const dbBiDashboardLayout = shape({
   rowHeight: num(10, 1000),
 });
 
+const dbBiDashboardPage = shape({
+  id,
+  title: dbNonBlankStr(240),
+  layout: dbBiDashboardLayout,
+  charts: arr(dbBiChartConfig, 128),
+}, {
+  filters: arr(dbBiFilter, 128),
+});
+
 const dbBiDashboardDraft = shape({
   workspaceId: id,
   name: dbNonBlankStr(240),
@@ -1587,6 +1937,7 @@ const dbBiDashboardDraft = shape({
   layout: dbBiDashboardLayout,
   charts: arr(dbBiChartConfig, 128),
   filters: arr(dbBiFilter, 128),
+  pages: arr(dbBiDashboardPage, 64),
 });
 
 const dbBiReportImageDataUrl: Rule = (value, budget) =>
@@ -1800,11 +2151,6 @@ const dbWorkspaceSyncConfigSaveShape = shape({
 });
 
 const dbEsMethod = oneOf(dbEsMethods);
-const dbEsIndexName: Rule = (value, budget) =>
-  dbNonBlankStr(512)(value, budget) &&
-  typeof value === 'string' &&
-  !/[\s/\\?#]/u.test(value) &&
-  !value.includes('..');
 
 const dbEsRequestPath: Rule = (value, budget) => {
   if (!dbNonBlankStr(4096)(value, budget) || typeof value !== 'string') return false;
@@ -1813,6 +2159,123 @@ const dbEsRequestPath: Rule = (value, budget) => {
   const pathPart = queryIndex >= 0 ? value.slice(0, queryIndex) : value;
   return !pathPart.includes('..');
 };
+
+const dbDocGenerateShape = shape({
+  connectionId: id,
+  format: dbDocFormat,
+}, {
+  database: dbOptName,
+  schema: dbOptName,
+  outputToken: token,
+  title: dbNoCtrlStr(256),
+  tables: arr(dbIdent, 2000),
+  includeViews: bool,
+  includeRoutines: bool,
+  includeTriggers: bool,
+  includeIndexes: bool,
+  includeForeignKeys: bool,
+  includeSampleRows: bool,
+  sampleRowLimit: num(1, 20),
+});
+
+const dbMonitorAlertMetric = oneOf(dbMonitorAlertMetrics);
+const dbMonitorAlertOperator = oneOf(dbMonitorAlertOperators);
+const dbMonitorVariableName: Rule = (value, budget) =>
+  str(128, 1)(value, budget) &&
+  typeof value === 'string' &&
+  /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/u.test(value);
+
+const dbMonitorAlertRuleDraft = shape({
+  name: dbNonBlankStr(240),
+  metric: dbMonitorAlertMetric,
+  operator: dbMonitorAlertOperator,
+  threshold: floatNum(-Number.MAX_VALUE, Number.MAX_VALUE),
+}, {
+  id,
+  connectionId: dbNoCtrlStr(256),
+  enabled: bool,
+  cooldownSec: num(0, 86_400),
+  webhookUrl: dbWebhookUrl,
+  desktopNotify: bool,
+});
+
+const securityLockConfigureShape = shape({
+  enabled: bool,
+}, {
+  currentPassword: dbNoCtrlStr(1024),
+  newPassword: dbNoCtrlStr(1024),
+  idleTimeoutMin: num(0, 1440),
+});
+
+export const detachedTabKinds = [
+  'overview',
+  'table',
+  'query',
+  'console',
+  'redis',
+  'designer',
+  'mongo',
+  'ddl',
+  'transfer',
+  'schema_sync',
+  'data_sync',
+  'data_gen',
+  'monitor',
+  'user_admin',
+  'global_search',
+  'modeler',
+  'bi_dashboard',
+  'automation',
+  'elasticsearch',
+  'workspace_sync',
+] as const;
+const detachedTabKind = oneOf(detachedTabKinds);
+const detachedConnectionRequiredTabKinds = new Set<string>([
+  'overview',
+  'table',
+  'query',
+  'console',
+  'redis',
+  'designer',
+  'mongo',
+  'ddl',
+  'elasticsearch',
+]);
+const detachedUrlSchemeRe = /(?:[a-z][a-z0-9+.-]*:\/\/|\b(?:javascript|vbscript|data|file|about)\s*:)/iu;
+const detachedHtmlTagRe = /<[a-z!/]/iu;
+const detachedTitle: Rule = (value, budget) =>
+  dbNonBlankStr(200)(value, budget) &&
+  typeof value === 'string' &&
+  !detachedUrlSchemeRe.test(value) &&
+  !detachedHtmlTagRe.test(value);
+const detachedIdentifier = (max: number): Rule => (value, budget) =>
+  dbNoCtrlStr(max)(value, budget) &&
+  typeof value === 'string' &&
+  !/\s/u.test(value) &&
+  !/[<>]/u.test(value) &&
+  !detachedUrlSchemeRe.test(value);
+const detachedTargetText = (max: number): Rule => (value, budget) =>
+  dbNoCtrlStr(max)(value, budget) &&
+  typeof value === 'string' &&
+  !detachedUrlSchemeRe.test(value) &&
+  !detachedHtmlTagRe.test(value);
+
+const windowOpenDetachedShape = shape({
+  title: detachedTitle,
+  tabKind: detachedTabKind,
+  connectionId: detachedIdentifier(256),
+}, {
+  database: detachedTargetText(512),
+  schema: detachedTargetText(512),
+  objectName: detachedTargetText(4096),
+  objectKind: dbObjectKind,
+  sql: text,
+  redisDb: num(0, 1024),
+  collection: detachedTargetText(512),
+  modelId: detachedIdentifier(256),
+  workspaceId: detachedIdentifier(256),
+  dashboardId: detachedIdentifier(256),
+});
 
 const schemas = {
   'core.status': empty,
@@ -1846,6 +2309,13 @@ const schemas = {
   'update.cancel': empty,
   'update.install': empty,
   'notify.show': shape({ title: notifyTitle, body: notifyBody }),
+  'window.openDetached': (value, budget) =>
+    windowOpenDetachedShape(value, budget) &&
+    isRecord(value) &&
+    (!detachedConnectionRequiredTabKinds.has(value.tabKind as string) ||
+      (typeof value.connectionId === 'string' && value.connectionId.length > 0)),
+  'window.list': empty,
+  'window.focus': shape({ windowId: num(1, Number.MAX_SAFE_INTEGER) }),
   'host.list': empty,
   'host.probe': (value, budget) => {
     if (!probe(value, budget) || !isRecord(value) || (value.host === undefined) === (value.hostId === undefined)) return false;
@@ -1921,20 +2391,33 @@ const schemas = {
   'migration.preview': shape({ token }),
   'migration.apply': shape({ previewId: id }, { hostsOnly: bool, acceptUpdates: bool }),
   'migration.history': shape({}, { limit, offset }),
+  'security.lock.status': empty,
+  'security.lock.configure': (value, budget) => {
+    if (!securityLockConfigureShape(value, budget) || !isRecord(value)) return false;
+    if (typeof value.newPassword === 'string' && value.newPassword.length > 0 && value.newPassword.length < 6) {
+      return false;
+    }
+    return true;
+  },
+  'security.lock.lock': empty,
+  'security.lock.unlock': shape({ password: dbNoCtrlStr(1024, 1) }),
   'db.group.list': empty,
   'db.group.save': dbGroupDraft,
   'db.group.delete': shape({ id }),
   'db.connection.list': shape({}, { groupId: str(256), engine: dbEngine, sshHostId: id }),
   'db.connection.probe': (value, budget) =>
     dbConnectionProbeShape(value, budget) && isRecord(value) &&
-    ((value.connection === undefined) !== (value.connectionId === undefined)),
+    ((value.connection === undefined) !== (value.connectionId === undefined)) &&
+    !(value.clearProxyPassword === true && typeof value.proxyPassword === 'string' && value.proxyPassword.length > 0),
   'db.connection.save': (value, budget) =>
     dbConnectionSaveShape(value, budget) && isRecord(value) &&
-    (value.probeId !== undefined || value.connection !== undefined),
+    (value.probeId !== undefined || value.connection !== undefined) &&
+    !(value.clearProxyPassword === true && typeof value.proxyPassword === 'string' && value.proxyPassword.length > 0),
   'db.connection.delete': shape({ id }),
   'db.connection.parseUri': shape({ uri: dbNoCtrlStr(8192, 1) }, { engineHint: dbEngine }),
   'db.connection.fromHostApp': shape({ hostId: id, appId: id }, { port }),
   'db.connection.discoverHost': shape({ hostId: id }, { includeDocker: bool }),
+  'db.connection.presets': empty,
   'db.session.open': shape({ connectionId: id }, {
     databaseName: dbOptName,
     schemaName: dbOptName,
@@ -2004,6 +2487,26 @@ const schemas = {
   'db.query.explain': shape({ sessionId: id, sql: str(MAX_FRAME - 1, 1) }, {
     analyze: bool, format: oneOf(['text', 'json', 'tree']),
   }),
+  'db.query.lint': shape({ engine: dbEngine, sql: text }, {
+    database: dbOptName,
+    connectionId: id,
+  }),
+  'db.query.profile': shape({ sessionId: id, sql: str(MAX_FRAME - 1, 1) }, {
+    analyze: bool,
+  }),
+  'db.console.exec': shape({ sessionId: id, input: str(MAX_FRAME - 1, 1) }, {
+    confirmed: bool,
+  }),
+  'db.routine.execute': shape({
+    sessionId: id,
+    kind: oneOf(['function', 'procedure']),
+    name: dbNonBlankStr(1024),
+  }, {
+    database: dbOptName,
+    schema: dbOptName,
+    args: arr(dbRoutineExecuteArg, 256),
+    confirmed: bool,
+  }),
   'db.query.history.list': shape({}, {
     connectionId: id, engine: dbEngine, search: str(512), status: oneOf(['succeeded', 'failed', 'cancelled']), limit, offset,
   }),
@@ -2032,6 +2535,7 @@ const schemas = {
     schema: dbOptName,
     columns: arr(dbIdent, 1024),
     filters: arr(dbDataFilter, 128),
+    filterGroup: dbDataFilterGroup,
     whereSql: str(65536),
     sorts: arr(dbDataSort, 64),
     limit: num(1, 10_000),
@@ -2051,12 +2555,22 @@ const schemas = {
     sheet: dbNoCtrlStr(256),
     hasHeader: bool,
     maxPreviewRows: num(1, 1000),
+    fixedWidths: dbFixedWidths,
   }),
   'db.profile.list': shape({}, { kind: dbProfileKind }),
   'db.profile.save': shape({ profile: dbProfileDraft }),
   'db.profile.delete': shape({ id }),
   'db.backup.list': shape({}, { connectionId: id, database: dbOptName }),
   'db.backup.delete': shape({ id }, { deleteFile: bool }),
+  'db.backup.prune': shape({
+    connectionId: id,
+  }, {
+    databaseName: dbOptName,
+    keepCount: num(0, 10_000),
+    keepDays: num(0, 3650),
+    dryRun: bool,
+    deleteFiles: bool,
+  }),
   'db.mongo.find': shape({ sessionId: id, database: dbIdent, collection: dbIdent }, {
     filterJson: text,
     projectionJson: str(65536),
@@ -2119,6 +2633,61 @@ const schemas = {
     bucket: dbOptName,
     confirmed: bool,
   }),
+  'db.mongo.createCollection': (value, budget) => {
+    if (!dbMongoCreateCollectionShape(value, budget) || !isRecord(value)) return false;
+    if (value.kind === 'capped' && typeof value.cappedSizeBytes !== 'number') return false;
+    if (value.kind === 'timeseries' && (typeof value.timeField !== 'string' || value.timeField.trim().length === 0)) return false;
+    if (value.kind === 'view' && (typeof value.viewOn !== 'string' || value.viewOn.trim().length === 0)) return false;
+    return true;
+  },
+  'db.mongo.diff': shape({
+    sourceConnectionId: dbNonBlankStr(256),
+    sourceDatabase: dbNonBlankStr(512),
+    sourceCollection: dbNonBlankStr(512),
+    targetConnectionId: dbNonBlankStr(256),
+    targetDatabase: dbNonBlankStr(512),
+    targetCollection: dbNonBlankStr(512),
+  }, {
+    compareIndexes: bool,
+    compareValidation: bool,
+    compareDocuments: bool,
+    maxDocs: num(1, 1000),
+  }),
+  'db.mongo.transfer': shape({
+    sourceConnectionId: dbNonBlankStr(256),
+    sourceDatabase: dbNonBlankStr(512),
+    sourceCollection: dbNonBlankStr(512),
+    targetConnectionId: dbNonBlankStr(256),
+    targetDatabase: dbNonBlankStr(512),
+    targetCollection: dbNonBlankStr(512),
+  }, {
+    mode: oneOf(['insert', 'upsert']),
+    copyIndexes: bool,
+    copyValidation: bool,
+    dropTarget: bool,
+    filterJson: text,
+    confirmed: bool,
+  }),
+  'db.mongo.backup': shape({
+    sessionId: id,
+    database: dbNonBlankStr(512),
+    outputToken: token,
+  }, {
+    collections: arr(dbNonBlankStr(512), 2000),
+    includeIndexes: bool,
+    includeValidation: bool,
+    compress: bool,
+  }),
+  'db.mongo.restore': shape({
+    sessionId: id,
+    database: dbNonBlankStr(512),
+    fileToken: token,
+  }, {
+    dropExisting: bool,
+    restoreIndexes: bool,
+    restoreValidation: bool,
+    confirmed: bool,
+  }),
   'db.redis.scanKeys': shape({ sessionId: id }, {
     db: num(0, 1024), pattern: str(1024), keyType: dbRedisKeyType, cursor: str(128), count: num(1, 10_000), includeMeta: bool,
   }),
@@ -2137,6 +2706,12 @@ const schemas = {
     direction: oneOf(['left', 'right']),
     streamId: str(256, 1),
     fields: stringMap(256, str(4096, 1), str(65536)),
+    bitOffset: num(0, 4_294_967_295),
+    bitValue: value => value === 0 || value === 1,
+    members: arr(str(65536), 1024),
+    longitude: floatNum(-180, 180),
+    latitude: floatNum(-90, 90),
+    jsonPath: dbNoCtrlStr(1024),
     confirmed: bool,
   }),
   'db.redis.execCommand': shape({ sessionId: id, command: str(65536, 1) }, {
@@ -2149,6 +2724,36 @@ const schemas = {
       (Array.isArray(value.patterns) && value.patterns.length > 0)),
   'db.redis.pubsub.unsubscribe': shape({ sessionId: id }, { subscriptionId: id }),
   'db.redis.pubsub.publish': shape({ sessionId: id, channel: str(1024, 1), message: text }),
+  'db.redis.memoryAnalyze': shape({
+    sessionId: id,
+  }, {
+    db: num(0, 1024),
+    pattern: str(1024),
+    maxKeys: num(1, 5000),
+    topN: num(1, 200),
+  }),
+  'db.redis.snapshot': (value, budget) => {
+    if (!dbRedisSnapshotShape(value, budget) || !isRecord(value)) return false;
+    const hasOutput = value.outputToken !== undefined;
+    const hasFile = value.fileToken !== undefined;
+    if (value.action === 'export_resp') return hasOutput && !hasFile;
+    if (value.action === 'import_resp') return hasFile && !hasOutput;
+    return !hasOutput && !hasFile;
+  },
+  'db.redis.keySync': shape({
+    sourceConnectionId: dbNonBlankStr(256),
+    targetConnectionId: dbNonBlankStr(256),
+    action: dbRedisKeySyncAction,
+  }, {
+    sourceDb: num(0, 1024),
+    targetDb: num(0, 1024),
+    pattern: str(1024),
+    keys: arr(str(4096, 1), 1000),
+    replaceExisting: bool,
+    preserveTtl: bool,
+    maxKeys: num(1, 5000),
+    confirmed: bool,
+  }),
   'db.sqlite.remoteSync': shape({
     connectionId: id, action: oneOf(['pull', 'push', 'status']),
   }, {
@@ -2184,6 +2789,15 @@ const schemas = {
     tables: arr(dbDataDiffTableSpec, 2000),
     options: dbDataDiffOptions,
   }),
+  'db.diff.dataRows': shape({
+    planId: id,
+    table: dbIdent,
+  }, {
+    actionFilter: oneOf(['all', 'insert', 'update', 'delete']),
+    search: str(512),
+    offset,
+    limit: num(1, 200),
+  }),
   'db.diff.cancel': shape({ planId: id }),
   'db.datagen.preview': shape({
     connectionId: id,
@@ -2202,7 +2816,23 @@ const schemas = {
     confirmed: bool,
   }),
   'db.monitor.variables': shape({ connectionId: id }, { filter: dbNoCtrlStr(512) }),
+  'db.monitor.setVariable': shape({
+    connectionId: id,
+    name: dbMonitorVariableName,
+    value: dbNoCtrlStr(4096),
+  }, {
+    scope: oneOf(['global', 'session', 'system']),
+    persist: bool,
+    confirmed: bool,
+  }),
   'db.monitor.locks': shape({ connectionId: id }),
+  'db.monitor.slowQueries': shape({ connectionId: id }, {
+    limit: num(1, 500),
+    minDurationMs: num(0, Number.MAX_SAFE_INTEGER),
+  }),
+  'db.monitor.alertRule.list': shape({}, { connectionId: dbNoCtrlStr(256) }),
+  'db.monitor.alertRule.save': dbMonitorAlertRuleDraft,
+  'db.monitor.alertRule.delete': shape({ id }),
   'db.admin.listUsers': shape({ connectionId: id }),
   'db.admin.listRoles': shape({ connectionId: id }),
   'db.admin.inspectGrants': shape({
@@ -2277,6 +2907,15 @@ const schemas = {
     dbModelExportDictionaryShape(value, budget) &&
     isRecord(value) &&
     (value.modelId !== undefined || value.schema !== undefined),
+  'db.model.validate': (value, budget) =>
+    dbModelValidateShape(value, budget) &&
+    isRecord(value) &&
+    (value.modelId !== undefined || value.model !== undefined),
+  'db.model.convert': (value, budget) =>
+    dbModelConvertShape(value, budget) &&
+    isRecord(value) &&
+    (value.modelId !== undefined || value.model !== undefined) &&
+    (value.newName === undefined || value.newName === '' || (typeof value.newName === 'string' && value.newName.trim().length > 0)),
   'db.bi.workspace.list': empty,
   'db.bi.workspace.save': shape({ workspace: dbBiWorkspaceDraft }),
   'db.bi.workspace.delete': shape({ id }),
@@ -2353,6 +2992,13 @@ const schemas = {
     targetGroupId: dbNoCtrlStr(256),
     confirmed: bool,
   }),
+  'db.workspace.exportNcx': shape({
+    outputToken: token,
+  }, {
+    connectionIds: arr(id, 5000),
+    includeEncryptedPasswords: bool,
+    navicatVersion: oneOf(['12', '11']),
+  }),
   'db.workspace.syncConfig.get': empty,
   'db.workspace.syncConfig.save': (value, budget) =>
     dbWorkspaceSyncConfigSaveShape(value, budget) &&
@@ -2388,6 +3034,10 @@ const schemas = {
     confirmed: bool,
   }),
   'db.driver.catalog': empty,
+  'db.doc.generate': (value, budget) =>
+    dbDocGenerateShape(value, budget) &&
+    isRecord(value) &&
+    (value.format === 'pdf' || value.outputToken !== undefined),
 } satisfies Record<keyof Methods, Rule>;
 
 export function validate<K extends keyof Methods>(method: K, params: unknown): Methods[K][0] {

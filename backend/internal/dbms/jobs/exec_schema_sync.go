@@ -14,30 +14,61 @@ import (
 	"remoteinstaller.local/core/internal/state"
 )
 
-func (m *Manager) resolveSchemaSyncStatements(spec JobSpec) (statements []string, targetConnID, targetDB, targetSchema string, err error) {
+type schemaSyncStep struct {
+	applyTarget string // "target" | "source"
+	statement   string
+}
+
+type resolvedSchemaSyncPlan struct {
+	steps        []schemaSyncStep
+	sourceConnID string
+	sourceDB     string
+	sourceSchema string
+	targetConnID string
+	targetDB     string
+	targetSchema string
+	writesTarget bool
+	writesSource bool
+}
+
+func (m *Manager) resolveSchemaSyncPlan(spec JobSpec) (resolvedSchemaSyncPlan, error) {
 	opts := syncengine.SchemaSyncJobOptions{}
 	if spec.SchemaSyncOptions != nil {
 		opts = *spec.SchemaSyncOptions
 	}
-	targetConnID = firstNonEmptyStr(spec.TargetConnectionID, spec.SourceConnectionID)
-	targetDB = firstNonEmptyStr(opts.TargetDatabase, spec.DatabaseName)
-	targetSchema = firstNonEmptyStr(opts.TargetSchema, spec.SchemaName)
+	res := resolvedSchemaSyncPlan{
+		sourceConnID: strings.TrimSpace(spec.SourceConnectionID),
+		sourceDB:     strings.TrimSpace(spec.DatabaseName),
+		sourceSchema: strings.TrimSpace(spec.SchemaName),
+		targetConnID: firstNonEmptyStr(spec.TargetConnectionID, spec.SourceConnectionID),
+		targetDB:     firstNonEmptyStr(opts.TargetDatabase, spec.DatabaseName),
+		targetSchema: firstNonEmptyStr(opts.TargetSchema, spec.SchemaName),
+	}
 
 	planID := strings.TrimSpace(opts.PlanID)
 	if planID != "" {
 		if m.plans == nil {
 			if len(opts.Statements) == 0 {
-				return nil, "", "", "", rpc.Error("INTERNAL", "结构比对计划缓存未就绪")
+				return resolvedSchemaSyncPlan{}, rpc.Error("INTERNAL", "结构比对计划缓存未就绪")
 			}
 		} else if cached, ok := m.plans.Get(planID); ok && cached.SchemaResult != nil {
-			if targetConnID == "" {
-				targetConnID = cached.TargetConnectionID
+			if res.sourceConnID == "" {
+				res.sourceConnID = cached.SourceConnectionID
 			}
-			if targetDB == "" {
-				targetDB = cached.TargetDatabase
+			if res.sourceDB == "" {
+				res.sourceDB = cached.SourceDatabase
 			}
-			if targetSchema == "" {
-				targetSchema = cached.TargetSchema
+			if res.sourceSchema == "" {
+				res.sourceSchema = cached.SourceSchema
+			}
+			if spec.TargetConnectionID == "" && cached.TargetConnectionID != "" {
+				res.targetConnID = cached.TargetConnectionID
+			}
+			if res.targetDB == "" {
+				res.targetDB = cached.TargetDatabase
+			}
+			if res.targetSchema == "" {
+				res.targetSchema = cached.TargetSchema
 			}
 
 			selectedSet := make(map[string]bool, len(opts.ItemIDs))
@@ -51,31 +82,86 @@ func (m *Manager) resolveSchemaSyncStatements(spec JobSpec) (statements []string
 						continue
 					}
 				} else if !item.SelectedByDefault {
-					// Never silently execute destructive items unless caller explicitly included their itemIds.
+					// Never silently execute destructive or non-default items unless caller explicitly included itemIds.
 					continue
 				}
-				for _, st := range item.Statements {
+
+				chosen := item
+				applySide := strings.ToLower(strings.TrimSpace(chosen.ApplyTarget))
+				if applySide == "" {
+					if strings.EqualFold(chosen.Direction, "target_to_source") {
+						applySide = "source"
+					} else {
+						applySide = "target"
+					}
+				}
+
+				// Honor per-item direction override via itemDirections[item.ID].
+				if overrideDir, hasOverride := opts.ItemDirections[item.ID]; hasOverride {
+					overrideDir = strings.ToLower(strings.TrimSpace(overrideDir))
+					itemDir := strings.ToLower(strings.TrimSpace(item.Direction))
+					if itemDir == "" {
+						if applySide == "source" {
+							itemDir = "target_to_source"
+						} else {
+							itemDir = "source_to_target"
+						}
+					}
+					if overrideDir != "" && overrideDir != itemDir {
+						if cached.ReverseSchemaItems != nil {
+							if rev, ok := cached.ReverseSchemaItems[item.ID]; ok && len(rev.Statements) > 0 {
+								chosen = rev
+								if overrideDir == "target_to_source" {
+									applySide = "source"
+								} else {
+									applySide = "target"
+								}
+							}
+						}
+					}
+				} else if opts.Direction == "target_to_source" && applySide == "target" && cached.ReverseSchemaItems != nil {
+					if rev, ok := cached.ReverseSchemaItems[item.ID]; ok && len(rev.Statements) > 0 {
+						chosen = rev
+						applySide = "source"
+					}
+				}
+
+				for _, st := range chosen.Statements {
 					if t := strings.TrimSpace(st); t != "" {
-						statements = append(statements, t)
+						res.steps = append(res.steps, schemaSyncStep{applyTarget: applySide, statement: t})
+						if applySide == "source" {
+							res.writesSource = true
+						} else {
+							res.writesTarget = true
+						}
 					}
 				}
 			}
-			return statements, targetConnID, targetDB, targetSchema, nil
+			return res, nil
 		} else if len(opts.Statements) == 0 {
-			return nil, "", "", "", rpc.Error("DB_NOT_FOUND", "指定的结构比对计划不存在或已过期，请重新执行结构比对")
+			return resolvedSchemaSyncPlan{}, rpc.Error("DB_NOT_FOUND", "指定的结构比对计划不存在或已过期，请重新执行结构比对")
 		}
 	}
 
 	if len(opts.Statements) > 0 {
+		applySide := "target"
+		if strings.EqualFold(strings.TrimSpace(opts.Direction), "target_to_source") {
+			applySide = "source"
+		}
 		for _, s := range opts.Statements {
 			if t := strings.TrimSpace(s); t != "" {
-				statements = append(statements, t)
+				res.steps = append(res.steps, schemaSyncStep{applyTarget: applySide, statement: t})
+				if applySide == "source" {
+					res.writesSource = true
+				} else {
+					res.writesTarget = true
+				}
 			}
 		}
-		return statements, targetConnID, targetDB, targetSchema, nil
+		return res, nil
 	}
 
-	return nil, "", "", "", rpc.Error("BAD_PARAMS", "结构同步任务需要提供有效的 planId 或 statements")
+	return resolvedSchemaSyncPlan{}, rpc.Error("BAD_PARAMS", "结构同步任务需要提供有效的 planId 或 statements")
 }
 
 func (m *Manager) executeSchemaSync(ctx context.Context, rj *runningJob, job state.DbJob, spec JobSpec) (map[string]any, int, error) {
@@ -89,30 +175,35 @@ func (m *Manager) executeSchemaSync(ctx context.Context, rj *runningJob, job sta
 	}
 	continueOnError := spec.ContinueOnError || opts.ContinueOnError
 
-	stmts, targetConnID, targetDB, targetSchema, err := m.resolveSchemaSyncStatements(spec)
+	plan, err := m.resolveSchemaSyncPlan(spec)
 	if err != nil {
 		return nil, 0, err
 	}
-	if len(stmts) == 0 {
+	if len(plan.steps) == 0 {
 		return map[string]any{"executed": 0, "succeeded": 0, "failed": 0, "toSqlFile": opts.ToSQLFile}, 0, nil
 	}
 
-	// Export mode: write synchronization SQL script atomically without touching target DB.
+	// Export mode: write synchronization SQL script atomically without touching any DB.
 	if opts.ToSQLFile {
 		w, err := newSQLFileWriter(spec.OutputToken, "RelayDock Schema Synchronization Script")
 		if err != nil {
 			return nil, 0, err
 		}
 		defer w.Abort()
-		for _, st := range stmts {
-			if err := w.WriteStatement(st); err != nil {
+		lastSide := ""
+		for _, step := range plan.steps {
+			if plan.writesSource && plan.writesTarget && step.applyTarget != lastSide {
+				lastSide = step.applyTarget
+				_, _ = w.buf.WriteString(fmt.Sprintf("\n-- [applyTarget: %s]\n", step.applyTarget))
+			}
+			if err := w.WriteStatement(step.statement); err != nil {
 				return nil, 0, err
 			}
 		}
 		if err := w.Commit(); err != nil {
 			return nil, 0, err
 		}
-		m.appendLog(job.ID, "info", fmt.Sprintf("已导出 %d 条结构同步 DDL 到 %s", len(stmts), filepath.Base(spec.OutputToken)))
+		m.appendLog(job.ID, "info", fmt.Sprintf("已导出 %d 条结构同步 DDL 到 %s", len(plan.steps), filepath.Base(spec.OutputToken)))
 		return map[string]any{
 			"toSqlFile":         true,
 			"outputFile":        filepath.Base(spec.OutputToken),
@@ -121,57 +212,98 @@ func (m *Manager) executeSchemaSync(ctx context.Context, rj *runningJob, job sta
 		}, 0, nil
 	}
 
-	cfg, err := m.resolve(ctx, targetConnID, targetDB, targetSchema, false)
-	if err != nil {
-		return nil, 0, err
-	}
-	if cfg.ReadOnly {
-		if cfg.Dialer != nil {
-			cfg.Dialer.Close()
+	openWriteSide := func(connID, dbName, schemaName, sideLabel string) (driver.PinnedConn, error) {
+		if strings.TrimSpace(connID) == "" {
+			return nil, rpc.Error("BAD_PARAMS", fmt.Sprintf("结构同步写入%s需要指定数据库连接", sideLabel))
 		}
-		return nil, 0, rpc.Error("DB_READ_ONLY", "目标数据库连接处于只读模式，禁止执行结构同步")
-	}
-	drv, err := driver.Get(cfg.Engine)
-	if err != nil {
-		if cfg.Dialer != nil {
-			cfg.Dialer.Close()
+		cfg, cErr := m.resolve(ctx, connID, dbName, schemaName, false)
+		if cErr != nil {
+			return nil, cErr
 		}
-		return nil, 0, err
-	}
-	conn, err := drv.OpenPinned(ctx, cfg)
-	if err != nil {
-		if cfg.Dialer != nil {
-			cfg.Dialer.Close()
+		if cfg.ReadOnly {
+			if cfg.Dialer != nil {
+				cfg.Dialer.Close()
+			}
+			return nil, rpc.Error("DB_READ_ONLY", fmt.Sprintf("%s数据库连接处于只读模式，禁止执行结构同步", sideLabel))
 		}
-		return nil, 0, err
+		drv, dErr := driver.Get(cfg.Engine)
+		if dErr != nil {
+			if cfg.Dialer != nil {
+				cfg.Dialer.Close()
+			}
+			return nil, dErr
+		}
+		opened, oErr := drv.OpenPinned(ctx, cfg)
+		if oErr != nil {
+			if cfg.Dialer != nil {
+				cfg.Dialer.Close()
+			}
+			return nil, oErr
+		}
+		return opened, nil
 	}
-	defer conn.Close()
-	rj.setConn(conn)
-	defer rj.setConn(nil)
 
-	if _, ok := m.transition(job.ID, state.DbJobStateRunning, "running", fmt.Sprintf("正在按序执行 %d 条结构同步 DDL...", len(stmts)), 15); !ok {
+	var tgtConn, srcConn driver.PinnedConn
+	if plan.writesTarget {
+		tgtConn, err = openWriteSide(plan.targetConnID, plan.targetDB, plan.targetSchema, "目标")
+		if err != nil {
+			return nil, 0, err
+		}
+		defer tgtConn.Close()
+		rj.setConn(tgtConn)
+		defer rj.setConn(nil)
+	}
+	if plan.writesSource {
+		srcConn, err = openWriteSide(plan.sourceConnID, plan.sourceDB, plan.sourceSchema, "源")
+		if err != nil {
+			return nil, 0, err
+		}
+		defer srcConn.Close()
+		if tgtConn == nil {
+			rj.setConn(srcConn)
+			defer rj.setConn(nil)
+		}
+	}
+
+	if _, ok := m.transition(job.ID, state.DbJobStateRunning, "running", fmt.Sprintf("正在按序执行 %d 条结构同步 DDL...", len(plan.steps)), 15); !ok {
 		return nil, 0, errors.New("无法更新任务状态")
 	}
 
-	fkDisabled := false
+	fkDisabled := map[driver.PinnedConn]bool{}
 	defer func() {
-		if fkDisabled && conn.Engine() == "sqlite" {
-			_, _, _ = conn.Exec(context.Background(), "PRAGMA foreign_keys = ON")
+		for c, disabled := range fkDisabled {
+			if disabled && c != nil && c.Engine() == "sqlite" {
+				_, _, _ = c.Exec(context.Background(), "PRAGMA foreign_keys = ON")
+			}
 		}
-		if conn.InTransaction() {
-			_ = conn.TxRollback(context.Background(), "")
+		if tgtConn != nil && tgtConn.InTransaction() {
+			_ = tgtConn.TxRollback(context.Background(), "")
+		}
+		if srcConn != nil && srcConn.InTransaction() {
+			_ = srcConn.TxRollback(context.Background(), "")
 		}
 	}()
 
-	var executed, succeeded, failed int
-	for i, st := range stmts {
+	var executed, succeeded, failed, targetExec, sourceExec int
+	for i, step := range plan.steps {
 		if err := ctx.Err(); err != nil {
 			return map[string]any{"executed": executed, "succeeded": succeeded, "failed": failed}, failed, err
 		}
+		conn := tgtConn
+		if step.applyTarget == "source" {
+			conn = srcConn
+		}
+		if conn == nil {
+			return map[string]any{"executed": executed, "succeeded": succeeded, "failed": failed}, failed, rpc.Error("INTERNAL", "结构同步目标连接未初始化")
+		}
 		executed++
-		up := strings.ToUpper(strings.TrimSpace(st))
+		if step.applyTarget == "source" {
+			sourceExec++
+		} else {
+			targetExec++
+		}
+		up := strings.ToUpper(strings.TrimSpace(step.statement))
 
-		// Handle explicit transaction & PRAGMA control lines emitted by SQLite temp-table rebuild safely.
 		var execErr error
 		switch {
 		case up == "BEGIN" || up == "BEGIN TRANSACTION":
@@ -188,17 +320,17 @@ func (m *Manager) executeSchemaSync(ctx context.Context, rj *runningJob, job sta
 			}
 		default:
 			if conn.Engine() == "sqlite" && strings.Contains(up, "FOREIGN_KEYS") && strings.Contains(up, "OFF") {
-				fkDisabled = true
+				fkDisabled[conn] = true
 			}
-			_, _, execErr = conn.Exec(ctx, st)
+			_, _, execErr = conn.Exec(ctx, step.statement)
 			if conn.Engine() == "sqlite" && strings.Contains(up, "FOREIGN_KEYS") && strings.Contains(up, "ON") && execErr == nil {
-				fkDisabled = false
+				fkDisabled[conn] = false
 			}
 		}
 
 		if execErr != nil {
 			failed++
-			msg := fmt.Sprintf("第 %d/%d 条 DDL 执行失败：%s", i+1, len(stmts), sqlutil.RedactSQL(execErr.Error()))
+			msg := fmt.Sprintf("第 %d/%d 条 DDL（%s）执行失败：%s", i+1, len(plan.steps), step.applyTarget, sqlutil.RedactSQL(execErr.Error()))
 			m.appendLog(job.ID, "error", msg)
 			if !continueOnError {
 				if conn.InTransaction() {
@@ -210,19 +342,21 @@ func (m *Manager) executeSchemaSync(ctx context.Context, rj *runningJob, job sta
 			succeeded++
 		}
 
-		pct := 15.0 + 80.0*float64(i+1)/float64(len(stmts))
-		if updated, ok := m.transition(job.ID, state.DbJobStateRunning, "running", fmt.Sprintf("已完成 %d/%d 条结构同步 DDL", i+1, len(stmts)), pct); ok {
+		pct := 15.0 + 80.0*float64(i+1)/float64(len(plan.steps))
+		if updated, ok := m.transition(job.ID, state.DbJobStateRunning, "running", fmt.Sprintf("已完成 %d/%d 条结构同步 DDL", i+1, len(plan.steps)), pct); ok {
 			ex := int64(executed)
-			tot := int64(len(stmts))
+			tot := int64(len(plan.steps))
 			m.emitProgress(updated, &ex, &tot, nil, nil)
 		}
 	}
 
-	m.appendLog(job.ID, "info", fmt.Sprintf("结构同步完成：共 %d 条，成功 %d 条，失败 %d 条", executed, succeeded, failed))
+	m.appendLog(job.ID, "info", fmt.Sprintf("结构同步完成：共 %d 条（目标 %d / 源 %d），成功 %d 条，失败 %d 条", executed, targetExec, sourceExec, succeeded, failed))
 	return map[string]any{
-		"executed":  executed,
-		"succeeded": succeeded,
-		"failed":    failed,
-		"toSqlFile": false,
+		"executed":       executed,
+		"succeeded":      succeeded,
+		"failed":         failed,
+		"targetExecuted": targetExec,
+		"sourceExecuted": sourceExec,
+		"toSqlFile":      false,
 	}, failed, nil
 }

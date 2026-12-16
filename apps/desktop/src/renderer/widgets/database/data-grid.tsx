@@ -1,45 +1,61 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { MouseEvent as ReactMouseEvent } from 'react';
+import type {
+  ClipboardEvent as ReactClipboardEvent,
+  MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
-  ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Check, Code2, Copy, Download, Eye,
-  FileCode2, FileText, Filter, KeyRound, Link2, Lock, Plus, RefreshCw, Replace,
-  RotateCcw, Save, Search, Table2, Trash2, Undo2, Upload, X,
+  ArrowLeft, ArrowRight, ClipboardPaste, Code2, Columns3, Copy, CopyPlus,
+  ExternalLink, Eye, FileCode2, FileText, Filter, KeyRound, Link2, Lock, Pin,
+  PinOff, Plus, Redo2, RefreshCw, Replace, RotateCcw, Save, Search, Table2,
+  Trash2, Undo2, X,
 } from 'lucide-react';
 import { createColumnHelper, tableFeatures, useTable } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type {
   Bridge,
   DbCellValue,
+  DbColumnDef,
   DbConnection,
   DbDataBrowseResult,
   DbDataChange,
   DbDataFilter,
+  DbDataFilterGroup,
   DbDataSort,
   DbFilterOperator,
   DbForeignKeyDef,
   DbLookupFkResult,
-  DbQueryColumn,
   DbSessionSummary,
   DbTableInspect,
 } from '@relaydock/protocol';
 import { bytesLabel, faultText } from '../../core';
-import { writeClipboardText } from '../../lib/clipboard';
+import { readClipboardText, writeClipboardText } from '../../lib/clipboard';
 import { Badge, Modal, Notice, Spinner } from '../../ui';
 import {
-  buildSafeImageDataUrl,
+  CellViewerDrawer,
+  ColumnVisibilityPopover,
+  FILTER_OPERATORS,
+  InlineCellEditor,
+  NestedFilterBuilder,
+  countFilterGroupConditions,
+  filterGroupToFlatFilters,
+  flatFiltersToFilterGroup,
+  formatFilterGroupSummary,
+  normalizeFilterGroupForRpc,
+  normalizeFiltersForRpc,
+  parseTsvMatrix,
+} from './data-grid-editors';
+import {
   cellDisplaySummary,
   cellToPlainText,
   computeColumnStats,
   isLobRef,
-  lobPreviewByteLength,
-  sanitizeDefaultFileName,
   serializeRowsToCsv,
   serializeRowsToInsertSql,
   serializeRowsToJson,
   serializeRowsToTsv,
   serializeRowsToUpdateSql,
   serializeValuesToWhereIn,
-  toHexDump,
 } from './utils';
 
 interface GridRowRecord {
@@ -49,60 +65,74 @@ interface GridRowRecord {
   cells: DbCellValue[];
 }
 
+interface GridMutationState {
+  edits: Record<number, Record<number, DbCellValue>>;
+  newRows: Array<{ key: string; cells: DbCellValue[] }>;
+  deletedRows: Set<number>;
+  pendingBlobs: Record<string, Record<number, { token: string; name: string }>>;
+  pendingHex: Record<string, Record<number, string>>;
+  defaultCells: Record<string, Set<number>>;
+}
+
+interface UndoEntry {
+  label: string;
+  state: GridMutationState;
+}
+
+const MAX_UNDO_STEPS = 50;
+const MIN_COL_WIDTH = 64;
+const MAX_COL_WIDTH = 640;
+const DEFAULT_COL_WIDTH = 140;
+const ROW_GUTTER_WIDTH = 64;
+
 const gridFeatures = tableFeatures({});
 const columnHelper = createColumnHelper<typeof gridFeatures, GridRowRecord>();
 
-const FILTER_OPERATORS: ReadonlyArray<{ value: DbFilterOperator; label: string; needsValue: boolean }> = [
-  { value: 'eq', label: '=', needsValue: true },
-  { value: 'neq', label: '!=', needsValue: true },
-  { value: 'gt', label: '>', needsValue: true },
-  { value: 'gte', label: '>=', needsValue: true },
-  { value: 'lt', label: '<', needsValue: true },
-  { value: 'lte', label: '<=', needsValue: true },
-  { value: 'like', label: 'LIKE', needsValue: true },
-  { value: 'not_like', label: 'NOT LIKE', needsValue: true },
-  { value: 'in', label: 'IN', needsValue: true },
-  { value: 'not_in', label: 'NOT IN', needsValue: true },
-  { value: 'is_null', label: 'IS NULL', needsValue: false },
-  { value: 'is_not_null', label: 'IS NOT NULL', needsValue: false },
-];
+function createEmptyMutationState(): GridMutationState {
+  return {
+    edits: {},
+    newRows: [],
+    deletedRows: new Set<number>(),
+    pendingBlobs: {},
+    pendingHex: {},
+    defaultCells: {},
+  };
+}
 
-function normalizeFiltersForRpc(filters: DbDataFilter[]): DbDataFilter[] {
-  const out: DbDataFilter[] = [];
-  for (const flt of filters) {
-    if (flt.operator === 'is_null' || flt.operator === 'is_not_null') {
-      out.push({
-        column: flt.column,
-        operator: flt.operator,
-        ...(flt.logic ? { logic: flt.logic } : {}),
-      });
-      continue;
-    }
-    if (flt.operator === 'in' || flt.operator === 'not_in') {
-      const parts = Array.isArray(flt.values) && flt.values.length > 0
-        ? flt.values
-        : String(flt.value ?? '')
-            .split(/[,，]/)
-            .map((item) => item.trim())
-            .filter(Boolean);
-      if (parts.length > 0) {
-        out.push({
-          column: flt.column,
-          operator: flt.operator,
-          values: parts,
-          ...(flt.logic ? { logic: flt.logic } : {}),
-        });
-      }
-      continue;
-    }
-    out.push({
-      column: flt.column,
-      operator: flt.operator,
-      ...(flt.value !== undefined ? { value: flt.value } : {}),
-      ...(flt.logic ? { logic: flt.logic } : {}),
-    });
+function cloneMutationState(src: GridMutationState): GridMutationState {
+  const edits: Record<number, Record<number, DbCellValue>> = {};
+  for (const [k, rowMap] of Object.entries(src.edits)) {
+    edits[Number(k)] = { ...rowMap };
   }
-  return out;
+  const newRows = src.newRows.map((nr) => ({ key: nr.key, cells: [...nr.cells] }));
+  const deletedRows = new Set<number>(src.deletedRows);
+  const pendingBlobs: Record<string, Record<number, { token: string; name: string }>> = {};
+  for (const [rk, map] of Object.entries(src.pendingBlobs)) {
+    pendingBlobs[rk] = { ...map };
+  }
+  const pendingHex: Record<string, Record<number, string>> = {};
+  for (const [rk, map] of Object.entries(src.pendingHex)) {
+    pendingHex[rk] = { ...map };
+  }
+  const defaultCells: Record<string, Set<number>> = {};
+  for (const [rk, set] of Object.entries(src.defaultCells)) {
+    defaultCells[rk] = new Set<number>(set);
+  }
+  return { edits, newRows, deletedRows, pendingBlobs, pendingHex, defaultCells };
+}
+
+function stripSqlDefaultQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if ((trimmed.startsWith('\'') && trimmed.endsWith('\'')) || (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+    return trimmed.slice(1, -1).replace(/''/g, '\'');
+  }
+  return trimmed;
+}
+
+function isEditableElementFocused(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
 function FkLookupModal({
@@ -219,246 +249,6 @@ function FkLookupModal({
   );
 }
 
-interface CellViewerProps {
-  api: Bridge;
-  column: DbQueryColumn;
-  value: DbCellValue;
-  editable: boolean;
-  pendingBlobName?: string;
-  onUpdate: (next: DbCellValue) => void;
-  onStageBlob: (blob?: { token: string; name: string }) => void;
-  onClose: () => void;
-}
-
-function CellViewerDrawer({
-  api,
-  column,
-  value,
-  editable,
-  pendingBlobName,
-  onUpdate,
-  onStageBlob,
-  onClose,
-}: CellViewerProps) {
-  const [mode, setMode] = useState<'text' | 'json' | 'hex' | 'image'>('text');
-  const [lobChunks, setLobChunks] = useState<string>('');
-  const [lobOffset, setLobOffset] = useState(0);
-  const [lobHasMore, setLobHasMore] = useState(false);
-  const [lobEncoding, setLobEncoding] = useState<'utf8' | 'hex' | 'base64'>('utf8');
-  const [lobMime, setLobMime] = useState<string>();
-  const [loading, setLoading] = useState(false);
-  const [feedback, setFeedback] = useState('');
-  const [error, setError] = useState('');
-  const [draftText, setDraftText] = useState(() => (value === null ? '' : cellToPlainText(value)));
-
-  const lob = isLobRef(value) ? value : undefined;
-
-  useEffect(() => {
-    setDraftText(value === null ? '' : cellToPlainText(value));
-    setLobChunks(lob ? lob.preview : '');
-    setLobOffset(lob ? lobPreviewByteLength(lob.preview, lob.previewEncoding) : 0);
-    setLobHasMore(Boolean(lob?.truncated));
-    setLobEncoding(lob?.previewEncoding ?? 'utf8');
-    setLobMime(lob?.mimeHint);
-    setError('');
-    setFeedback('');
-  }, [value, lob]);
-
-  async function loadMoreLob(encoding: 'utf8' | 'hex' | 'base64' = mode === 'image' ? 'base64' : mode === 'hex' ? 'hex' : 'utf8') {
-    if (!lob || loading) return;
-    setLoading(true);
-    setError('');
-    try {
-      const nextOffset = encoding !== lobEncoding ? 0 : lobOffset;
-      const res = await api.call('db.query.readCell', {
-        cellId: lob.cellId,
-        offset: nextOffset,
-        length: 64 * 1024,
-        encoding,
-      });
-      setLobEncoding(res.encoding);
-      setLobMime(res.mimeHint ?? lobMime);
-      setLobChunks((prev) => (nextOffset === 0 ? (res.data ?? '') : prev + (res.data ?? '')));
-      setLobOffset(res.offset + res.length);
-      setLobHasMore(res.hasMore);
-    } catch (cause) {
-      setError(faultText(cause));
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function exportLobToFile() {
-    if (!lob || loading) return;
-    setLoading(true);
-    setError('');
-    try {
-      const picked = await api.call('dialog.pick', {
-        purpose: 'dbBlobExport',
-        defaultName: sanitizeDefaultFileName(column.name, '.bin', 'cell'),
-      });
-      if (!picked) return;
-      const res = await api.call('db.query.readCell', {
-        cellId: lob.cellId,
-        exportToken: picked.token,
-      });
-      if (res.exported) {
-        setFeedback(`已导出单元格大对象至 ${picked.name}（${bytesLabel(res.totalBytes)}）。`);
-      }
-    } catch (cause) {
-      setError(faultText(cause));
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function uploadBlobFromFile() {
-    if (!editable || loading) return;
-    setLoading(true);
-    setError('');
-    try {
-      const picked = await api.call('dialog.pick', { purpose: 'dbBlobImport' });
-      if (!picked) return;
-      onStageBlob({ token: picked.token, name: picked.name });
-      setFeedback(`已暂存本地文件「${picked.name}」作为 BLOB 待写入，请点击工具栏「提交更改」落库。`);
-    } catch (cause) {
-      setError(faultText(cause));
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  const rawText = lob ? lobChunks : value === null ? '' : cellToPlainText(value);
-  const prettyJson = useMemo(() => {
-    if (mode !== 'json') return '';
-    try {
-      return JSON.stringify(JSON.parse(rawText), null, 2);
-    } catch {
-      return rawText || '(非有效 JSON)';
-    }
-  }, [mode, rawText]);
-
-  const safeImageUrl = useMemo(() => {
-    if (mode !== 'image') return undefined;
-    if (lob && lobEncoding === 'base64') {
-      return buildSafeImageDataUrl(lobMime ?? lob.mimeHint, lobChunks);
-    }
-    if (typeof value === 'string' && value.startsWith('data:image/')) {
-      const match = /^data:(image\/(?:png|jpeg|jpg|gif|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(value);
-      if (match) return buildSafeImageDataUrl(match[1], match[2]);
-    }
-    return undefined;
-  }, [lob, lobChunks, lobEncoding, lobMime, mode, value]);
-
-  return (
-    <aside className="db-cell-drawer" aria-label="单元格查看器">
-      <header className="db-cell-drawer-head">
-        <div>
-          <strong>{column.name}</strong>
-          <small>{column.dbType}{lob ? ` · ${bytesLabel(lob.totalBytes)}` : ''}</small>
-        </div>
-        <button type="button" className="rd-icon" aria-label="关闭单元格查看器" onClick={onClose}>
-          <X size={15} aria-hidden="true" />
-        </button>
-      </header>
-      <div className="db-cell-drawer-tabs" role="tablist" aria-label="单元格显示模式">
-        {([
-          ['text', '文本'],
-          ['json', 'JSON'],
-          ['hex', 'Hex'],
-          ['image', '图片'],
-        ] as const).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            aria-selected={mode === id}
-            className={`db-seg-btn${mode === id ? ' is-active' : ''}`}
-            onClick={() => setMode(id)}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-      <div className="db-cell-drawer-body">
-        {error && <Notice tone="error">{error}</Notice>}
-        {feedback && <Notice tone="good">{feedback}</Notice>}
-        {pendingBlobName && (
-          <Notice tone="info">
-            <div className="db-toolbar-group">
-              <span>待写入 BLOB 文件：<code>{pendingBlobName}</code></span>
-              <button type="button" className="db-tb-btn" onClick={() => onStageBlob(undefined)}>取消暂存</button>
-            </div>
-          </Notice>
-        )}
-        {value === null && !pendingBlobName && <p className="db-null-banner">当前值为 <code>NULL</code></p>}
-
-        {mode === 'text' && (
-          <textarea
-            className="db-cell-textarea"
-            aria-label="单元格文本内容"
-            value={editable && !lob ? draftText : rawText}
-            readOnly={!editable || Boolean(lob)}
-            onChange={(e) => setDraftText(e.currentTarget.value)}
-          />
-        )}
-
-        {mode === 'json' && (
-          <pre className="db-cell-pre">{prettyJson}</pre>
-        )}
-
-        {mode === 'hex' && (
-          <pre className="db-cell-pre">{toHexDump(rawText, lobEncoding === 'hex')}</pre>
-        )}
-
-        {mode === 'image' && (
-          <div className="db-cell-image-box">
-            {safeImageUrl ? (
-              <img src={safeImageUrl} alt={`单元格 ${column.name} 图片预览`} />
-            ) : (
-              <div className="db-cell-image-empty">
-                <p>仅支持受限大小的 PNG / JPEG / GIF / WebP 图像 <code>data:</code> 预览（严格禁用 <code>blob:</code> URL）。</p>
-                {lob && (
-                  <button type="button" className="rd-button" disabled={loading} onClick={() => void loadMoreLob('base64')}>
-                    {loading ? <Spinner /> : <Eye size={14} aria-hidden="true" />}以 Base64 读取图像分片
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-      <footer className="db-cell-drawer-foot">
-        {lob && (
-          <>
-            {lobHasMore && (
-              <button type="button" className="rd-button" disabled={loading} onClick={() => void loadMoreLob()}>
-                {loading && <Spinner />}加载更多分片
-              </button>
-            )}
-            <button type="button" className="rd-button" disabled={loading} onClick={() => void exportLobToFile()}>
-              <Download size={14} aria-hidden="true" />导出到文件
-            </button>
-          </>
-        )}
-        {editable && (
-          <button type="button" className="rd-button" disabled={loading} onClick={() => void uploadBlobFromFile()}>
-            <Upload size={14} aria-hidden="true" />上传文件写入 BLOB
-          </button>
-        )}
-        {editable && !lob && (
-          <>
-            <button type="button" className="rd-button" onClick={() => onUpdate(null)}>设为 NULL</button>
-            <button type="button" className="rd-button primary" onClick={() => onUpdate(draftText)}>
-              <Check size={14} aria-hidden="true" />应用到单元格
-            </button>
-          </>
-        )}
-      </footer>
-    </aside>
-  );
-}
-
 export interface DbDataGridProps {
   api: Bridge;
   connection: DbConnection;
@@ -472,6 +262,7 @@ export interface DbDataGridProps {
   onEnsureSession: () => Promise<DbSessionSummary>;
   onSessionChange: (session: DbSessionSummary) => void;
   onViewDdl?: () => void;
+  onNavigateToFkTarget?: (target: { table: string; column: string; value: DbCellValue; schema?: string }) => void;
   onLog?: (level: 'info' | 'warn' | 'error' | 'success', source: string, text: string) => void;
 }
 
@@ -495,6 +286,7 @@ export function DbDataGrid({
   onEnsureSession,
   onSessionChange,
   onViewDdl,
+  onNavigateToFkTarget,
   onLog,
 }: DbDataGridProps) {
   const [data, setData] = useState<DbDataBrowseResult>();
@@ -506,17 +298,47 @@ export function DbDataGrid({
   const [offset, setOffset] = useState(0);
   const [sorts, setSorts] = useState<DbDataSort[]>([]);
   const [filterBarOpen, setFilterBarOpen] = useState(() => Boolean(initialFilters && initialFilters.length > 0));
+  const [filterMode, setFilterMode] = useState<'simple' | 'group'>('simple');
   const [draftFilters, setDraftFilters] = useState<DbDataFilter[]>(() => (initialFilters ? [...initialFilters] : []));
   const [appliedFilters, setAppliedFilters] = useState<DbDataFilter[]>(() => (initialFilters ? [...initialFilters] : []));
+  const [draftFilterGroup, setDraftFilterGroup] = useState<DbDataFilterGroup>({ logic: 'AND', conditions: [] });
+  const [appliedFilterGroup, setAppliedFilterGroup] = useState<DbDataFilterGroup | undefined>(undefined);
   const [viewMode, setViewMode] = useState<'grid' | 'form' | 'json' | 'raw'>('grid');
 
-  // Local edit staging
+  // Column spreadsheet layout state
+  const [columnOrder, setColumnOrder] = useState<number[]>([]);
+  const [hiddenColumns, setHiddenColumns] = useState<Set<string>>(() => new Set());
+  const [pinnedColumns, setPinnedColumns] = useState<string[]>([]);
+  const [columnWidths, setColumnWidths] = useState<Record<string, number>>({});
+  const [colPickerOpen, setColPickerOpen] = useState(false);
+  const [dragColIndex, setDragColIndex] = useState<number>();
+  const [dragOverColIndex, setDragOverColIndex] = useState<number>();
+  const [secondarySortCol, setSecondarySortCol] = useState<string>('');
+
+  // Local edit staging + universal Undo/Redo (up to 50 steps)
   const [edits, setEdits] = useState<Record<number, Record<number, DbCellValue>>>({});
   const [newRows, setNewRows] = useState<Array<{ key: string; cells: DbCellValue[] }>>([]);
-  const [deletedRows, setDeletedRows] = useState<Set<number>>(new Set());
+  const [deletedRows, setDeletedRows] = useState<Set<number>>(() => new Set());
   const [pendingBlobs, setPendingBlobs] = useState<Record<string, Record<number, { token: string; name: string }>>>({});
+  const [pendingHex, setPendingHex] = useState<Record<string, Record<number, string>>>({});
+  const [defaultCells, setDefaultCells] = useState<Record<string, Set<number>>>({});
+  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
+  const [redoStack, setRedoStack] = useState<UndoEntry[]>([]);
+
+  const mutationRef = useRef<GridMutationState>(createEmptyMutationState());
+  const undoStackRef = useRef<UndoEntry[]>([]);
+  const redoStackRef = useRef<UndoEntry[]>([]);
+
+  // Selection & row checkboxes
   const [selectedRowKey, setSelectedRowKey] = useState<string>();
   const [selectedColIndex, setSelectedColIndex] = useState<number>(0);
+  const [selectionAnchor, setSelectionAnchor] = useState<{ row: number; col: number }>();
+  const [selectionFocus, setSelectionFocus] = useState<{ row: number; col: number }>();
+  const [checkedRowKeys, setCheckedRowKeys] = useState<Set<string>>(() => new Set());
+  const [batchFillValue, setBatchFillValue] = useState('');
+  const isSelectingRectRef = useRef(false);
+
+  // Active overlays / inline editor
   const [editingCell, setEditingCell] = useState<{ rowKey: string; colIndex: number; value: string }>();
   const [viewerCell, setViewerCell] = useState<{ rowKey: string; colIndex: number }>();
   const [fkTarget, setFkTarget] = useState<{ rowKey: string; colIndex: number; fk: DbForeignKeyDef }>();
@@ -533,17 +355,36 @@ export function DbDataGrid({
   const [matchCase, setMatchCase] = useState(false);
   const [exactCell, setExactCell] = useState(false);
   const [replaceUndo, setReplaceUndo] = useState<{
-    edits: Record<number, Record<number, DbCellValue>>;
-    newRows: Array<{ key: string; cells: DbCellValue[] }>;
+    state: GridMutationState;
     replacedCount: number;
   }>();
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const resizingCleanupRef = useRef<(() => void) | null>(null);
+  const isResizingRef = useRef(false);
 
   const columns = useMemo(() => data?.columns ?? [], [data?.columns]);
   const primaryKey = useMemo(() => data?.primaryKey ?? [], [data?.primaryKey]);
   const readOnly = Boolean(connection.readOnly || session?.readOnly || objectKind !== 'table');
   const canEdit = Boolean(data?.editable && !readOnly);
+
+  const colDefByName = useMemo(() => {
+    const map = new Map<string, DbColumnDef>();
+    for (const c of inspect?.columns ?? []) {
+      map.set(c.name, c);
+    }
+    return map;
+  }, [inspect]);
+
+  const generatedColumns = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of inspect?.columns ?? []) {
+      if (c.generatedExpr && c.generatedExpr.trim() !== '') {
+        set.add(c.name);
+      }
+    }
+    return set;
+  }, [inspect]);
 
   const fkByColumn = useMemo(() => {
     const map = new Map<string, DbForeignKeyDef>();
@@ -553,7 +394,130 @@ export function DbDataGrid({
     return map;
   }, [inspect]);
 
-  const loadData = useCallback(async (opts?: { nextOffset?: number; nextLimit?: number; nextSorts?: DbDataSort[]; nextFilters?: DbDataFilter[]; countTotal?: boolean }) => {
+  // Reconcile column order when table column set changes
+  const columnsSignature = useMemo(() => columns.map((c) => c.name).join('\0'), [columns]);
+  const lastColSigRef = useRef<string>('');
+  useEffect(() => {
+    if (columnsSignature === lastColSigRef.current) return;
+    lastColSigRef.current = columnsSignature;
+    setColumnOrder(columns.map((_, idx) => idx));
+    setHiddenColumns(new Set());
+    setPinnedColumns([]);
+    setColumnWidths({});
+    setSecondarySortCol(columns[0]?.name ?? '');
+  }, [columns, columnsSignature]);
+
+  const effectiveColumnOrder = useMemo(() => {
+    if (columnOrder.length === columns.length && columns.length > 0) return columnOrder;
+    return columns.map((_, idx) => idx);
+  }, [columnOrder, columns]);
+
+  const pinnedSet = useMemo(() => new Set(pinnedColumns), [pinnedColumns]);
+
+  const visibleColumnIndices = useMemo(() => {
+    const nameToOrig = new Map<string, number>();
+    columns.forEach((c, idx) => nameToOrig.set(c.name, idx));
+    const pinnedVisible: number[] = [];
+    for (const name of pinnedColumns) {
+      if (hiddenColumns.has(name)) continue;
+      const origIdx = nameToOrig.get(name);
+      if (origIdx !== undefined) pinnedVisible.push(origIdx);
+    }
+    const pinnedIdxSet = new Set(pinnedVisible);
+    const unpinnedVisible: number[] = [];
+    for (const origIdx of effectiveColumnOrder) {
+      const col = columns[origIdx];
+      if (!col || hiddenColumns.has(col.name) || pinnedIdxSet.has(origIdx)) continue;
+      unpinnedVisible.push(origIdx);
+    }
+    return [...pinnedVisible, ...unpinnedVisible];
+  }, [columns, effectiveColumnOrder, hiddenColumns, pinnedColumns]);
+
+  const pinnedLeftOffsets = useMemo(() => {
+    const map = new Map<string, number>();
+    let accLeft = ROW_GUTTER_WIDTH;
+    for (const origIdx of visibleColumnIndices) {
+      const col = columns[origIdx];
+      if (!col || !pinnedSet.has(col.name)) continue;
+      map.set(col.name, accLeft);
+      accLeft += columnWidths[col.name] ?? DEFAULT_COL_WIDTH;
+    }
+    return map;
+  }, [columnWidths, columns, pinnedSet, visibleColumnIndices]);
+
+  // Synchronize React state from a GridMutationState
+  const commitMutationStateToReact = useCallback((next: GridMutationState) => {
+    mutationRef.current = next;
+    setEdits(next.edits);
+    setNewRows(next.newRows);
+    setDeletedRows(next.deletedRows);
+    setPendingBlobs(next.pendingBlobs);
+    setPendingHex(next.pendingHex);
+    setDefaultCells(next.defaultCells);
+  }, []);
+
+  const resetAllMutations = useCallback(() => {
+    const empty = createEmptyMutationState();
+    commitMutationStateToReact(empty);
+    undoStackRef.current = [];
+    redoStackRef.current = [];
+    setUndoStack([]);
+    setRedoStack([]);
+    setReplaceUndo(undefined);
+  }, [commitMutationStateToReact]);
+
+  const applyMutation = useCallback((label: string, mutator: (draft: GridMutationState) => GridMutationState | null): boolean => {
+    const before = cloneMutationState(mutationRef.current);
+    const working = cloneMutationState(mutationRef.current);
+    const after = mutator(working);
+    if (!after) return false;
+    const nextUndo = [...undoStackRef.current, { label, state: before }].slice(-MAX_UNDO_STEPS);
+    undoStackRef.current = nextUndo;
+    redoStackRef.current = [];
+    setUndoStack(nextUndo);
+    setRedoStack([]);
+    commitMutationStateToReact(after);
+    return true;
+  }, [commitMutationStateToReact]);
+
+  const handleUndo = useCallback(() => {
+    if (undoStackRef.current.length === 0) return;
+    const prevEntry = undoStackRef.current[undoStackRef.current.length - 1];
+    const nextUndo = undoStackRef.current.slice(0, -1);
+    const currentSnapshot = cloneMutationState(mutationRef.current);
+    const nextRedo = [...redoStackRef.current, { label: prevEntry.label, state: currentSnapshot }].slice(-MAX_UNDO_STEPS);
+    undoStackRef.current = nextUndo;
+    redoStackRef.current = nextRedo;
+    setUndoStack(nextUndo);
+    setRedoStack(nextRedo);
+    commitMutationStateToReact(cloneMutationState(prevEntry.state));
+    setEditingCell(undefined);
+    setNotice(`已撤销：${prevEntry.label}`);
+  }, [commitMutationStateToReact]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStackRef.current.length === 0) return;
+    const nextEntry = redoStackRef.current[redoStackRef.current.length - 1];
+    const nextRedo = redoStackRef.current.slice(0, -1);
+    const currentSnapshot = cloneMutationState(mutationRef.current);
+    const nextUndo = [...undoStackRef.current, { label: nextEntry.label, state: currentSnapshot }].slice(-MAX_UNDO_STEPS);
+    undoStackRef.current = nextUndo;
+    redoStackRef.current = nextRedo;
+    setUndoStack(nextUndo);
+    setRedoStack(nextRedo);
+    commitMutationStateToReact(cloneMutationState(nextEntry.state));
+    setEditingCell(undefined);
+    setNotice(`已重做：${nextEntry.label}`);
+  }, [commitMutationStateToReact]);
+
+  const loadData = useCallback(async (opts?: {
+    nextOffset?: number;
+    nextLimit?: number;
+    nextSorts?: DbDataSort[];
+    nextFilters?: DbDataFilter[];
+    nextFilterGroup?: DbDataFilterGroup | null;
+    countTotal?: boolean;
+  }) => {
     setLoading(true);
     setError('');
     try {
@@ -561,25 +525,40 @@ export function DbDataGrid({
       const effectiveOffset = opts?.nextOffset ?? offset;
       const effectiveLimit = opts?.nextLimit ?? limit;
       const effectiveSorts = opts?.nextSorts ?? sorts;
-      const effectiveFilters = normalizeFiltersForRpc(opts?.nextFilters ?? appliedFilters);
+
+      let effectiveGroup: DbDataFilterGroup | undefined;
+      let effectiveFilters: DbDataFilter[] = [];
+      if (opts?.nextFilterGroup !== undefined) {
+        effectiveGroup = opts.nextFilterGroup ? normalizeFilterGroupForRpc(opts.nextFilterGroup) : undefined;
+      } else if (opts?.nextFilters !== undefined) {
+        effectiveFilters = normalizeFiltersForRpc(opts.nextFilters);
+      } else if (appliedFilterGroup) {
+        effectiveGroup = normalizeFilterGroupForRpc(appliedFilterGroup);
+      } else {
+        effectiveFilters = normalizeFiltersForRpc(appliedFilters);
+      }
+
       const res = await api.call('db.data.browse', {
         sessionId: activeSession.sessionId,
         ...(database ? { database } : {}),
         ...(schema ? { schema } : {}),
         table,
-        ...(effectiveFilters.length > 0 ? { filters: effectiveFilters } : {}),
+        ...(effectiveGroup
+          ? { filterGroup: effectiveGroup }
+          : effectiveFilters.length > 0
+            ? { filters: effectiveFilters }
+            : {}),
         ...(effectiveSorts.length > 0 ? { sorts: effectiveSorts } : {}),
         limit: effectiveLimit,
         offset: effectiveOffset,
         ...(opts?.countTotal ? { countTotal: true } : {}),
       });
       setData(res);
-      setEdits({});
-      setNewRows([]);
-      setDeletedRows(new Set());
-      setPendingBlobs({});
-      setReplaceUndo(undefined);
+      resetAllMutations();
       setEditingCell(undefined);
+      setSelectionAnchor(undefined);
+      setSelectionFocus(undefined);
+      setCheckedRowKeys(new Set());
       onLog?.('info', table, `读取 ${res.rows.length} 行（耗时 ${res.elapsedMs} ms）`);
     } catch (cause) {
       const msg = faultText(cause);
@@ -588,7 +567,7 @@ export function DbDataGrid({
     } finally {
       setLoading(false);
     }
-  }, [api, appliedFilters, database, limit, offset, onEnsureSession, onLog, schema, session, sorts, table]);
+  }, [api, appliedFilterGroup, appliedFilters, database, limit, offset, onEnsureSession, onLog, resetAllMutations, schema, session, sorts, table]);
 
   const lastFilterNonceRef = useRef<number | undefined>(filterNonce);
 
@@ -601,15 +580,17 @@ export function DbDataGrid({
       ...(schema ? { schema } : {}),
       kind: objectKind,
       name: table,
-    }).then(setInspect).catch(() => { /* Inspect is best-effort for FK metadata. */ });
+    }).then(setInspect).catch(() => { /* Inspect is best-effort for FK and generated column metadata. */ });
   }, [connection.id, database, schema, table]);
 
   useEffect(() => {
     if (filterNonce === undefined || filterNonce === lastFilterNonceRef.current) return;
     lastFilterNonceRef.current = filterNonce;
     const next = initialFilters ? [...initialFilters] : [];
+    setFilterMode('simple');
     setDraftFilters(next);
     setAppliedFilters(next);
+    setAppliedFilterGroup(undefined);
     setFilterBarOpen(next.length > 0);
     setOffset(0);
     void loadData({ nextOffset: 0, nextFilters: next });
@@ -625,6 +606,24 @@ export function DbDataGrid({
       window.removeEventListener('keydown', close);
     };
   }, [contextMenu]);
+
+  useEffect(() => {
+    if (!colPickerOpen) return;
+    const close = () => setColPickerOpen(false);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [colPickerOpen]);
+
+  useEffect(() => {
+    const stopRectDrag = () => {
+      isSelectingRectRef.current = false;
+    };
+    window.addEventListener('mouseup', stopRectDrag);
+    return () => {
+      window.removeEventListener('mouseup', stopRectDrag);
+      resizingCleanupRef.current?.();
+    };
+  }, []);
 
   const combinedRows = useMemo<GridRowRecord[]>(() => {
     const base: GridRowRecord[] = (data?.rows ?? []).map((cells, idx) => {
@@ -649,161 +648,451 @@ export function DbDataGrid({
     for (const [rk, map] of Object.entries(pendingBlobs)) {
       if (Object.keys(map).length > 0) keys.add(rk);
     }
+    for (const [rk, map] of Object.entries(pendingHex)) {
+      if (Object.keys(map).length > 0) keys.add(rk);
+    }
+    for (const [rk, set] of Object.entries(defaultCells)) {
+      if (set.size > 0) keys.add(rk);
+    }
     return keys;
-  }, [deletedRows, edits, newRows, pendingBlobs]);
+  }, [defaultCells, deletedRows, edits, newRows, pendingBlobs, pendingHex]);
 
   const dirtyCount = dirtyRowKeys.size;
 
   const setCellBlob = useCallback((rowKey: string, colIndex: number, blob?: { token: string; name: string }) => {
     if (!canEdit) return;
-    setPendingBlobs((prev) => {
-      const next = { ...prev };
-      const rowMap = { ...(next[rowKey] ?? {}) };
+    const col = columns[colIndex];
+    if (col && generatedColumns.has(col.name)) {
+      setNotice(`列 ${col.name} 为生成列（只读），禁止修改。`);
+      return;
+    }
+    applyMutation(blob ? '暂存 BLOB 文件' : '取消 BLOB 暂存', (draft) => {
+      const rowMap = { ...(draft.pendingBlobs[rowKey] ?? {}) };
       if (!blob) delete rowMap[colIndex];
       else rowMap[colIndex] = blob;
-      if (Object.keys(rowMap).length === 0) delete next[rowKey];
-      else next[rowKey] = rowMap;
-      return next;
+      if (Object.keys(rowMap).length === 0) delete draft.pendingBlobs[rowKey];
+      else draft.pendingBlobs[rowKey] = rowMap;
+
+      if (blob) {
+        if (draft.pendingHex[rowKey]) {
+          delete draft.pendingHex[rowKey][colIndex];
+          if (Object.keys(draft.pendingHex[rowKey]).length === 0) delete draft.pendingHex[rowKey];
+        }
+        if (draft.defaultCells[rowKey]) {
+          draft.defaultCells[rowKey].delete(colIndex);
+          if (draft.defaultCells[rowKey].size === 0) delete draft.defaultCells[rowKey];
+        }
+      }
+      return draft;
     });
-  }, [canEdit]);
+  }, [applyMutation, canEdit, columns, generatedColumns]);
+
+  const setCellHex = useCallback((rowKey: string, colIndex: number, hex?: string) => {
+    if (!canEdit) {
+      setNotice(readOnly ? '当前连接处于只读模式，禁止修改表数据。' : '当前表缺少主键或不可编辑。');
+      return;
+    }
+    const col = columns[colIndex];
+    if (col && generatedColumns.has(col.name)) {
+      setNotice(`列 ${col.name} 为生成列（只读），禁止修改。`);
+      return;
+    }
+    applyMutation(hex !== undefined ? '修改二进制 Hex' : '取消 Hex 修改', (draft) => {
+      const rowMap = { ...(draft.pendingHex[rowKey] ?? {}) };
+      if (hex === undefined) delete rowMap[colIndex];
+      else rowMap[colIndex] = hex;
+      if (Object.keys(rowMap).length === 0) delete draft.pendingHex[rowKey];
+      else draft.pendingHex[rowKey] = rowMap;
+
+      if (hex !== undefined) {
+        // Strictly isolate hexUpdates from plain text edits and blobTokens
+        if (!rowKey.startsWith('new-')) {
+          const sourceIndex = Number(rowKey.slice(4));
+          if (draft.edits[sourceIndex]) {
+            delete draft.edits[sourceIndex][colIndex];
+            if (Object.keys(draft.edits[sourceIndex]).length === 0) delete draft.edits[sourceIndex];
+          }
+        }
+        if (draft.pendingBlobs[rowKey]) {
+          delete draft.pendingBlobs[rowKey][colIndex];
+          if (Object.keys(draft.pendingBlobs[rowKey]).length === 0) delete draft.pendingBlobs[rowKey];
+        }
+        if (draft.defaultCells[rowKey]) {
+          draft.defaultCells[rowKey].delete(colIndex);
+          if (draft.defaultCells[rowKey].size === 0) delete draft.defaultCells[rowKey];
+        }
+      }
+      return draft;
+    });
+  }, [applyMutation, canEdit, columns, generatedColumns, readOnly]);
 
   const setCellValue = useCallback((rowKey: string, colIndex: number, nextValue: DbCellValue) => {
     if (!canEdit) {
       setNotice(readOnly ? '当前连接处于只读模式，禁止修改表数据。' : '当前表缺少主键或不可编辑。');
       return;
     }
-    if (rowKey.startsWith('new-')) {
-      setNewRows((prev) => prev.map((nr) => (
-        nr.key === rowKey ? { ...nr, cells: nr.cells.map((v, i) => (i === colIndex ? nextValue : v)) } : nr
-      )));
+    const col = columns[colIndex];
+    if (col && generatedColumns.has(col.name)) {
+      setNotice(`列 ${col.name} 为生成列（只读），禁止编辑。`);
       return;
     }
-    const sourceIndex = Number(rowKey.slice(4));
-    const originalVal = data?.rows[sourceIndex]?.[colIndex] ?? null;
-    setEdits((prev) => {
-      const next = { ...prev };
-      const rowMap = { ...(next[sourceIndex] ?? {}) };
+    applyMutation(`编辑列 ${col?.name ?? ''}`, (draft) => {
+      let changed = false;
+      if (draft.defaultCells[rowKey]?.has(colIndex)) {
+        draft.defaultCells[rowKey].delete(colIndex);
+        if (draft.defaultCells[rowKey].size === 0) delete draft.defaultCells[rowKey];
+        changed = true;
+      }
+      if (draft.pendingHex[rowKey] && colIndex in draft.pendingHex[rowKey]) {
+        delete draft.pendingHex[rowKey][colIndex];
+        if (Object.keys(draft.pendingHex[rowKey]).length === 0) delete draft.pendingHex[rowKey];
+        changed = true;
+      }
+      if (rowKey.startsWith('new-')) {
+        const target = draft.newRows.find((nr) => nr.key === rowKey);
+        if (!target) return null;
+        if (target.cells[colIndex] !== nextValue) {
+          target.cells[colIndex] = nextValue;
+          changed = true;
+        }
+        return changed ? draft : null;
+      }
+      const sourceIndex = Number(rowKey.slice(4));
+      const originalVal = data?.rows[sourceIndex]?.[colIndex] ?? null;
+      const curVal = draft.edits[sourceIndex] && colIndex in draft.edits[sourceIndex]
+        ? draft.edits[sourceIndex][colIndex]
+        : originalVal;
+      if (curVal === nextValue && !changed) return null;
+
+      const rowMap = { ...(draft.edits[sourceIndex] ?? {}) };
       if (nextValue === originalVal) {
         delete rowMap[colIndex];
       } else {
         rowMap[colIndex] = nextValue;
       }
-      if (Object.keys(rowMap).length === 0) delete next[sourceIndex];
-      else next[sourceIndex] = rowMap;
-      return next;
+      if (Object.keys(rowMap).length === 0) delete draft.edits[sourceIndex];
+      else draft.edits[sourceIndex] = rowMap;
+      return draft;
     });
-  }, [canEdit, data?.rows, readOnly]);
+  }, [applyMutation, canEdit, columns, data?.rows, generatedColumns, readOnly]);
 
-  const toggleSort = useCallback((colName: string) => {
-    const existing = sorts.find((s) => s.column === colName);
-    const nextSorts: DbDataSort[] = !existing
-      ? [{ column: colName, direction: 'asc' }]
-      : existing.direction === 'asc'
-        ? [{ column: colName, direction: 'desc' }]
-        : [];
+  const setCellDefault = useCallback((rowKey: string, colIndex: number) => {
+    if (!canEdit) {
+      setNotice(readOnly ? '当前连接处于只读模式，禁止修改表数据。' : '当前表缺少主键或不可编辑。');
+      return;
+    }
+    const col = columns[colIndex];
+    if (!col) return;
+    if (generatedColumns.has(col.name)) {
+      setNotice(`列 ${col.name} 为生成列（只读），禁止修改。`);
+      return;
+    }
+    const colDef = colDefByName.get(col.name);
+    const applied = applyMutation(`设为 DEFAULT (${col.name})`, (draft) => {
+      if (draft.pendingBlobs[rowKey]) {
+        delete draft.pendingBlobs[rowKey][colIndex];
+        if (Object.keys(draft.pendingBlobs[rowKey]).length === 0) delete draft.pendingBlobs[rowKey];
+      }
+      if (draft.pendingHex[rowKey]) {
+        delete draft.pendingHex[rowKey][colIndex];
+        if (Object.keys(draft.pendingHex[rowKey]).length === 0) delete draft.pendingHex[rowKey];
+      }
+
+      if (rowKey.startsWith('new-')) {
+        const set = new Set(draft.defaultCells[rowKey] ?? []);
+        set.add(colIndex);
+        draft.defaultCells[rowKey] = set;
+        const target = draft.newRows.find((nr) => nr.key === rowKey);
+        if (target) target.cells[colIndex] = null;
+        return draft;
+      }
+
+      const sourceIndex = Number(rowKey.slice(4));
+      const set = new Set(draft.defaultCells[rowKey] ?? []);
+      set.add(colIndex);
+      draft.defaultCells[rowKey] = set;
+      if (colDef?.defaultValue !== undefined && !colDef.defaultIsExpr) {
+        const literalDefault = stripSqlDefaultQuotes(colDef.defaultValue);
+        draft.edits[sourceIndex] = { ...(draft.edits[sourceIndex] ?? {}), [colIndex]: literalDefault };
+      } else if (col.nullable) {
+        draft.edits[sourceIndex] = { ...(draft.edits[sourceIndex] ?? {}), [colIndex]: null };
+      }
+      return draft;
+    });
+    if (applied) {
+      setNotice(
+        rowKey.startsWith('new-')
+          ? `列 ${col.name} 已标记为 DEFAULT（插入时将交由数据库填充默认值）。`
+          : colDef?.defaultValue !== undefined && !colDef.defaultIsExpr
+            ? `列 ${col.name} 已设为列默认值 (${stripSqlDefaultQuotes(colDef.defaultValue)})。`
+            : `列 ${col.name} 已标记为 DEFAULT。`,
+      );
+    }
+  }, [applyMutation, canEdit, colDefByName, columns, generatedColumns, readOnly]);
+
+  // Column operations: sort, pin, hide, reorder, resize
+  const toggleSort = useCallback((colName: string, append = false) => {
+    let nextSorts: DbDataSort[];
+    if (append) {
+      const idx = sorts.findIndex((s) => s.column === colName);
+      if (idx === -1) {
+        nextSorts = [...sorts, { column: colName, direction: 'asc' }];
+      } else if (sorts[idx].direction === 'asc') {
+        nextSorts = sorts.map((s, i) => (i === idx ? { ...s, direction: 'desc' } : s));
+      } else {
+        nextSorts = sorts.filter((_, i) => i !== idx);
+      }
+    } else {
+      const onlyThis = sorts.length === 1 && sorts[0].column === colName ? sorts[0] : undefined;
+      nextSorts = !onlyThis
+        ? [{ column: colName, direction: 'asc' }]
+        : onlyThis.direction === 'asc'
+          ? [{ column: colName, direction: 'desc' }]
+          : [];
+    }
     setSorts(nextSorts);
     setOffset(0);
     void loadData({ nextOffset: 0, nextSorts });
   }, [loadData, sorts]);
 
+  const removeSortColumn = useCallback((colName: string) => {
+    const nextSorts = sorts.filter((s) => s.column !== colName);
+    setSorts(nextSorts);
+    setOffset(0);
+    void loadData({ nextOffset: 0, nextSorts });
+  }, [loadData, sorts]);
+
+  const flipSortDirection = useCallback((colName: string) => {
+    const nextSorts: DbDataSort[] = sorts.map((s) => (
+      s.column === colName ? { ...s, direction: s.direction === 'asc' ? 'desc' : 'asc' } : s
+    ));
+    setSorts(nextSorts);
+    setOffset(0);
+    void loadData({ nextOffset: 0, nextSorts });
+  }, [loadData, sorts]);
+
+  const togglePinColumn = useCallback((colName: string) => {
+    setPinnedColumns((prev) => (prev.includes(colName) ? prev.filter((c) => c !== colName) : [...prev, colName]));
+  }, []);
+
+  const toggleColumnVisibility = useCallback((colName: string) => {
+    setHiddenColumns((prev) => {
+      const next = new Set(prev);
+      if (next.has(colName)) {
+        next.delete(colName);
+      } else {
+        if (columns.length - next.size <= 1) return prev;
+        next.add(colName);
+      }
+      return next;
+    });
+  }, [columns.length]);
+
+  const reorderColumns = useCallback((fromOrigIdx: number, toOrigIdx: number) => {
+    if (!Number.isInteger(fromOrigIdx) || !Number.isInteger(toOrigIdx) || fromOrigIdx === toOrigIdx) return;
+    setColumnOrder((prev) => {
+      const base = prev.length === columns.length ? [...prev] : columns.map((_, idx) => idx);
+      const fromPos = base.indexOf(fromOrigIdx);
+      const toPos = base.indexOf(toOrigIdx);
+      if (fromPos === -1 || toPos === -1) return prev;
+      const [moved] = base.splice(fromPos, 1);
+      base.splice(toPos, 0, moved);
+      return base;
+    });
+  }, [columns]);
+
+  const moveColumnByDelta = useCallback((origIdx: number, delta: -1 | 1) => {
+    setColumnOrder((prev) => {
+      const base = prev.length === columns.length ? [...prev] : columns.map((_, idx) => idx);
+      const pos = base.indexOf(origIdx);
+      const targetPos = pos + delta;
+      if (pos === -1 || targetPos < 0 || targetPos >= base.length) return prev;
+      const [moved] = base.splice(pos, 1);
+      base.splice(targetPos, 0, moved);
+      return base;
+    });
+  }, [columns]);
+
+  const startColumnResize = useCallback((
+    event: ReactMouseEvent<HTMLElement> | ReactPointerEvent<HTMLElement>,
+    colName: string,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (isResizingRef.current) return;
+    isResizingRef.current = true;
+
+    const th = event.currentTarget.closest('th');
+    const measured = th?.getBoundingClientRect().width ?? 0;
+    const startWidth = columnWidths[colName] ?? (measured >= MIN_COL_WIDTH ? Math.round(measured) : DEFAULT_COL_WIDTH);
+    const startX = event.clientX;
+
+    const onMove = (ev: MouseEvent | PointerEvent) => {
+      const nextWidth = Math.min(MAX_COL_WIDTH, Math.max(MIN_COL_WIDTH, Math.round(startWidth + (ev.clientX - startX))));
+      setColumnWidths((prev) => (prev[colName] === nextWidth ? prev : { ...prev, [colName]: nextWidth }));
+    };
+
+    const cleanup = () => {
+      isResizingRef.current = false;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('mouseup', cleanup);
+      resizingCleanupRef.current = null;
+    };
+
+    resizingCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('mouseup', cleanup);
+  }, [columnWidths]);
+
+  const resetColumnWidth = useCallback((colName: string) => {
+    setColumnWidths((prev) => {
+      if (!(colName in prev)) return prev;
+      const next = { ...prev };
+      delete next[colName];
+      return next;
+    });
+  }, []);
+
+  // TanStack Table v9 columns memo: strictly free of editingCell / sorts / pinned / selection dependencies so DOM never remounts on interaction!
   const tableColumns = useMemo(() => {
-    return columns.map((col, colIndex) => {
-      const fk = fkByColumn.get(col.name);
-      const sort = sorts.find((s) => s.column === col.name);
+    return visibleColumnIndices.map((origColIndex) => {
+      const col = columns[origColIndex];
       return columnHelper.display({
-        id: `col-${colIndex}-${col.name}`,
-        header: () => (
-          <button
-            type="button"
-            className="db-col-header-btn"
-            title={`${col.name} (${col.dbType})${col.primaryKey ? ' · 主键' : ''}`}
-            onClick={() => toggleSort(col.name)}
-          >
-            {col.primaryKey && <KeyRound size={12} aria-hidden="true" className="db-pk-icon" />}
-            {fk && <Link2 size={12} aria-hidden="true" className="db-fk-icon" />}
-            <span className="db-col-name">{col.name}</span>
-            <small className="db-col-type">{col.dbType}</small>
-            {sort?.direction === 'asc' && <ArrowUp size={12} aria-hidden="true" />}
-            {sort?.direction === 'desc' && <ArrowDown size={12} aria-hidden="true" />}
-          </button>
-        ),
-        cell: (info) => info.row.original.cells[colIndex] ?? null,
+        id: `col-${origColIndex}-${col.name}`,
+        header: () => col.name,
+        cell: (info) => info.row.original.cells[origColIndex] ?? null,
       });
     });
-  }, [columns, fkByColumn, sorts, toggleSort]);
+  }, [columns, visibleColumnIndices]);
 
-  function renderCellContent(rec: GridRowRecord, colIndex: number) {
-    const col = columns[colIndex];
+  function renderHeaderContent(origColIndex: number) {
+    const col = columns[origColIndex];
     if (!col) return null;
     const fk = fkByColumn.get(col.name);
-    const cellVal = rec.cells[colIndex] ?? null;
-    const isDirty = !rec.isNew && edits[rec.sourceIndex] && colIndex in edits[rec.sourceIndex];
-    const isEditing = editingCell?.rowKey === rec.rowKey && editingCell.colIndex === colIndex;
+    const colDef = colDefByName.get(col.name);
+    const isGenerated = Boolean(colDef?.generatedExpr && colDef.generatedExpr.trim() !== '');
+    const isPinned = pinnedSet.has(col.name);
+    const sortIdx = sorts.findIndex((s) => s.column === col.name);
+    const sort = sortIdx >= 0 ? sorts[sortIdx] : undefined;
 
-    if (isEditing) {
-      return (
-        <div className="db-cell-editor">
-          <input
-            autoFocus
-            aria-label={`编辑 ${col.name}`}
-            value={editingCell.value}
-            onChange={(e) => {
-              const nextVal = e.currentTarget.value;
-              setEditingCell((prev) => (prev ? { ...prev, value: nextVal } : prev));
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                setCellValue(rec.rowKey, colIndex, e.currentTarget.value);
-                setEditingCell(undefined);
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                setEditingCell(undefined);
-              }
-            }}
-            onBlur={(e) => {
-              setCellValue(rec.rowKey, colIndex, e.currentTarget.value);
-              setEditingCell(undefined);
-            }}
-          />
-          {fk && (
-            <button
-              type="button"
-              className="db-fk-btn"
-              title={`外键参照 ${fk.refTable}`}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                setEditingCell(undefined);
-                setFkTarget({ rowKey: rec.rowKey, colIndex, fk });
+    return (
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4, paddingRight: 10, minWidth: 0 }}>
+        <button
+          type="button"
+          className="db-col-header-btn"
+          title={`${col.name} (${col.dbType})${col.primaryKey ? ' · 主键' : ''}${isGenerated ? ' · 生成列(只读)' : ''} · 点击单列排序，Shift+点击多列排序`}
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleSort(col.name, e.shiftKey);
+          }}
+        >
+          {col.primaryKey && <KeyRound size={12} aria-hidden="true" className="db-pk-icon" />}
+          {fk && <Link2 size={12} aria-hidden="true" className="db-fk-icon" />}
+          {isGenerated && <Lock size={11} aria-hidden="true" style={{ color: 'var(--quiet)' }} />}
+          <span className="db-col-name">{col.name}</span>
+          <small className="db-col-type">{col.dbType}</small>
+          {sort && (
+            <span
+              className="db-sort-badge"
+              style={{
+                fontFamily: 'var(--mono)',
+                fontSize: '0.7rem',
+                color: 'var(--accent, #3b82f6)',
+                fontWeight: 700,
+                marginLeft: 2,
               }}
             >
-              <Link2 size={12} aria-hidden="true" />
-            </button>
+              {sortIdx + 1}{sort.direction === 'asc' ? '↑' : '↓'}
+            </span>
           )}
-        </div>
+        </button>
+        <button
+          type="button"
+          className={`rd-icon${isPinned ? ' is-active' : ''}`}
+          aria-label={isPinned ? `取消冻结列 ${col.name}` : `冻结列 ${col.name}`}
+          title={isPinned ? '取消冻结列' : '冻结到左侧'}
+          style={{ marginInlineStart: 'auto', opacity: isPinned ? 1 : 0.55 }}
+          onClick={(e) => {
+            e.stopPropagation();
+            togglePinColumn(col.name);
+          }}
+        >
+          {isPinned ? <PinOff size={11} aria-hidden="true" /> : <Pin size={11} aria-hidden="true" />}
+        </button>
+      </div>
+    );
+  }
+
+  function renderCellContent(rec: GridRowRecord, origColIndex: number) {
+    const col = columns[origColIndex];
+    if (!col) return null;
+    const fk = fkByColumn.get(col.name);
+    const colDef = colDefByName.get(col.name);
+    const isGenerated = generatedColumns.has(col.name);
+    const cellVal = rec.cells[origColIndex] ?? null;
+    const isDirty = !rec.isNew && edits[rec.sourceIndex] && origColIndex in edits[rec.sourceIndex];
+    const isDefault = Boolean(defaultCells[rec.rowKey]?.has(origColIndex));
+    const pendingBlob = pendingBlobs[rec.rowKey]?.[origColIndex];
+    const pendingHexVal = pendingHex[rec.rowKey]?.[origColIndex];
+    const isEditing = editingCell?.rowKey === rec.rowKey && editingCell.colIndex === origColIndex;
+
+    if (isEditing && !isGenerated) {
+      return (
+        <InlineCellEditor
+          column={col}
+          colDef={colDef}
+          initialValue={editingCell.value}
+          fk={fk}
+          onCommit={(nextVal) => {
+            setCellValue(rec.rowKey, origColIndex, nextVal);
+            setEditingCell(undefined);
+          }}
+          onCancel={() => setEditingCell(undefined)}
+          onOpenFkLookup={fk ? () => {
+            setEditingCell(undefined);
+            setFkTarget({ rowKey: rec.rowKey, colIndex: origColIndex, fk });
+          } : undefined}
+        />
       );
     }
 
-    const pendingBlob = pendingBlobs[rec.rowKey]?.[colIndex];
-    const isCellDirty = isDirty || Boolean(pendingBlob);
+    const isCellDirty = isDirty || isDefault || Boolean(pendingBlob) || pendingHexVal !== undefined;
+    const canJumpFk = Boolean(
+      fk &&
+      onNavigateToFkTarget &&
+      cellVal !== null &&
+      cellVal !== undefined &&
+      cellVal !== '' &&
+      !isLobRef(cellVal),
+    );
 
     return (
       <div
-        className={`db-cell-val${isCellDirty ? ' is-dirty' : ''}`}
+        className={`db-cell-val${isCellDirty ? ' is-dirty' : ''}${isGenerated ? ' is-generated' : ''}`}
         onDoubleClick={() => {
-          if (!canEdit || isLobRef(cellVal) || pendingBlob) {
-            setViewerCell({ rowKey: rec.rowKey, colIndex });
+          setSelectedRowKey(rec.rowKey);
+          setSelectedColIndex(origColIndex);
+          if (!canEdit || isGenerated || isLobRef(cellVal) || pendingBlob || pendingHexVal !== undefined) {
+            setViewerCell({ rowKey: rec.rowKey, colIndex: origColIndex });
             return;
           }
-          setEditingCell({ rowKey: rec.rowKey, colIndex, value: cellVal === null ? '' : String(cellVal) });
+          setEditingCell({ rowKey: rec.rowKey, colIndex: origColIndex, value: cellVal === null ? '' : String(cellVal) });
         }}
       >
         {pendingBlob ? (
           <span className="db-lob-tag is-pending-blob">待上传 BLOB: {pendingBlob.name}</span>
+        ) : pendingHexVal !== undefined ? (
+          <span className="db-lob-tag is-pending-blob">待写入 Hex ({bytesLabel(pendingHexVal.length / 2)})</span>
+        ) : isDefault ? (
+          <span className="db-null-tag db-default-tag">DEFAULT</span>
         ) : cellVal === null ? (
           <span className="db-null-tag">NULL</span>
         ) : cellVal === '' ? (
-          <span className="db-empty-str">""</span>
+          <span className="db-empty-str">&quot;&quot;</span>
         ) : isLobRef(cellVal) ? (
           <span className="db-lob-tag">
             {cellVal.binary ? 'BLOB' : '大文本'} ({bytesLabel(cellVal.totalBytes)})
@@ -811,7 +1100,44 @@ export function DbDataGrid({
         ) : (
           <span className="db-cell-text">{String(cellVal)}</span>
         )}
-        {fk && canEdit && (
+        {isGenerated && (
+          <span
+            className="db-gen-badge"
+            title={`生成列（只读）${colDef?.generatedExpr ? `: ${colDef.generatedExpr}` : ''}`}
+            style={{
+              marginInlineStart: 'auto',
+              padding: '0 4px',
+              borderRadius: 3,
+              fontSize: '0.66rem',
+              fontFamily: 'var(--mono)',
+              background: 'color-mix(in srgb, var(--quiet) 20%, transparent)',
+              color: 'var(--quiet)',
+              flexShrink: 0,
+            }}
+          >
+            只读
+          </span>
+        )}
+        {canJumpFk && fk && onNavigateToFkTarget && (
+          <button
+            type="button"
+            className="db-cell-fk-trigger"
+            aria-label={`跳转到关联表 ${fk.refTable}`}
+            title={`跳转到关联表 ${fk.refTable}.${fk.refColumns[0] ?? 'id'}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onNavigateToFkTarget({
+                table: fk.refTable,
+                column: fk.refColumns[0] ?? 'id',
+                value: cellVal,
+                ...(fk.refSchema ? { schema: fk.refSchema } : {}),
+              });
+            }}
+          >
+            <ExternalLink size={11} aria-hidden="true" />
+          </button>
+        )}
+        {fk && canEdit && !isGenerated && (
           <button
             type="button"
             className="db-cell-fk-trigger"
@@ -819,7 +1145,7 @@ export function DbDataGrid({
             title={`外键参照 ${fk.refTable}.${fk.refColumns[0] ?? ''}`}
             onClick={(e) => {
               e.stopPropagation();
-              setFkTarget({ rowKey: rec.rowKey, colIndex, fk });
+              setFkTarget({ rowKey: rec.rowKey, colIndex: origColIndex, fk });
             }}
           >
             <Link2 size={11} aria-hidden="true" />
@@ -850,10 +1176,27 @@ export function DbDataGrid({
     ? virtualItems
     : tableRows.slice(0, 60).map((_, idx) => ({ index: idx, start: idx * 32, size: 32, key: idx }));
 
+  const selectedRect = useMemo(() => {
+    if (!selectionAnchor || !selectionFocus || combinedRows.length === 0 || visibleColumnIndices.length === 0) return undefined;
+    const maxRow = combinedRows.length - 1;
+    const maxCol = visibleColumnIndices.length - 1;
+    return {
+      r1: Math.max(0, Math.min(selectionAnchor.row, selectionFocus.row, maxRow)),
+      r2: Math.max(0, Math.min(Math.max(selectionAnchor.row, selectionFocus.row), maxRow)),
+      c1: Math.max(0, Math.min(selectionAnchor.col, selectionFocus.col, maxCol)),
+      c2: Math.max(0, Math.min(Math.max(selectionAnchor.col, selectionFocus.col), maxCol)),
+    };
+  }, [combinedRows.length, selectionAnchor, selectionFocus, visibleColumnIndices.length]);
+
+  const rectCellCount = selectedRect
+    ? (selectedRect.r2 - selectedRect.r1 + 1) * (selectedRect.c2 - selectedRect.c1 + 1)
+    : 0;
+
   function buildChanges(): DbDataChange[] {
     const changes: DbDataChange[] = [];
     const rawRows = data?.rows ?? [];
 
+    // 1. Deletes: strictly never attach blobTokens or hexUpdates
     for (const rowIdx of deletedRows) {
       const row = rawRows[rowIdx];
       if (!row) continue;
@@ -869,9 +1212,15 @@ export function DbDataGrid({
       changes.push({ op: 'delete', key, original });
     }
 
+    // 2. Updates: isolate hexUpdates from plain text values
     const updatedIndices = new Set<number>(Object.keys(edits).map(Number));
     for (const rk of Object.keys(pendingBlobs)) {
       if (rk.startsWith('row-') && Object.keys(pendingBlobs[rk]).length > 0) {
+        updatedIndices.add(Number(rk.slice(4)));
+      }
+    }
+    for (const rk of Object.keys(pendingHex)) {
+      if (rk.startsWith('row-') && Object.keys(pendingHex[rk]).length > 0) {
         updatedIndices.add(Number(rk.slice(4)));
       }
     }
@@ -880,45 +1229,71 @@ export function DbDataGrid({
       if (deletedRows.has(rowIdx)) continue;
       const row = rawRows[rowIdx];
       if (!row) continue;
+      const rowKey = `row-${rowIdx}`;
       const colMap = edits[rowIdx] ?? {};
-      const rowBlobs = pendingBlobs[`row-${rowIdx}`] ?? {};
+      const rowBlobs = pendingBlobs[rowKey] ?? {};
+      const rowHex = pendingHex[rowKey] ?? {};
       const key: Record<string, DbCellValue> = {};
       const original: Record<string, DbCellValue> = {};
       const values: Record<string, DbCellValue> = {};
       const blobTokens: Record<string, string> = {};
+      const hexUpdates: Record<string, string> = {};
+
       columns.forEach((col, ci) => {
         const cellVal = row[ci] ?? null;
         if (!isLobRef(cellVal)) {
           original[col.name] = cellVal;
           if (primaryKey.includes(col.name)) key[col.name] = cellVal;
         }
-        if (ci in colMap) values[col.name] = colMap[ci];
-        if (ci in rowBlobs) blobTokens[col.name] = rowBlobs[ci].token;
+        if (generatedColumns.has(col.name)) return;
+        if (ci in rowHex) {
+          hexUpdates[col.name] = rowHex[ci];
+        } else if (ci in rowBlobs) {
+          blobTokens[col.name] = rowBlobs[ci].token;
+        } else if (ci in colMap) {
+          values[col.name] = colMap[ci];
+        }
       });
-      if (Object.keys(values).length > 0 || Object.keys(blobTokens).length > 0) {
+
+      if (Object.keys(values).length > 0 || Object.keys(blobTokens).length > 0 || Object.keys(hexUpdates).length > 0) {
         changes.push({
           op: 'update',
           key,
           original,
           ...(Object.keys(values).length > 0 ? { values } : {}),
           ...(Object.keys(blobTokens).length > 0 ? { blobTokens } : {}),
+          ...(Object.keys(hexUpdates).length > 0 ? { hexUpdates } : {}),
         });
       }
     }
 
+    // 3. Inserts: omit generated columns & DEFAULT cells; isolate hexUpdates from values
     for (const nr of newRows) {
       const values: Record<string, DbCellValue> = {};
       const blobTokens: Record<string, string> = {};
+      const hexUpdates: Record<string, string> = {};
       const rowBlobs = pendingBlobs[nr.key] ?? {};
+      const rowHex = pendingHex[nr.key] ?? {};
+      const rowDefaults = defaultCells[nr.key];
+
       columns.forEach((col, ci) => {
-        const val = nr.cells[ci];
-        if (val !== undefined) values[col.name] = val;
-        if (ci in rowBlobs) blobTokens[col.name] = rowBlobs[ci].token;
+        if (generatedColumns.has(col.name)) return;
+        if (rowDefaults?.has(ci)) return;
+        if (ci in rowHex) {
+          hexUpdates[col.name] = rowHex[ci];
+        } else if (ci in rowBlobs) {
+          blobTokens[col.name] = rowBlobs[ci].token;
+        } else {
+          const val = nr.cells[ci];
+          if (val !== undefined && !isLobRef(val)) values[col.name] = val;
+        }
       });
+
       changes.push({
         op: 'insert',
-        values,
+        ...(Object.keys(values).length > 0 ? { values } : {}),
         ...(Object.keys(blobTokens).length > 0 ? { blobTokens } : {}),
+        ...(Object.keys(hexUpdates).length > 0 ? { hexUpdates } : {}),
       });
     }
     return changes;
@@ -986,25 +1361,87 @@ export function DbDataGrid({
   function addNewRow() {
     if (!canEdit || columns.length === 0) return;
     const key = `new-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const cells = columns.map((col) => (col.nullable ? null : ''));
-    setNewRows((prev) => [...prev, { key, cells }]);
+    const defaultSet = new Set<number>();
+    const cells = columns.map((col, ci) => {
+      const colDef = colDefByName.get(col.name);
+      if (col.autoIncrement || colDef?.autoIncrement) {
+        defaultSet.add(ci);
+        return null;
+      }
+      if (generatedColumns.has(col.name)) return null;
+      return col.nullable ? null : '';
+    });
+    applyMutation('新增行', (draft) => {
+      draft.newRows.push({ key, cells });
+      if (defaultSet.size > 0) draft.defaultCells[key] = defaultSet;
+      return draft;
+    });
     setSelectedRowKey(key);
+  }
+
+  function duplicateRow(rowIndexArg?: number) {
+    if (!canEdit || columns.length === 0) return;
+    const idx = rowIndexArg ?? Math.max(0, combinedRows.findIndex((r) => r.rowKey === selectedRowKey));
+    const rec = combinedRows[idx];
+    if (!rec) return;
+    const key = `new-dup-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const defaultSet = new Set<number>();
+    const cells = columns.map((col, ci) => {
+      const colDef = colDefByName.get(col.name);
+      const isAutoIncPk = Boolean(col.autoIncrement || colDef?.autoIncrement);
+      if (isAutoIncPk) {
+        defaultSet.add(ci);
+        return null;
+      }
+      if (generatedColumns.has(col.name)) return null;
+      const val = rec.cells[ci] ?? null;
+      return isLobRef(val) ? null : val;
+    });
+    applyMutation('复制当前行', (draft) => {
+      draft.newRows.push({ key, cells });
+      if (defaultSet.size > 0) draft.defaultCells[key] = defaultSet;
+      return draft;
+    });
+    setSelectedRowKey(key);
+    setNotice('已复制当前行为新待插入行（自增主键已自动清空为 DEFAULT）。');
   }
 
   function toggleDeleteSelectedRow(rowKeyArg?: string) {
     const targetKey = rowKeyArg ?? selectedRowKey;
     if (!canEdit || !targetKey) return;
-    if (targetKey.startsWith('new-')) {
-      setNewRows((prev) => prev.filter((item) => item.key !== targetKey));
-      return;
-    }
-    const idx = Number(targetKey.slice(4));
-    setDeletedRows((prev) => {
-      const next = new Set(prev);
-      if (next.has(idx)) next.delete(idx);
-      else next.add(idx);
-      return next;
+    applyMutation('标记/取消删除行', (draft) => {
+      if (targetKey.startsWith('new-')) {
+        draft.newRows = draft.newRows.filter((item) => item.key !== targetKey);
+        delete draft.pendingBlobs[targetKey];
+        delete draft.pendingHex[targetKey];
+        delete draft.defaultCells[targetKey];
+        return draft;
+      }
+      const idx = Number(targetKey.slice(4));
+      if (draft.deletedRows.has(idx)) draft.deletedRows.delete(idx);
+      else draft.deletedRows.add(idx);
+      return draft;
     });
+  }
+
+  function deleteCheckedRows() {
+    if (!canEdit || checkedRowKeys.size === 0) return;
+    const keys = Array.from(checkedRowKeys);
+    applyMutation(`批量删除 ${keys.length} 行`, (draft) => {
+      for (const rk of keys) {
+        if (rk.startsWith('new-')) {
+          draft.newRows = draft.newRows.filter((item) => item.key !== rk);
+          delete draft.pendingBlobs[rk];
+          delete draft.pendingHex[rk];
+          delete draft.defaultCells[rk];
+        } else {
+          draft.deletedRows.add(Number(rk.slice(4)));
+        }
+      }
+      return draft;
+    });
+    setCheckedRowKeys(new Set());
+    setNotice(`已标记删除 ${keys.length} 行。`);
   }
 
   async function copySelection(format: 'cell' | 'tsv' | 'csv' | 'json' | 'insert' | 'update' | 'where_in', rowIndex: number, colIndex: number) {
@@ -1030,6 +1467,268 @@ export function DbDataGrid({
     }
   }
 
+  async function copySelectedRectAsTsv() {
+    if (selectedRect) {
+      const lines: string[] = [];
+      for (let r = selectedRect.r1; r <= selectedRect.r2; r++) {
+        const rec = combinedRows[r];
+        if (!rec) continue;
+        const vals: string[] = [];
+        for (let c = selectedRect.c1; c <= selectedRect.c2; c++) {
+          const origCol = visibleColumnIndices[c];
+          if (origCol === undefined) continue;
+          const v = rec.cells[origCol] ?? null;
+          vals.push(v === null ? 'NULL' : cellToPlainText(v).replace(/\t/g, ' ').replace(/\r?\n/g, ' '));
+        }
+        lines.push(vals.join('\t'));
+      }
+      try {
+        await writeClipboardText(api, lines.join('\n'));
+        const rowsN = selectedRect.r2 - selectedRect.r1 + 1;
+        const colsN = selectedRect.c2 - selectedRect.c1 + 1;
+        setNotice(`已复制选区（${rowsN}×${colsN}）为 TSV。`);
+      } catch (cause) {
+        setError(faultText(cause));
+      }
+      return;
+    }
+    if (checkedRowKeys.size > 0) {
+      const colNames = visibleColumnIndices.map((ci) => columns[ci]?.name ?? '');
+      const selectedData = combinedRows
+        .filter((r) => checkedRowKeys.has(r.rowKey))
+        .map((r) => visibleColumnIndices.map((ci) => r.cells[ci] ?? null));
+      try {
+        await writeClipboardText(api, serializeRowsToTsv(colNames, selectedData));
+        setNotice(`已复制 ${selectedData.length} 个已勾选行为 TSV。`);
+      } catch (cause) {
+        setError(faultText(cause));
+      }
+    }
+  }
+
+  function batchUpdateSelection(mode: 'value' | 'empty' | 'null' | 'default', fillVal = '') {
+    if (!canEdit) {
+      setNotice(readOnly ? '当前连接处于只读模式，禁止修改表数据。' : '当前表缺少主键或不可编辑。');
+      return;
+    }
+    if (!selectedRect) return;
+    let updatedCells = 0;
+    let skippedGenerated = 0;
+    const rawRows = data?.rows ?? [];
+
+    const label = mode === 'null'
+      ? '批量设为 NULL'
+      : mode === 'empty'
+        ? '批量清空选区'
+        : mode === 'default'
+          ? '批量设为 DEFAULT'
+          : '批量填充选区';
+
+    applyMutation(label, (draft) => {
+      for (let r = selectedRect.r1; r <= selectedRect.r2; r++) {
+        const rec = combinedRows[r];
+        if (!rec) continue;
+        if (!rec.isNew && draft.deletedRows.has(rec.sourceIndex)) continue;
+        for (let c = selectedRect.c1; c <= selectedRect.c2; c++) {
+          const origCol = visibleColumnIndices[c];
+          const col = origCol !== undefined ? columns[origCol] : undefined;
+          if (!col) continue;
+          if (generatedColumns.has(col.name)) {
+            skippedGenerated++;
+            continue;
+          }
+          if (draft.pendingBlobs[rec.rowKey]) {
+            delete draft.pendingBlobs[rec.rowKey][origCol];
+            if (Object.keys(draft.pendingBlobs[rec.rowKey]).length === 0) delete draft.pendingBlobs[rec.rowKey];
+          }
+          if (draft.pendingHex[rec.rowKey]) {
+            delete draft.pendingHex[rec.rowKey][origCol];
+            if (Object.keys(draft.pendingHex[rec.rowKey]).length === 0) delete draft.pendingHex[rec.rowKey];
+          }
+
+          if (mode === 'default') {
+            const set = new Set(draft.defaultCells[rec.rowKey] ?? []);
+            set.add(origCol);
+            draft.defaultCells[rec.rowKey] = set;
+            if (rec.isNew) {
+              const nr = draft.newRows.find((item) => item.key === rec.rowKey);
+              if (nr) nr.cells[origCol] = null;
+            } else {
+              const colDef = colDefByName.get(col.name);
+              if (colDef?.defaultValue !== undefined && !colDef.defaultIsExpr) {
+                draft.edits[rec.sourceIndex] = { ...(draft.edits[rec.sourceIndex] ?? {}), [origCol]: stripSqlDefaultQuotes(colDef.defaultValue) };
+              } else if (col.nullable) {
+                draft.edits[rec.sourceIndex] = { ...(draft.edits[rec.sourceIndex] ?? {}), [origCol]: null };
+              }
+            }
+            updatedCells++;
+            continue;
+          }
+
+          if (draft.defaultCells[rec.rowKey]) {
+            draft.defaultCells[rec.rowKey].delete(origCol);
+            if (draft.defaultCells[rec.rowKey].size === 0) delete draft.defaultCells[rec.rowKey];
+          }
+          const nextValue: DbCellValue = mode === 'null' ? null : mode === 'empty' ? '' : fillVal;
+          if (rec.isNew) {
+            const nr = draft.newRows.find((item) => item.key === rec.rowKey);
+            if (nr) {
+              nr.cells[origCol] = nextValue;
+              updatedCells++;
+            }
+          } else {
+            const origVal = rawRows[rec.sourceIndex]?.[origCol] ?? null;
+            const rowMap = { ...(draft.edits[rec.sourceIndex] ?? {}) };
+            if (nextValue === origVal) delete rowMap[origCol];
+            else rowMap[origCol] = nextValue;
+            if (Object.keys(rowMap).length === 0) delete draft.edits[rec.sourceIndex];
+            else draft.edits[rec.sourceIndex] = rowMap;
+            updatedCells++;
+          }
+        }
+      }
+      return updatedCells > 0 ? draft : null;
+    });
+
+    if (updatedCells > 0 || skippedGenerated > 0) {
+      const skipMsg = skippedGenerated > 0 ? `，已跳过 ${skippedGenerated} 个生成列只读单元格` : '';
+      setNotice(`已对选区更新 ${updatedCells} 个单元格${skipMsg}。`);
+    }
+  }
+
+  const applyTsvPaste = useCallback((rawText: string) => {
+    if (!canEdit) {
+      setNotice(readOnly ? '当前连接处于只读模式，禁止粘贴数据。' : '当前表缺少主键或不可编辑。');
+      return;
+    }
+    const matrix = parseTsvMatrix(rawText);
+    if (matrix.length === 0) return;
+
+    const currentRowIdx = Math.max(0, combinedRows.findIndex((r) => r.rowKey === selectedRowKey));
+    const currentDisplayCol = Math.max(0, visibleColumnIndices.indexOf(selectedColIndex));
+    const startRow = selectedRect ? selectedRect.r1 : currentRowIdx;
+    const startDisplayCol = selectedRect ? selectedRect.c1 : currentDisplayCol;
+    const rawRows = data?.rows ?? [];
+
+    let pastedCells = 0;
+    let skippedGenerated = 0;
+    let appendedRows = 0;
+    let updatedExistingRows = 0;
+
+    applyMutation('粘贴 TSV 数据', (draft) => {
+      const touchedExisting = new Set<string>();
+      const baseExistingCount = rawRows.length;
+      const initialNewCount = draft.newRows.length;
+      const existingTotal = baseExistingCount + initialNewCount;
+
+      for (let dr = 0; dr < matrix.length; dr++) {
+        const targetRowIdx = startRow + dr;
+        const rowVals = matrix[dr];
+        const isAppend = targetRowIdx >= existingTotal;
+
+        let newRowEntry: { key: string; cells: DbCellValue[] } | undefined;
+        if (isAppend) {
+          const key = `new-paste-${Date.now()}-${dr}-${Math.random().toString(36).slice(2, 6)}`;
+          const defaultSet = new Set<number>();
+          const cells = columns.map((col, ci) => {
+            const colDef = colDefByName.get(col.name);
+            if (col.autoIncrement || colDef?.autoIncrement) {
+              defaultSet.add(ci);
+              return null;
+            }
+            if (generatedColumns.has(col.name)) return null;
+            return col.nullable ? null : '';
+          });
+          newRowEntry = { key, cells };
+          draft.newRows.push(newRowEntry);
+          if (defaultSet.size > 0) draft.defaultCells[key] = defaultSet;
+          appendedRows++;
+        }
+
+        for (let dc = 0; dc < rowVals.length; dc++) {
+          const targetDisplayCol = startDisplayCol + dc;
+          if (targetDisplayCol >= visibleColumnIndices.length) break;
+          const origCol = visibleColumnIndices[targetDisplayCol];
+          const col = columns[origCol];
+          if (!col) continue;
+          if (generatedColumns.has(col.name)) {
+            skippedGenerated++;
+            continue;
+          }
+
+          const val = rowVals[dc];
+          if (isAppend && newRowEntry) {
+            newRowEntry.cells[origCol] = val;
+            if (draft.defaultCells[newRowEntry.key]?.has(origCol)) {
+              draft.defaultCells[newRowEntry.key].delete(origCol);
+              if (draft.defaultCells[newRowEntry.key].size === 0) delete draft.defaultCells[newRowEntry.key];
+            }
+            pastedCells++;
+          } else if (targetRowIdx < baseExistingCount) {
+            if (draft.deletedRows.has(targetRowIdx)) continue;
+            const rk = `row-${targetRowIdx}`;
+            const origVal = rawRows[targetRowIdx]?.[origCol] ?? null;
+            const rowMap = { ...(draft.edits[targetRowIdx] ?? {}) };
+            if (val === origVal) delete rowMap[origCol];
+            else rowMap[origCol] = val;
+            if (Object.keys(rowMap).length === 0) delete draft.edits[targetRowIdx];
+            else draft.edits[targetRowIdx] = rowMap;
+
+            if (draft.defaultCells[rk]) {
+              draft.defaultCells[rk].delete(origCol);
+              if (draft.defaultCells[rk].size === 0) delete draft.defaultCells[rk];
+            }
+            if (draft.pendingHex[rk]) {
+              delete draft.pendingHex[rk][origCol];
+              if (Object.keys(draft.pendingHex[rk]).length === 0) delete draft.pendingHex[rk];
+            }
+            touchedExisting.add(rk);
+            pastedCells++;
+          } else {
+            const nrIdx = targetRowIdx - baseExistingCount;
+            const targetNew = draft.newRows[nrIdx];
+            if (targetNew) {
+              targetNew.cells[origCol] = val;
+              if (draft.defaultCells[targetNew.key]?.has(origCol)) {
+                draft.defaultCells[targetNew.key].delete(origCol);
+                if (draft.defaultCells[targetNew.key].size === 0) delete draft.defaultCells[targetNew.key];
+              }
+              touchedExisting.add(targetNew.key);
+              pastedCells++;
+            }
+          }
+        }
+      }
+      updatedExistingRows = touchedExisting.size;
+      return pastedCells > 0 || appendedRows > 0 ? draft : null;
+    });
+
+    const skipText = skippedGenerated > 0 ? `，已跳过 ${skippedGenerated} 个生成列只读单元格` : '';
+    setNotice(`已粘贴 ${pastedCells} 个单元格（覆盖 ${updatedExistingRows} 行，追加 ${appendedRows} 行${skipText}）。`);
+  }, [applyMutation, canEdit, colDefByName, columns, combinedRows, data?.rows, generatedColumns, readOnly, selectedColIndex, selectedRect, selectedRowKey, visibleColumnIndices]);
+
+  async function handleToolbarPaste() {
+    if (!canEdit) return;
+    try {
+      const text = await readClipboardText(api);
+      if (!text) {
+        setNotice('剪贴板为空，无可粘贴内容。');
+        return;
+      }
+      applyTsvPaste(text);
+    } catch (cause) {
+      setError(faultText(cause));
+    }
+  }
+
+  function handlePanePaste(event: ReactClipboardEvent<HTMLDivElement>) {
+    if (isEditableElementFocused(event.target) || editingCell) return;
+    const text = event.clipboardData?.getData('text/plain');
+    if (!text) return;
+    event.preventDefault();
+    applyTsvPaste(text);
+  }
+
   function quickFilterByCell(rowIndex: number, colIndex: number, operator: 'eq' | 'neq') {
     const rec = combinedRows[rowIndex];
     const col = columns[colIndex];
@@ -1039,8 +1738,10 @@ export function DbDataGrid({
       ? { column: col.name, operator: operator === 'eq' ? 'is_null' : 'is_not_null', logic: 'AND' }
       : { column: col.name, operator, value: val, logic: 'AND' };
     const nextFilters = [...appliedFilters, filter];
+    setFilterMode('simple');
     setDraftFilters(nextFilters);
     setAppliedFilters(nextFilters);
+    setAppliedFilterGroup(undefined);
     setFilterBarOpen(true);
     setOffset(0);
     void loadData({ nextOffset: 0, nextFilters });
@@ -1086,21 +1787,18 @@ export function DbDataGrid({
   function runBatchReplace() {
     if (!canEdit || !findText) return;
     const colIdx = Math.min(findColIndex, Math.max(0, columns.length - 1));
+    const targetCol = columns[colIdx];
+    if (targetCol && generatedColumns.has(targetCol.name)) {
+      setNotice(`列 ${targetCol.name} 为生成列（只读），禁止批量替换。`);
+      return;
+    }
     const needle = matchCase ? findText : findText.toLowerCase();
-    // Snapshot for undo
-    const prevEdits: Record<number, Record<number, DbCellValue>> = {};
-    for (const [k, v] of Object.entries(edits)) prevEdits[Number(k)] = { ...v };
-    const prevNewRows = newRows.map((nr) => ({ key: nr.key, cells: [...nr.cells] }));
-
-    const nextEdits: Record<number, Record<number, DbCellValue>> = {};
-    for (const [k, v] of Object.entries(edits)) nextEdits[Number(k)] = { ...v };
+    const prevSnapshot = cloneMutationState(mutationRef.current);
     let replacedCount = 0;
 
     const replaceInText = (src: string): string | undefined => {
       const hay = matchCase ? src : src.toLowerCase();
-      if (exactCell) {
-        return hay === needle ? replaceText : undefined;
-      }
+      if (exactCell) return hay === needle ? replaceText : undefined;
       if (!hay.includes(needle)) return undefined;
       if (matchCase) return src.split(findText).join(replaceText);
       const escaped = findText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1108,68 +1806,103 @@ export function DbDataGrid({
     };
 
     const rawRows = data?.rows ?? [];
-    for (let i = 0; i < rawRows.length; i++) {
-      if (deletedRows.has(i)) continue;
-      const curVal = nextEdits[i] && colIdx in nextEdits[i] ? nextEdits[i][colIdx] : rawRows[i][colIdx];
-      if (curVal === null || curVal === undefined || isLobRef(curVal)) continue;
-      const replaced = replaceInText(String(curVal));
-      if (replaced !== undefined && replaced !== String(curVal)) {
-        const rowMap = { ...(nextEdits[i] ?? {}) };
-        if (replaced === rawRows[i][colIdx]) delete rowMap[colIdx];
-        else rowMap[colIdx] = replaced;
-        if (Object.keys(rowMap).length === 0) delete nextEdits[i];
-        else nextEdits[i] = rowMap;
-        replacedCount++;
+    applyMutation(`批量替换列 ${targetCol?.name ?? ''}`, (draft) => {
+      for (let i = 0; i < rawRows.length; i++) {
+        if (draft.deletedRows.has(i)) continue;
+        const curVal = draft.edits[i] && colIdx in draft.edits[i] ? draft.edits[i][colIdx] : rawRows[i][colIdx];
+        if (curVal === null || curVal === undefined || isLobRef(curVal)) continue;
+        const replaced = replaceInText(String(curVal));
+        if (replaced !== undefined && replaced !== String(curVal)) {
+          const rowMap = { ...(draft.edits[i] ?? {}) };
+          if (replaced === rawRows[i][colIdx]) delete rowMap[colIdx];
+          else rowMap[colIdx] = replaced;
+          if (Object.keys(rowMap).length === 0) delete draft.edits[i];
+          else draft.edits[i] = rowMap;
+          replacedCount++;
+        }
       }
-    }
 
-    const nextNewRows = newRows.map((nr) => {
-      const curVal = nr.cells[colIdx];
-      if (curVal === null || curVal === undefined || isLobRef(curVal)) return nr;
-      const replaced = replaceInText(String(curVal));
-      if (replaced !== undefined && replaced !== String(curVal)) {
-        replacedCount++;
-        return { ...nr, cells: nr.cells.map((v, idx) => (idx === colIdx ? replaced : v)) };
+      for (const nr of draft.newRows) {
+        const curVal = nr.cells[colIdx];
+        if (curVal === null || curVal === undefined || isLobRef(curVal)) continue;
+        const replaced = replaceInText(String(curVal));
+        if (replaced !== undefined && replaced !== String(curVal)) {
+          nr.cells[colIdx] = replaced;
+          replacedCount++;
+        }
       }
-      return nr;
+      return replacedCount > 0 ? draft : null;
     });
 
     if (replacedCount === 0) {
       setNotice('当前页指定列未匹配到可替换的单元格。');
       return;
     }
-    setReplaceUndo({ edits: prevEdits, newRows: prevNewRows, replacedCount });
-    setEdits(nextEdits);
-    setNewRows(nextNewRows);
+    setReplaceUndo({ state: prevSnapshot, replacedCount });
     setNotice(`已在当前页替换 ${replacedCount} 处（已进入暂存修改队列，可撤销或提交更改）。`);
   }
 
   function undoLastReplace() {
     if (!replaceUndo) return;
-    setEdits(replaceUndo.edits);
-    setNewRows(replaceUndo.newRows);
+    commitMutationStateToReact(cloneMutationState(replaceUndo.state));
     setNotice(`已撤销上次批量替换（${replaceUndo.replacedCount} 处）。`);
     setReplaceUndo(undefined);
   }
 
-  function handleCellContextMenu(event: ReactMouseEvent, rowIndex: number, colIndex: number) {
+  function handleCellContextMenu(event: ReactMouseEvent, rowIndex: number, origColIndex: number) {
     event.preventDefault();
     const rec = combinedRows[rowIndex];
     if (rec) setSelectedRowKey(rec.rowKey);
-    setSelectedColIndex(colIndex);
-    setContextMenu({ x: Math.min(event.clientX, window.innerWidth - 220), y: Math.min(event.clientY, window.innerHeight - 280), rowIndex, colIndex });
+    setSelectedColIndex(origColIndex);
+    setContextMenu({
+      x: Math.min(event.clientX, window.innerWidth - 230),
+      y: Math.min(event.clientY, window.innerHeight - 340),
+      rowIndex,
+      colIndex: origColIndex,
+    });
   }
+
+  const activeFilterCount = appliedFilterGroup
+    ? countFilterGroupConditions(appliedFilterGroup)
+    : appliedFilters.length;
+  const groupSummaryPreview = useMemo(() => (
+    filterMode === 'group' ? formatFilterGroupSummary(draftFilterGroup) : ''
+  ), [draftFilterGroup, filterMode]);
+
+  const allRowsChecked = combinedRows.length > 0 && checkedRowKeys.size === combinedRows.length;
 
   return (
     <div
       className="db-grid-pane"
+      tabIndex={-1}
+      style={{ position: 'relative' }}
+      onPaste={handlePanePaste}
       onKeyDown={(e) => {
-        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        const mod = e.ctrlKey || e.metaKey;
+        const keyLower = e.key.toLowerCase();
+        if (mod && keyLower === 's') {
           e.preventDefault();
           if (dirtyCount > 0) void applyChanges(false);
-        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'h') {
+          return;
+        }
+        if (mod && keyLower === 'h') {
           e.preventDefault();
           setFindReplaceOpen((v) => !v);
+          return;
+        }
+        if (isEditableElementFocused(e.target) || editingCell) return;
+        if (mod && keyLower === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          handleUndo();
+        } else if (mod && (keyLower === 'y' || (keyLower === 'z' && e.shiftKey))) {
+          e.preventDefault();
+          handleRedo();
+        } else if (mod && keyLower === 'c') {
+          const nativeSel = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+          if (!nativeSel && (selectedRect || checkedRowKeys.size > 0)) {
+            e.preventDefault();
+            void copySelectedRectAsTsv();
+          }
         }
       }}
     >
@@ -1180,16 +1913,19 @@ export function DbDataGrid({
           </button>
           <button
             type="button"
-            className={`db-tb-btn${filterBarOpen || appliedFilters.length > 0 ? ' is-active' : ''}`}
+            className={`db-tb-btn${filterBarOpen || activeFilterCount > 0 ? ' is-active' : ''}`}
             onClick={() => {
-              if (!filterBarOpen && draftFilters.length === 0 && columns[0]) {
+              if (!filterBarOpen && filterMode === 'simple' && draftFilters.length === 0 && columns[0]) {
                 setDraftFilters([{ column: columns[0].name, operator: 'eq', value: '', logic: 'AND' }]);
+              }
+              if (!filterBarOpen && filterMode === 'group' && draftFilterGroup.conditions.length === 0 && columns[0]) {
+                setDraftFilterGroup({ logic: 'AND', conditions: [{ column: columns[0].name, operator: 'eq', value: '' }] });
               }
               setFilterBarOpen((v) => !v);
             }}
           >
             <Filter size={14} aria-hidden="true" />
-            <span>筛选{appliedFilters.length > 0 ? ` (${appliedFilters.length})` : ''}</span>
+            <span>筛选{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}</span>
           </button>
           <button
             type="button"
@@ -1202,12 +1938,44 @@ export function DbDataGrid({
           >
             <Replace size={14} aria-hidden="true" /><span>查找替换</span>
           </button>
+          <button
+            type="button"
+            className={`db-tb-btn${colPickerOpen || hiddenColumns.size > 0 || pinnedColumns.length > 0 ? ' is-active' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              setColPickerOpen((v) => !v);
+            }}
+            title="列显示、隐藏、冻结与排序顺序管理"
+          >
+            <Columns3 size={14} aria-hidden="true" />
+            <span>
+              列管理{hiddenColumns.size > 0 ? ` (${visibleColumnIndices.length}/${columns.length})` : ''}
+            </span>
+          </button>
           <span className="db-tb-sep" />
           <button type="button" className="db-tb-btn" disabled={!canEdit} onClick={addNewRow} title="插入新行">
             <Plus size={14} aria-hidden="true" /><span>新增行</span>
           </button>
+          <button
+            type="button"
+            className="db-tb-btn"
+            disabled={!canEdit || !selectedRecord}
+            onClick={() => duplicateRow()}
+            title="复制当前行为新待插入行"
+          >
+            <CopyPlus size={14} aria-hidden="true" /><span>复制行</span>
+          </button>
           <button type="button" className="db-tb-btn" disabled={!canEdit || !selectedRowKey} onClick={() => toggleDeleteSelectedRow()} title="标记删除当前行">
             <Trash2 size={14} aria-hidden="true" /><span>删除行</span>
+          </button>
+          <button type="button" className="db-tb-btn" disabled={!canEdit} onClick={() => void handleToolbarPaste()} title="从剪贴板粘贴 Excel/TSV 数据 (Ctrl+V)">
+            <ClipboardPaste size={14} aria-hidden="true" /><span>粘贴</span>
+          </button>
+          <button type="button" className="db-tb-btn" disabled={undoStack.length === 0} onClick={handleUndo} title="撤销 (Ctrl+Z)">
+            <Undo2 size={14} aria-hidden="true" /><span>撤销</span>
+          </button>
+          <button type="button" className="db-tb-btn" disabled={redoStack.length === 0} onClick={handleRedo} title="重做 (Ctrl+Y)">
+            <Redo2 size={14} aria-hidden="true" /><span>重做</span>
           </button>
           <button
             type="button"
@@ -1219,12 +1987,8 @@ export function DbDataGrid({
             <span>提交更改{dirtyCount > 0 ? ` (${dirtyCount})` : ''}</span>
           </button>
           {dirtyCount > 0 && (
-            <button
-              type="button"
-              className="db-tb-btn"
-              onClick={() => { setEdits({}); setNewRows([]); setDeletedRows(new Set()); setPendingBlobs({}); setReplaceUndo(undefined); }}
-            >
-              <Undo2 size={14} aria-hidden="true" /><span>放弃修改</span>
+            <button type="button" className="db-tb-btn" onClick={resetAllMutations}>
+              <RotateCcw size={14} aria-hidden="true" /><span>放弃修改</span>
             </button>
           )}
         </div>
@@ -1289,100 +2053,328 @@ export function DbDataGrid({
         </div>
       </div>
 
+      {colPickerOpen && (
+        <ColumnVisibilityPopover
+          columns={columns}
+          columnOrder={effectiveColumnOrder}
+          hiddenColumns={hiddenColumns}
+          pinnedColumns={pinnedColumns}
+          onToggleVisibility={toggleColumnVisibility}
+          onShowAll={() => setHiddenColumns(new Set())}
+          onResetLayout={() => {
+            setColumnOrder(columns.map((_, idx) => idx));
+            setHiddenColumns(new Set());
+            setPinnedColumns([]);
+            setColumnWidths({});
+          }}
+          onTogglePin={togglePinColumn}
+          onMoveColumn={moveColumnByDelta}
+          onClose={() => setColPickerOpen(false)}
+        />
+      )}
+
+      {sorts.length > 0 && (
+        <div
+          className="db-filter-bar"
+          aria-label="多列排序栏"
+          style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, padding: '4px 8px' }}
+        >
+          <span style={{ fontSize: '0.74rem', color: 'var(--muted)' }}>排序优先级：</span>
+          {sorts.map((s, idx) => (
+            <span
+              key={s.column}
+              className="db-muted-chip"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 6px', borderRadius: 4, border: '1px solid var(--line, #3a3a45)' }}
+            >
+              <button
+                type="button"
+                className="db-col-header-btn"
+                title="切换升序/降序"
+                onClick={() => flipSortDirection(s.column)}
+              >
+                <span>{idx + 1}. {s.column} {s.direction === 'asc' ? '↑' : '↓'}</span>
+              </button>
+              <button
+                type="button"
+                className="rd-icon"
+                aria-label={`移除排序 ${s.column}`}
+                onClick={() => removeSortColumn(s.column)}
+              >
+                <X size={11} aria-hidden="true" />
+              </button>
+            </span>
+          ))}
+          {columns.some((c) => !sorts.some((s) => s.column === c.name)) && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <select
+                aria-label="追加次级排序列"
+                value={secondarySortCol || columns.find((c) => !sorts.some((s) => s.column === c.name))?.name || ''}
+                onChange={(e) => setSecondarySortCol(e.currentTarget.value)}
+                style={{ minHeight: 24, fontSize: '0.74rem' }}
+              >
+                {columns
+                  .filter((c) => !sorts.some((s) => s.column === c.name))
+                  .map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
+              </select>
+              <button
+                type="button"
+                className="db-tb-btn"
+                onClick={() => {
+                  const target = secondarySortCol && !sorts.some((s) => s.column === secondarySortCol)
+                    ? secondarySortCol
+                    : columns.find((c) => !sorts.some((s) => s.column === c.name))?.name;
+                  if (target) toggleSort(target, true);
+                }}
+              >
+                <Plus size={12} aria-hidden="true" />追加排序
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            className="db-tb-btn"
+            onClick={() => {
+              setSorts([]);
+              setOffset(0);
+              void loadData({ nextOffset: 0, nextSorts: [] });
+            }}
+          >
+            清空排序
+          </button>
+        </div>
+      )}
+
+      {(rectCellCount > 1 || checkedRowKeys.size > 0) && viewMode === 'grid' && (
+        <div
+          className="db-filter-bar"
+          aria-label="多选批量操作栏"
+          style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, padding: '4px 8px' }}
+        >
+          {rectCellCount > 1 && selectedRect && (
+            <>
+              <span className="db-muted-chip">
+                已选区域 {selectedRect.r2 - selectedRect.r1 + 1}×{selectedRect.c2 - selectedRect.c1 + 1}（{rectCellCount} 格）
+              </span>
+              <button type="button" className="db-tb-btn" onClick={() => void copySelectedRectAsTsv()}>
+                <Copy size={12} aria-hidden="true" />复制选区 (TSV)
+              </button>
+              {canEdit && (
+                <>
+                  <input
+                    aria-label="批量填充值"
+                    placeholder="输入批量填充值…"
+                    value={batchFillValue}
+                    onChange={(e) => setBatchFillValue(e.currentTarget.value)}
+                    style={{ minHeight: 24, padding: '2px 6px', fontSize: '0.75rem', width: 130 }}
+                  />
+                  <button type="button" className="db-tb-btn is-primary" onClick={() => batchUpdateSelection('value', batchFillValue)}>
+                    批量填充
+                  </button>
+                  <button type="button" className="db-tb-btn" onClick={() => batchUpdateSelection('empty')}>
+                    批量清空
+                  </button>
+                  <button type="button" className="db-tb-btn" onClick={() => batchUpdateSelection('null')}>
+                    批量 SET NULL
+                  </button>
+                  <button type="button" className="db-tb-btn" onClick={() => batchUpdateSelection('default')}>
+                    批量 DEFAULT
+                  </button>
+                </>
+              )}
+            </>
+          )}
+          {checkedRowKeys.size > 0 && (
+            <>
+              <span className="db-muted-chip">已勾选 {checkedRowKeys.size} 行</span>
+              <button type="button" className="db-tb-btn" onClick={() => void copySelectedRectAsTsv()}>
+                <Copy size={12} aria-hidden="true" />复制已勾选行
+              </button>
+              {canEdit && (
+                <button type="button" className="db-tb-btn is-danger" onClick={deleteCheckedRows}>
+                  <Trash2 size={12} aria-hidden="true" />删除已勾选行
+                </button>
+              )}
+              <button type="button" className="db-tb-btn" onClick={() => setCheckedRowKeys(new Set())}>
+                取消勾选
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {filterBarOpen && (
         <div className="db-filter-bar" aria-label="多条件筛选栏">
-          {draftFilters.map((flt, idx) => {
-            const opMeta = FILTER_OPERATORS.find((o) => o.value === flt.operator) ?? FILTER_OPERATORS[0];
-            return (
-              <div key={idx} className="db-filter-row">
-                {idx > 0 && (
-                  <select
-                    aria-label="逻辑关系"
-                    value={flt.logic ?? 'AND'}
-                    onChange={(e) => {
-                      const nextLogic = e.currentTarget.value as 'AND' | 'OR';
-                      setDraftFilters((prev) => prev.map((f, i) => (i === idx ? { ...f, logic: nextLogic } : f)));
-                    }}
-                  >
-                    <option value="AND">AND</option>
-                    <option value="OR">OR</option>
-                  </select>
-                )}
-                <select
-                  aria-label="筛选列"
-                  value={flt.column}
-                  onChange={(e) => {
-                    const nextColumn = e.currentTarget.value;
-                    setDraftFilters((prev) => prev.map((f, i) => (i === idx ? { ...f, column: nextColumn } : f)));
-                  }}
-                >
-                  {columns.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
-                </select>
-                <select
-                  aria-label="筛选操作符"
-                  value={flt.operator}
-                  onChange={(e) => {
-                    const nextOperator = e.currentTarget.value as DbFilterOperator;
-                    setDraftFilters((prev) => prev.map((f, i) => (i === idx ? { ...f, operator: nextOperator } : f)));
-                  }}
-                >
-                  {FILTER_OPERATORS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-                </select>
-                {opMeta.needsValue && (
-                  <input
-                    aria-label="筛选值"
-                    placeholder={flt.operator === 'in' || flt.operator === 'not_in' ? '多个值用逗号分隔，如 a,b,c' : '输入匹配值…'}
-                    value={flt.value === null || flt.value === undefined ? '' : String(flt.value)}
-                    onChange={(e) => {
-                      const nextValue = e.currentTarget.value;
-                      setDraftFilters((prev) => prev.map((f, i) => (i === idx ? { ...f, value: nextValue } : f)));
-                    }}
-                  />
-                )}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+            <div className="db-toolbar-group" role="group" aria-label="筛选模式切换">
+              <button
+                type="button"
+                aria-pressed={filterMode === 'simple'}
+                className={`db-tb-btn${filterMode === 'simple' ? ' is-active' : ''}`}
+                onClick={() => {
+                  if (filterMode === 'group') {
+                    setDraftFilters(filterGroupToFlatFilters(draftFilterGroup));
+                  }
+                  setFilterMode('simple');
+                }}
+              >
+                简单模式
+              </button>
+              <button
+                type="button"
+                aria-pressed={filterMode === 'group'}
+                className={`db-tb-btn${filterMode === 'group' ? ' is-active' : ''}`}
+                onClick={() => {
+                  if (filterMode === 'simple') {
+                    setDraftFilterGroup(flatFiltersToFilterGroup(draftFilters, columns[0]?.name ?? ''));
+                  }
+                  setFilterMode('group');
+                }}
+              >
+                嵌套分组
+              </button>
+            </div>
+            {filterMode === 'group' && groupSummaryPreview && (
+              <code style={{ fontSize: '0.73rem', color: 'var(--muted)' }}>
+                条件预览：{groupSummaryPreview}
+              </code>
+            )}
+          </div>
+
+          {filterMode === 'simple' ? (
+            <>
+              {draftFilters.map((flt, idx) => {
+                const opMeta = FILTER_OPERATORS.find((o) => o.value === flt.operator) ?? FILTER_OPERATORS[0];
+                return (
+                  <div key={idx} className="db-filter-row">
+                    {idx > 0 && (
+                      <select
+                        aria-label="逻辑关系"
+                        value={flt.logic ?? 'AND'}
+                        onChange={(e) => {
+                          const nextLogic = e.currentTarget.value as 'AND' | 'OR';
+                          setDraftFilters((prev) => prev.map((f, i) => (i === idx ? { ...f, logic: nextLogic } : f)));
+                        }}
+                      >
+                        <option value="AND">AND</option>
+                        <option value="OR">OR</option>
+                      </select>
+                    )}
+                    <select
+                      aria-label="筛选列"
+                      value={flt.column}
+                      onChange={(e) => {
+                        const nextColumn = e.currentTarget.value;
+                        setDraftFilters((prev) => prev.map((f, i) => (i === idx ? { ...f, column: nextColumn } : f)));
+                      }}
+                    >
+                      {columns.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
+                    </select>
+                    <select
+                      aria-label="筛选操作符"
+                      value={flt.operator}
+                      onChange={(e) => {
+                        const nextOperator = e.currentTarget.value as DbFilterOperator;
+                        setDraftFilters((prev) => prev.map((f, i) => (i === idx ? { ...f, operator: nextOperator } : f)));
+                      }}
+                    >
+                      {FILTER_OPERATORS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                    </select>
+                    {opMeta.needsValue && (
+                      <input
+                        aria-label="筛选值"
+                        placeholder={flt.operator === 'in' || flt.operator === 'not_in' ? '多个值用逗号分隔，如 a,b,c' : '输入匹配值…'}
+                        value={flt.value === null || flt.value === undefined ? '' : String(flt.value)}
+                        onChange={(e) => {
+                          const nextValue = e.currentTarget.value;
+                          setDraftFilters((prev) => prev.map((f, i) => (i === idx ? { ...f, value: nextValue } : f)));
+                        }}
+                      />
+                    )}
+                    <button
+                      type="button"
+                      className="rd-icon"
+                      aria-label="移除条件"
+                      onClick={() => setDraftFilters((prev) => prev.filter((_, i) => i !== idx))}
+                    >
+                      <X size={13} aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
+              <div className="db-filter-actions">
                 <button
                   type="button"
-                  className="rd-icon"
-                  aria-label="移除条件"
-                  onClick={() => setDraftFilters((prev) => prev.filter((_, i) => i !== idx))}
+                  className="db-tb-btn"
+                  disabled={columns.length === 0}
+                  onClick={() => setDraftFilters((prev) => [...prev, { column: columns[0].name, operator: 'eq', value: '', logic: 'AND' }])}
                 >
-                  <X size={13} aria-hidden="true" />
+                  <Plus size={13} aria-hidden="true" />添加条件
+                </button>
+                <button
+                  type="button"
+                  className="db-tb-btn is-primary"
+                  onClick={() => {
+                    setAppliedFilters(draftFilters);
+                    setAppliedFilterGroup(undefined);
+                    setOffset(0);
+                    void loadData({ nextOffset: 0, nextFilters: draftFilters });
+                  }}
+                >
+                  应用筛选
+                </button>
+                <button
+                  type="button"
+                  className="db-tb-btn"
+                  onClick={() => {
+                    setDraftFilters([]);
+                    setAppliedFilters([]);
+                    setAppliedFilterGroup(undefined);
+                    setOffset(0);
+                    void loadData({ nextOffset: 0, nextFilters: [], nextFilterGroup: null });
+                  }}
+                >
+                  清空筛选
                 </button>
               </div>
-            );
-          })}
-          <div className="db-filter-actions">
-            <button
-              type="button"
-              className="db-tb-btn"
-              disabled={columns.length === 0}
-              onClick={() => setDraftFilters((prev) => [...prev, { column: columns[0].name, operator: 'eq', value: '', logic: 'AND' }])}
-            >
-              <Plus size={13} aria-hidden="true" />添加条件
-            </button>
-            <button
-              type="button"
-              className="db-tb-btn is-primary"
-              onClick={() => {
-                setAppliedFilters(draftFilters);
-                setOffset(0);
-                void loadData({ nextOffset: 0, nextFilters: draftFilters });
-              }}
-            >
-              应用筛选
-            </button>
-            <button
-              type="button"
-              className="db-tb-btn"
-              onClick={() => {
-                setDraftFilters([]);
-                setAppliedFilters([]);
-                setOffset(0);
-                void loadData({ nextOffset: 0, nextFilters: [] });
-              }}
-            >
-              清空筛选
-            </button>
-          </div>
+            </>
+          ) : (
+            <>
+              <NestedFilterBuilder
+                group={draftFilterGroup}
+                columns={columns}
+                depth={1}
+                onChange={setDraftFilterGroup}
+              />
+              <div className="db-filter-actions">
+                <button
+                  type="button"
+                  className="db-tb-btn is-primary"
+                  onClick={() => {
+                    const normalized = normalizeFilterGroupForRpc(draftFilterGroup);
+                    setAppliedFilterGroup(normalized);
+                    setAppliedFilters([]);
+                    setOffset(0);
+                    void loadData({ nextOffset: 0, nextFilterGroup: normalized ?? null });
+                  }}
+                >
+                  应用筛选
+                </button>
+                <button
+                  type="button"
+                  className="db-tb-btn"
+                  onClick={() => {
+                    setDraftFilterGroup({ logic: 'AND', conditions: [] });
+                    setAppliedFilterGroup(undefined);
+                    setAppliedFilters([]);
+                    setOffset(0);
+                    void loadData({ nextOffset: 0, nextFilterGroup: null });
+                  }}
+                >
+                  清空筛选
+                </button>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -1475,23 +2467,32 @@ export function DbDataGrid({
                   {columns.map((col, ci) => {
                     const val = selectedRecord.cells[ci] ?? null;
                     const fk = fkByColumn.get(col.name);
+                    const isGenerated = generatedColumns.has(col.name);
                     const pendingBlob = pendingBlobs[selectedRecord.rowKey]?.[ci];
+                    const pendingHexVal = pendingHex[selectedRecord.rowKey]?.[ci];
+                    const isDefault = Boolean(defaultCells[selectedRecord.rowKey]?.has(ci));
                     return (
                       <label key={col.name} className="db-form-item">
                         <span>
                           <strong>{col.name}</strong>
-                          <small>{col.dbType}{pendingBlob ? ` · 待上传 BLOB: ${pendingBlob.name}` : ''}</small>
+                          <small>
+                            {col.dbType}
+                            {isGenerated ? ' · 生成列(只读)' : ''}
+                            {pendingBlob ? ` · 待上传 BLOB: ${pendingBlob.name}` : ''}
+                            {pendingHexVal !== undefined ? ` · 待写入 Hex (${bytesLabel(pendingHexVal.length / 2)})` : ''}
+                            {isDefault ? ' · DEFAULT' : ''}
+                          </small>
                         </span>
                         <div className="db-form-input-row">
                           <input
                             aria-label={`表单字段 ${col.name}`}
-                            value={val === null ? '' : cellToPlainText(val)}
+                            value={isDefault ? 'DEFAULT' : val === null ? '' : cellToPlainText(val)}
                             placeholder={val === null ? 'NULL' : '""'}
-                            readOnly={!canEdit || isLobRef(val)}
+                            readOnly={!canEdit || isGenerated || isLobRef(val)}
                             onFocus={() => setSelectedColIndex(ci)}
                             onChange={(e) => setCellValue(selectedRecord.rowKey, ci, e.currentTarget.value)}
                           />
-                          {canEdit && fk && (
+                          {canEdit && !isGenerated && fk && (
                             <button type="button" className="db-tb-btn" onClick={() => setFkTarget({ rowKey: selectedRecord.rowKey, colIndex: ci, fk })}>
                               <Link2 size={12} aria-hidden="true" />外键
                             </button>
@@ -1499,7 +2500,7 @@ export function DbDataGrid({
                           <button type="button" className="db-tb-btn" onClick={() => setViewerCell({ rowKey: selectedRecord.rowKey, colIndex: ci })}>
                             <Eye size={12} aria-hidden="true" />查看
                           </button>
-                          {canEdit && (
+                          {canEdit && !isGenerated && (
                             <button type="button" className="db-tb-btn" onClick={() => setCellValue(selectedRecord.rowKey, ci, null)}>NULL</button>
                           )}
                         </div>
@@ -1538,25 +2539,141 @@ export function DbDataGrid({
               <thead>
                 {tableInstance.getHeaderGroups().map((hg) => (
                   <tr key={hg.id}>
-                    <th className="db-row-num-th" scope="col">#</th>
-                    {hg.headers.map((header, hi) => (
-                      <th key={header.id} scope="col" onClick={() => setSelectedColIndex(hi)}>
-                        {header.isPlaceholder ? null : <tableInstance.FlexRender header={header} />}
-                      </th>
-                    ))}
+                    <th
+                      className="db-row-num-th db-grid-pinned-col"
+                      scope="col"
+                      style={{
+                        position: 'sticky',
+                        top: 0,
+                        left: 0,
+                        zIndex: 5,
+                        width: ROW_GUTTER_WIDTH,
+                        minWidth: ROW_GUTTER_WIDTH,
+                        maxWidth: ROW_GUTTER_WIDTH,
+                        background: 'var(--chrome, #1b1b22)',
+                      }}
+                    >
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <input
+                          type="checkbox"
+                          aria-label="全选本页行"
+                          checked={allRowsChecked}
+                          onChange={(e) => {
+                            if (e.currentTarget.checked) {
+                              setCheckedRowKeys(new Set(combinedRows.map((r) => r.rowKey)));
+                            } else {
+                              setCheckedRowKeys(new Set());
+                            }
+                          }}
+                        />
+                        <span>#</span>
+                      </div>
+                    </th>
+                    {hg.headers.map((header, displayIdx) => {
+                      const origColIndex = visibleColumnIndices[displayIdx];
+                      const col = origColIndex !== undefined ? columns[origColIndex] : undefined;
+                      const colName = col?.name ?? '';
+                      const isPinned = pinnedSet.has(colName);
+                      const pinnedLeft = pinnedLeftOffsets.get(colName);
+                      const customWidth = columnWidths[colName];
+                      const effectiveWidth = customWidth ?? (isPinned ? DEFAULT_COL_WIDTH : undefined);
+                      return (
+                        <th
+                          key={header.id}
+                          scope="col"
+                          data-col-name={colName}
+                          draggable
+                          className={[
+                            isPinned ? 'db-grid-pinned-col' : '',
+                            dragOverColIndex === origColIndex ? 'is-drag-over' : '',
+                          ].filter(Boolean).join(' ') || undefined}
+                          style={{
+                            position: 'sticky',
+                            top: 0,
+                            ...(isPinned && pinnedLeft !== undefined
+                              ? { left: pinnedLeft, zIndex: 4, background: 'var(--chrome, #1b1b22)' }
+                              : { zIndex: 2 }),
+                            ...(effectiveWidth !== undefined
+                              ? { width: effectiveWidth, minWidth: effectiveWidth, maxWidth: effectiveWidth }
+                              : {}),
+                            ...(dragOverColIndex === origColIndex
+                              ? { boxShadow: 'inset 2px 0 0 var(--accent, #3b82f6)' }
+                              : {}),
+                          }}
+                          onClick={() => {
+                            if (origColIndex !== undefined) setSelectedColIndex(origColIndex);
+                          }}
+                          onDragStart={(e) => {
+                            if (isResizingRef.current || origColIndex === undefined) {
+                              e.preventDefault();
+                              return;
+                            }
+                            setDragColIndex(origColIndex);
+                            e.dataTransfer?.setData('text/plain', String(origColIndex));
+                          }}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            if (origColIndex !== undefined && dragOverColIndex !== origColIndex) {
+                              setDragOverColIndex(origColIndex);
+                            }
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            const rawFrom = e.dataTransfer?.getData('text/plain');
+                            const fromIdx = dragColIndex ?? (rawFrom ? Number(rawFrom) : undefined);
+                            if (fromIdx !== undefined && origColIndex !== undefined) {
+                              reorderColumns(fromIdx, origColIndex);
+                            }
+                            setDragColIndex(undefined);
+                            setDragOverColIndex(undefined);
+                          }}
+                          onDragEnd={() => {
+                            setDragColIndex(undefined);
+                            setDragOverColIndex(undefined);
+                          }}
+                        >
+                          {header.isPlaceholder || origColIndex === undefined ? null : renderHeaderContent(origColIndex)}
+                          {colName && (
+                            <span
+                              role="separator"
+                              aria-orientation="vertical"
+                              aria-label={`调整列 ${colName} 宽度`}
+                              className="db-grid-resize-handle"
+                              title="拖拽调整列宽，双击恢复默认宽度"
+                              style={{
+                                position: 'absolute',
+                                right: 0,
+                                top: 0,
+                                bottom: 0,
+                                width: 6,
+                                cursor: 'col-resize',
+                                userSelect: 'none',
+                              }}
+                              onPointerDown={(e) => startColumnResize(e, colName)}
+                              onMouseDown={(e) => startColumnResize(e, colName)}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                resetColumnWidth(colName);
+                              }}
+                              onClick={(e) => e.stopPropagation()}
+                            />
+                          )}
+                        </th>
+                      );
+                    })}
                   </tr>
                 ))}
               </thead>
               <tbody>
                 {tableRows.length === 0 ? (
                   <tr>
-                    <td colSpan={columns.length + 1} className="db-empty-cell">当前页没有数据记录。</td>
+                    <td colSpan={visibleColumnIndices.length + 1} className="db-empty-cell">当前页没有数据记录。</td>
                   </tr>
                 ) : (
                   <>
                     {renderedVirtualRows[0] && renderedVirtualRows[0].start > 0 && (
                       <tr aria-hidden="true">
-                        <td colSpan={columns.length + 1} style={{ height: renderedVirtualRows[0].start, padding: 0, border: 0 }} />
+                        <td colSpan={visibleColumnIndices.length + 1} style={{ height: renderedVirtualRows[0].start, padding: 0, border: 0 }} />
                       </tr>
                     )}
                     {renderedVirtualRows.map((vRow) => {
@@ -1564,8 +2681,14 @@ export function DbDataGrid({
                       if (!row) return null;
                       const rec = row.original;
                       const isDeleted = !rec.isNew && deletedRows.has(rec.sourceIndex);
-                      const isDirtyRow = !rec.isNew && (Boolean(edits[rec.sourceIndex]) || Boolean(pendingBlobs[rec.rowKey]));
+                      const isDirtyRow = !rec.isNew && (
+                        Boolean(edits[rec.sourceIndex]) ||
+                        Boolean(pendingBlobs[rec.rowKey]) ||
+                        Boolean(pendingHex[rec.rowKey]) ||
+                        Boolean(defaultCells[rec.rowKey]?.size)
+                      );
                       const isSelected = selectedRowKey === rec.rowKey;
+                      const isChecked = checkedRowKeys.has(rec.rowKey);
                       return (
                         <tr
                           key={rec.rowKey}
@@ -1578,29 +2701,125 @@ export function DbDataGrid({
                           ].filter(Boolean).join(' ')}
                           onClick={() => setSelectedRowKey(rec.rowKey)}
                         >
-                          <td className="db-row-num-td">
-                            {rec.isNew ? '+' : isDeleted ? '−' : offset + vRow.index + 1}
+                          <td
+                            className="db-row-num-td db-grid-pinned-col"
+                            style={{
+                              position: 'sticky',
+                              left: 0,
+                              zIndex: 2,
+                              width: ROW_GUTTER_WIDTH,
+                              minWidth: ROW_GUTTER_WIDTH,
+                              maxWidth: ROW_GUTTER_WIDTH,
+                              background: 'var(--chrome, #1b1b22)',
+                            }}
+                          >
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <input
+                                type="checkbox"
+                                aria-label={`勾选第 ${vRow.index + 1} 行`}
+                                checked={isChecked}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => {
+                                  const checked = e.currentTarget.checked;
+                                  setCheckedRowKeys((prev) => {
+                                    const next = new Set(prev);
+                                    if (checked) next.add(rec.rowKey);
+                                    else next.delete(rec.rowKey);
+                                    return next;
+                                  });
+                                }}
+                              />
+                              <span>{rec.isNew ? '+' : isDeleted ? '−' : offset + vRow.index + 1}</span>
+                            </div>
                           </td>
-                          {row.getAllCells().map((cell, colIndex) => (
-                            <td
-                              key={cell.id}
-                              onClick={() => {
-                                setSelectedRowKey(rec.rowKey);
-                                setSelectedColIndex(colIndex);
-                                if (viewerCell) setViewerCell({ rowKey: rec.rowKey, colIndex });
-                              }}
-                              onContextMenu={(e) => handleCellContextMenu(e, vRow.index, colIndex)}
-                            >
-                              {renderCellContent(rec, colIndex)}
-                            </td>
-                          ))}
+                          {row.getAllCells().map((cell, displayColIndex) => {
+                            const origColIndex = visibleColumnIndices[displayColIndex];
+                            const col = origColIndex !== undefined ? columns[origColIndex] : undefined;
+                            const colName = col?.name ?? '';
+                            const isPinned = pinnedSet.has(colName);
+                            const pinnedLeft = pinnedLeftOffsets.get(colName);
+                            const customWidth = columnWidths[colName];
+                            const effectiveWidth = customWidth ?? (isPinned ? DEFAULT_COL_WIDTH : undefined);
+                            const inRect = Boolean(
+                              selectedRect &&
+                              vRow.index >= selectedRect.r1 &&
+                              vRow.index <= selectedRect.r2 &&
+                              displayColIndex >= selectedRect.c1 &&
+                              displayColIndex <= selectedRect.c2,
+                            );
+                            const isFocusCell = selectionFocus?.row === vRow.index && selectionFocus?.col === displayColIndex;
+
+                            return (
+                              <td
+                                key={cell.id}
+                                data-row-index={vRow.index}
+                                data-col-index={origColIndex}
+                                className={[
+                                  isPinned ? 'db-grid-pinned-col' : '',
+                                  inRect ? 'is-in-selection' : '',
+                                ].filter(Boolean).join(' ') || undefined}
+                                style={{
+                                  ...(isPinned && pinnedLeft !== undefined
+                                    ? {
+                                        position: 'sticky',
+                                        left: pinnedLeft,
+                                        zIndex: 1,
+                                        background: isSelected ? 'var(--surface-raised, #24242f)' : 'var(--surface, #16161c)',
+                                      }
+                                    : {}),
+                                  ...(effectiveWidth !== undefined
+                                    ? { width: effectiveWidth, minWidth: effectiveWidth, maxWidth: effectiveWidth }
+                                    : {}),
+                                  ...(inRect && rectCellCount > 1
+                                    ? {
+                                        background: 'color-mix(in srgb, var(--accent, #3b82f6) 18%, var(--surface, #16161c))',
+                                        outline: isFocusCell ? '1px solid var(--accent, #3b82f6)' : undefined,
+                                      }
+                                    : {}),
+                                }}
+                                onMouseDown={(e) => {
+                                  if (e.button !== 0 || editingCell) return;
+                                  if (e.shiftKey && selectionAnchor) {
+                                    setSelectionFocus({ row: vRow.index, col: displayColIndex });
+                                  } else {
+                                    setSelectionAnchor({ row: vRow.index, col: displayColIndex });
+                                    setSelectionFocus({ row: vRow.index, col: displayColIndex });
+                                    isSelectingRectRef.current = true;
+                                  }
+                                }}
+                                onMouseEnter={() => {
+                                  if (isSelectingRectRef.current) {
+                                    setSelectionFocus({ row: vRow.index, col: displayColIndex });
+                                  }
+                                }}
+                                onClick={(e) => {
+                                  setSelectedRowKey(rec.rowKey);
+                                  if (origColIndex !== undefined) {
+                                    setSelectedColIndex(origColIndex);
+                                    if (viewerCell) setViewerCell({ rowKey: rec.rowKey, colIndex: origColIndex });
+                                  }
+                                  if (e.shiftKey && selectionAnchor) {
+                                    setSelectionFocus({ row: vRow.index, col: displayColIndex });
+                                  } else if (!selectionAnchor) {
+                                    setSelectionAnchor({ row: vRow.index, col: displayColIndex });
+                                    setSelectionFocus({ row: vRow.index, col: displayColIndex });
+                                  }
+                                }}
+                                onContextMenu={(e) => {
+                                  if (origColIndex !== undefined) handleCellContextMenu(e, vRow.index, origColIndex);
+                                }}
+                              >
+                                {origColIndex !== undefined ? renderCellContent(rec, origColIndex) : null}
+                              </td>
+                            );
+                          })}
                         </tr>
                       );
                     })}
                     {renderedVirtualRows.length > 0 && (
                       <tr aria-hidden="true">
                         <td
-                          colSpan={columns.length + 1}
+                          colSpan={visibleColumnIndices.length + 1}
                           style={{
                             height: Math.max(
                               0,
@@ -1627,9 +2846,12 @@ export function DbDataGrid({
             column={activeViewerCol}
             value={activeViewerRecord.cells[viewerCell.colIndex] ?? null}
             editable={canEdit}
+            isGenerated={generatedColumns.has(activeViewerCol.name)}
             pendingBlobName={pendingBlobs[activeViewerRecord.rowKey]?.[viewerCell.colIndex]?.name}
+            pendingHex={pendingHex[activeViewerRecord.rowKey]?.[viewerCell.colIndex]}
             onUpdate={(next) => setCellValue(activeViewerRecord.rowKey, viewerCell.colIndex, next)}
             onStageBlob={(blob) => setCellBlob(activeViewerRecord.rowKey, viewerCell.colIndex, blob)}
+            onStageHex={(hex) => setCellHex(activeViewerRecord.rowKey, viewerCell.colIndex, hex)}
             onClose={() => setViewerCell(undefined)}
           />
         )}
@@ -1693,92 +2915,141 @@ export function DbDataGrid({
         </div>
       </footer>
 
-      {contextMenu && (
-        <div
-          className="db-context-menu"
-          role="menu"
-          aria-label="数据网格操作菜单"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button type="button" role="menuitem" onClick={() => {
-            const rec = combinedRows[contextMenu.rowIndex];
-            if (rec) setViewerCell({ rowKey: rec.rowKey, colIndex: contextMenu.colIndex });
-            setContextMenu(undefined);
-          }}>
-            <Eye size={13} aria-hidden="true" />在单元格查看器中打开
-          </button>
-          {canEdit && (
-            <>
+      {contextMenu && (() => {
+        const ctxRec = combinedRows[contextMenu.rowIndex];
+        const ctxCol = columns[contextMenu.colIndex];
+        const ctxVal = ctxRec?.cells[contextMenu.colIndex] ?? null;
+        const ctxFk = ctxCol ? fkByColumn.get(ctxCol.name) : undefined;
+        const ctxIsGenerated = ctxCol ? generatedColumns.has(ctxCol.name) : false;
+        const ctxCanJumpFk = Boolean(
+          ctxFk &&
+          onNavigateToFkTarget &&
+          ctxVal !== null &&
+          ctxVal !== undefined &&
+          ctxVal !== '' &&
+          !isLobRef(ctxVal),
+        );
+
+        return (
+          <div
+            className="db-context-menu"
+            role="menu"
+            aria-label="数据网格操作菜单"
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button type="button" role="menuitem" onClick={() => {
+              if (ctxRec) setViewerCell({ rowKey: ctxRec.rowKey, colIndex: contextMenu.colIndex });
+              setContextMenu(undefined);
+            }}>
+              <Eye size={13} aria-hidden="true" />在单元格查看器中打开
+            </button>
+            {ctxCanJumpFk && ctxFk && onNavigateToFkTarget && (
               <button type="button" role="menuitem" onClick={() => {
-                const rec = combinedRows[contextMenu.rowIndex];
-                if (rec) setCellValue(rec.rowKey, contextMenu.colIndex, null);
+                onNavigateToFkTarget({
+                  table: ctxFk.refTable,
+                  column: ctxFk.refColumns[0] ?? 'id',
+                  value: ctxVal,
+                  ...(ctxFk.refSchema ? { schema: ctxFk.refSchema } : {}),
+                });
                 setContextMenu(undefined);
               }}>
-                设为 NULL
+                <ExternalLink size={13} aria-hidden="true" />跳转到关联表 {ctxFk.refTable}
               </button>
-              <button type="button" role="menuitem" onClick={() => {
-                const rec = combinedRows[contextMenu.rowIndex];
-                if (rec) setCellValue(rec.rowKey, contextMenu.colIndex, '');
-                setContextMenu(undefined);
-              }}>
-                设为空串 ("")
-              </button>
-              {columns[contextMenu.colIndex] && fkByColumn.has(columns[contextMenu.colIndex].name) && (
+            )}
+            {canEdit && !ctxIsGenerated && (
+              <>
                 <button type="button" role="menuitem" onClick={() => {
-                  const rec = combinedRows[contextMenu.rowIndex];
-                  const fk = fkByColumn.get(columns[contextMenu.colIndex].name);
-                  if (rec && fk) setFkTarget({ rowKey: rec.rowKey, colIndex: contextMenu.colIndex, fk });
+                  if (ctxRec) setCellValue(ctxRec.rowKey, contextMenu.colIndex, null);
                   setContextMenu(undefined);
                 }}>
-                  <Link2 size={13} aria-hidden="true" />外键参照选择…
+                  设为 NULL
                 </button>
-              )}
-              <hr />
-            </>
-          )}
-          <button type="button" role="menuitem" onClick={() => { void copySelection('cell', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
-            <Copy size={13} aria-hidden="true" />复制单元格值
-          </button>
-          <button type="button" role="menuitem" onClick={() => { void copySelection('tsv', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
-            复制为 TSV
-          </button>
-          <button type="button" role="menuitem" onClick={() => { void copySelection('csv', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
-            复制为 CSV
-          </button>
-          <button type="button" role="menuitem" onClick={() => { void copySelection('json', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
-            复制为 JSON
-          </button>
-          <button type="button" role="menuitem" onClick={() => { void copySelection('insert', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
-            复制为 INSERT SQL
-          </button>
-          <button type="button" role="menuitem" onClick={() => { void copySelection('update', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
-            复制为 UPDATE SQL
-          </button>
-          <button type="button" role="menuitem" onClick={() => { void copySelection('where_in', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
-            复制为 WHERE IN
-          </button>
-          <hr />
-          <button type="button" role="menuitem" onClick={() => { quickFilterByCell(contextMenu.rowIndex, contextMenu.colIndex, 'eq'); setContextMenu(undefined); }}>
-            <Filter size={13} aria-hidden="true" />按此值快筛 (=)
-          </button>
-          <button type="button" role="menuitem" onClick={() => { quickFilterByCell(contextMenu.rowIndex, contextMenu.colIndex, 'neq'); setContextMenu(undefined); }}>
-            排除此值 (!=)
-          </button>
-          {canEdit && (
-            <>
-              <hr />
-              <button type="button" role="menuitem" className="is-danger" onClick={() => {
-                const rec = combinedRows[contextMenu.rowIndex];
-                if (rec) toggleDeleteSelectedRow(rec.rowKey);
+                <button type="button" role="menuitem" onClick={() => {
+                  if (ctxRec) setCellValue(ctxRec.rowKey, contextMenu.colIndex, '');
+                  setContextMenu(undefined);
+                }}>
+                  设为空串 (&quot;&quot;)
+                </button>
+                <button type="button" role="menuitem" onClick={() => {
+                  if (ctxRec) setCellDefault(ctxRec.rowKey, contextMenu.colIndex);
+                  setContextMenu(undefined);
+                }}>
+                  设为 DEFAULT
+                </button>
+                {ctxFk && (
+                  <button type="button" role="menuitem" onClick={() => {
+                    if (ctxRec) setFkTarget({ rowKey: ctxRec.rowKey, colIndex: contextMenu.colIndex, fk: ctxFk });
+                    setContextMenu(undefined);
+                  }}>
+                    <Link2 size={13} aria-hidden="true" />外键参照选择…
+                  </button>
+                )}
+                <hr />
+              </>
+            )}
+            {ctxCol && (
+              <button type="button" role="menuitem" onClick={() => {
+                togglePinColumn(ctxCol.name);
                 setContextMenu(undefined);
               }}>
-                <Trash2 size={13} aria-hidden="true" />标记 / 取消删除此行
+                {pinnedSet.has(ctxCol.name) ? <PinOff size={13} aria-hidden="true" /> : <Pin size={13} aria-hidden="true" />}
+                {pinnedSet.has(ctxCol.name) ? `取消冻结列 ${ctxCol.name}` : `冻结列 ${ctxCol.name} 到左侧`}
               </button>
-            </>
-          )}
-        </div>
-      )}
+            )}
+            <button type="button" role="menuitem" onClick={() => { void copySelection('cell', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
+              <Copy size={13} aria-hidden="true" />复制单元格值
+            </button>
+            {rectCellCount > 1 && (
+              <button type="button" role="menuitem" onClick={() => { void copySelectedRectAsTsv(); setContextMenu(undefined); }}>
+                复制矩形选区 (TSV)
+              </button>
+            )}
+            <button type="button" role="menuitem" onClick={() => { void copySelection('tsv', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
+              复制为 TSV
+            </button>
+            <button type="button" role="menuitem" onClick={() => { void copySelection('csv', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
+              复制为 CSV
+            </button>
+            <button type="button" role="menuitem" onClick={() => { void copySelection('json', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
+              复制为 JSON
+            </button>
+            <button type="button" role="menuitem" onClick={() => { void copySelection('insert', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
+              复制为 INSERT SQL
+            </button>
+            <button type="button" role="menuitem" onClick={() => { void copySelection('update', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
+              复制为 UPDATE SQL
+            </button>
+            <button type="button" role="menuitem" onClick={() => { void copySelection('where_in', contextMenu.rowIndex, contextMenu.colIndex); setContextMenu(undefined); }}>
+              复制为 WHERE IN
+            </button>
+            <hr />
+            <button type="button" role="menuitem" onClick={() => { quickFilterByCell(contextMenu.rowIndex, contextMenu.colIndex, 'eq'); setContextMenu(undefined); }}>
+              <Filter size={13} aria-hidden="true" />按此值快筛 (=)
+            </button>
+            <button type="button" role="menuitem" onClick={() => { quickFilterByCell(contextMenu.rowIndex, contextMenu.colIndex, 'neq'); setContextMenu(undefined); }}>
+              排除此值 (!=)
+            </button>
+            {canEdit && (
+              <>
+                <hr />
+                <button type="button" role="menuitem" onClick={() => {
+                  duplicateRow(contextMenu.rowIndex);
+                  setContextMenu(undefined);
+                }}>
+                  <CopyPlus size={13} aria-hidden="true" />复制当前行
+                </button>
+                <button type="button" role="menuitem" className="is-danger" onClick={() => {
+                  if (ctxRec) toggleDeleteSelectedRow(ctxRec.rowKey);
+                  setContextMenu(undefined);
+                }}>
+                  <Trash2 size={13} aria-hidden="true" />标记 / 取消删除此行
+                </button>
+              </>
+            )}
+          </div>
+        );
+      })()}
 
       {fkTarget && session && (
         <FkLookupModal

@@ -17,10 +17,39 @@ import (
 )
 
 type syncOp struct {
+	side   string // "target" | "source"
 	kind   string // "insert" | "update" | "delete"
 	sql    string
 	args   []any
 	rawSQL string // dialect-formatted SQL for toSqlFile
+}
+
+func dataSyncWriteSides(opts syncengine.DataSyncJobOptions, cachedPlan *syncengine.CachedPlan) (writesTarget, writesSource bool) {
+	planDir := ""
+	if cachedPlan != nil {
+		planDir = cachedPlan.Direction
+	}
+	for _, t := range opts.Tables {
+		dir := syncengine.NormalizeSyncDirection(firstNonEmptyStr(t.Direction, planDir))
+		switch dir {
+		case "target_to_source":
+			writesSource = true
+		case "bidirectional":
+			writesTarget = true
+			writesSource = true
+		default:
+			writesTarget = true
+		}
+		for _, rd := range t.RowDirections {
+			switch strings.ToLower(strings.TrimSpace(rd)) {
+			case "target_to_source":
+				writesSource = true
+			case "source_to_target":
+				writesTarget = true
+			}
+		}
+	}
+	return writesTarget, writesSource
 }
 
 func (m *Manager) executeDataSync(ctx context.Context, rj *runningJob, job state.DbJob, spec JobSpec) (map[string]any, int, error) {
@@ -49,7 +78,7 @@ func (m *Manager) executeDataSync(ctx context.Context, rj *runningJob, job state
 	tgtDB := firstNonEmptyStr(opts.TargetDatabase, spec.DatabaseName)
 	tgtSchema := firstNonEmptyStr(opts.TargetSchema, spec.SchemaName)
 
-	// Inherit missing connection/database/matchKeys context from cached data diff plan if planId is provided.
+	// Inherit missing connection/database/matchKeys/columnMappings/direction context from cached data diff plan if planId is provided.
 	var cachedPlan *syncengine.CachedPlan
 	if strings.TrimSpace(opts.PlanID) != "" && m.plans != nil {
 		if cp, ok := m.plans.Get(strings.TrimSpace(opts.PlanID)); ok {
@@ -82,89 +111,93 @@ func (m *Manager) executeDataSync(ctx context.Context, rj *runningJob, job state
 		return nil, 0, rpc.Error("BAD_PARAMS", "数据同步任务至少需要指定一张待同步表")
 	}
 
-	srcCfg, err := m.resolve(ctx, srcConnID, srcDB, srcSchema, true)
-	if err != nil {
-		return nil, 0, err
-	}
-	srcDrv, err := driver.Get(srcCfg.Engine)
-	if err != nil {
-		if srcCfg.Dialer != nil {
-			srcCfg.Dialer.Close()
-		}
-		return nil, 0, err
-	}
-	srcConn, err := srcDrv.OpenPinned(ctx, srcCfg)
-	if err != nil {
-		if srcCfg.Dialer != nil {
-			srcCfg.Dialer.Close()
-		}
-		return nil, 0, err
-	}
-	defer srcConn.Close()
+	writesTarget, writesSource := dataSyncWriteSides(opts, cachedPlan)
 
-	// For toSqlFile we still need to read target rows (read-only) to compute exact incremental INSERT/UPDATE/DELETE!
-	tgtCfg, err := m.resolve(ctx, tgtConnID, tgtDB, tgtSchema, opts.ToSQLFile)
-	if err != nil {
-		return nil, 0, err
-	}
-	if !opts.ToSQLFile && tgtCfg.ReadOnly {
-		if tgtCfg.Dialer != nil {
-			tgtCfg.Dialer.Close()
+	// Always open dedicated read-only cursor connections on both source and target
+	// so streaming reads never collide with write transactions on the same PinnedConn.
+	openConn := func(connID, dbName, schemaName string, forceRO bool, sideLabel string) (driver.PinnedConn, error) {
+		cfg, cErr := m.resolve(ctx, connID, dbName, schemaName, forceRO)
+		if cErr != nil {
+			return nil, cErr
 		}
-		return nil, 0, rpc.Error("DB_READ_ONLY", "目标数据库连接处于只读模式，禁止执行数据同步")
-	}
-	tgtDrv, err := driver.Get(tgtCfg.Engine)
-	if err != nil {
-		if tgtCfg.Dialer != nil {
-			tgtCfg.Dialer.Close()
+		if !forceRO && cfg.ReadOnly {
+			if cfg.Dialer != nil {
+				cfg.Dialer.Close()
+			}
+			return nil, rpc.Error("DB_READ_ONLY", fmt.Sprintf("%s数据库连接处于只读模式，禁止执行数据同步写入", sideLabel))
 		}
-		return nil, 0, err
-	}
-	tgtConn, err := tgtDrv.OpenPinned(ctx, tgtCfg)
-	if err != nil {
-		if tgtCfg.Dialer != nil {
-			tgtCfg.Dialer.Close()
+		drv, dErr := driver.Get(cfg.Engine)
+		if dErr != nil {
+			if cfg.Dialer != nil {
+				cfg.Dialer.Close()
+			}
+			return nil, dErr
 		}
-		return nil, 0, err
+		opened, oErr := drv.OpenPinned(ctx, cfg)
+		if oErr != nil {
+			if cfg.Dialer != nil {
+				cfg.Dialer.Close()
+			}
+			return nil, oErr
+		}
+		return opened, nil
 	}
-	defer tgtConn.Close()
-	rj.setConn(tgtConn)
-	defer rj.setConn(nil)
 
-	// Open a separate read-only cursor connection on target when executing writes in parallel
-	// so streaming read cursor never conflicts with write transactions on the same PinnedConn.
-	tgtReadConn := tgtConn
+	srcReadConn, err := openConn(srcConnID, srcDB, srcSchema, true, "源")
+	if err != nil {
+		return nil, 0, err
+	}
+	defer srcReadConn.Close()
+
+	tgtReadConn, err := openConn(tgtConnID, tgtDB, tgtSchema, true, "目标")
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tgtReadConn.Close()
+
+	var tgtWriteConn, srcWriteConn driver.PinnedConn
 	if !opts.ToSQLFile {
-		rcCfg, rErr := m.resolve(ctx, tgtConnID, tgtDB, tgtSchema, true)
-		if rErr == nil {
-			if rc, oErr := tgtDrv.OpenPinned(ctx, rcCfg); oErr == nil {
-				defer rc.Close()
-				tgtReadConn = rc
-			} else if rcCfg.Dialer != nil {
-				rcCfg.Dialer.Close()
+		if writesTarget {
+			tgtWriteConn, err = openConn(tgtConnID, tgtDB, tgtSchema, false, "目标")
+			if err != nil {
+				return nil, 0, err
+			}
+			defer tgtWriteConn.Close()
+			rj.setConn(tgtWriteConn)
+			defer rj.setConn(nil)
+		}
+		if writesSource {
+			srcWriteConn, err = openConn(srcConnID, srcDB, srcSchema, false, "源")
+			if err != nil {
+				return nil, 0, err
+			}
+			defer srcWriteConn.Close()
+			if tgtWriteConn == nil {
+				rj.setConn(srcWriteConn)
+				defer rj.setConn(nil)
 			}
 		}
 	}
 
 	var sqlOut *sqlFileWriter
 	if opts.ToSQLFile {
-		sqlOut, err = newSQLFileWriter(spec.OutputToken, fmt.Sprintf("RelayDock Data Synchronization (%s -> %s)", srcConn.Engine(), tgtConn.Engine()))
+		sqlOut, err = newSQLFileWriter(spec.OutputToken, fmt.Sprintf("RelayDock Data Synchronization (%s <-> %s)", srcReadConn.Engine(), tgtReadConn.Engine()))
 		if err != nil {
 			return nil, 0, err
 		}
 		defer sqlOut.Abort()
 	}
 
-	srcDB = firstNonEmptyStr(srcDB, srcConn.DatabaseName())
-	srcSchema = firstNonEmptyStr(srcSchema, srcConn.SchemaName())
-	tgtDB = firstNonEmptyStr(tgtDB, tgtConn.DatabaseName())
-	tgtSchema = firstNonEmptyStr(tgtSchema, tgtConn.SchemaName())
+	srcDB = firstNonEmptyStr(srcDB, srcReadConn.DatabaseName())
+	srcSchema = firstNonEmptyStr(srcSchema, srcReadConn.SchemaName())
+	tgtDB = firstNonEmptyStr(tgtDB, tgtReadConn.DatabaseName())
+	tgtSchema = firstNonEmptyStr(tgtSchema, tgtReadConn.SchemaName())
 
 	if _, ok := m.transition(job.ID, state.DbJobStateRunning, "running", fmt.Sprintf("正在同步 %d 张表数据...", len(opts.Tables)), 10); !ok {
 		return nil, 0, errors.New("无法更新任务状态")
 	}
 
-	var totalInserted, totalUpdated, totalDeleted int64
+	var totalInserted, totalUpdated, totalDeleted, totalTargetWrites, totalSourceWrites int64
 	warnings := 0
 
 	for idx, tblOpt := range opts.Tables {
@@ -173,39 +206,74 @@ func (m *Manager) executeDataSync(ctx context.Context, rj *runningJob, job state
 		}
 		srcTblName := strings.TrimSpace(tblOpt.Table)
 		tgtTblName := firstNonEmptyStr(tblOpt.TargetTable, srcTblName)
-		if !tblOpt.ApplyInserts && !tblOpt.ApplyUpdates && !tblOpt.ApplyDeletes {
+		hasSelectedRows := false
+		for _, id := range tblOpt.SelectedRowIDs {
+			if strings.TrimSpace(id) != "" {
+				hasSelectedRows = true
+				break
+			}
+		}
+		if !tblOpt.ApplyInserts && !tblOpt.ApplyUpdates && !tblOpt.ApplyDeletes && !hasSelectedRows {
 			continue
 		}
 
-		// Fill default matchKeys from cached plan if omitted
+		// Inherit matchKeys, columnMappings, and direction from cached plan if omitted
 		matchKeys := tblOpt.MatchKeys
-		if len(matchKeys) == 0 && cachedPlan != nil && cachedPlan.DataResult != nil {
-			for _, ts := range cachedPlan.DataResult.Tables {
-				if strings.EqualFold(ts.Table, srcTblName) {
-					matchKeys = ts.MatchKeys
-					break
+		colMappings := tblOpt.ColumnMappings
+		tableDir := tblOpt.Direction
+		if cachedPlan != nil {
+			if tableDir == "" {
+				tableDir = cachedPlan.Direction
+			}
+			if cachedPlan.DataRows != nil {
+				if cr, ok := cachedPlan.DataRows[strings.ToLower(srcTblName)]; ok {
+					if len(matchKeys) == 0 {
+						matchKeys = cr.MatchKeys
+					}
+					if len(colMappings) == 0 {
+						colMappings = cr.ColumnMappings
+					}
+					if tblOpt.TargetTable == "" && cr.TargetTable != "" {
+						tgtTblName = cr.TargetTable
+					}
+					if tableDir == "" {
+						tableDir = cr.Direction
+					}
+				}
+			}
+			if len(matchKeys) == 0 && cachedPlan.DataResult != nil {
+				for _, ts := range cachedPlan.DataResult.Tables {
+					if strings.EqualFold(ts.Table, srcTblName) {
+						matchKeys = ts.MatchKeys
+						break
+					}
 				}
 			}
 		}
+		tableDir = syncengine.NormalizeSyncDirection(tableDir)
 
-		ins, upd, del, wCnt, err := m.syncOneTable(
+		res, wCnt, err := m.syncOneTable(
 			ctx, job.ID,
-			srcConn, tgtReadConn, tgtConn,
+			srcReadConn, srcWriteConn, tgtReadConn, tgtWriteConn,
 			srcDB, srcSchema, srcTblName,
 			tgtDB, tgtSchema, tgtTblName,
-			matchKeys, tblOpt.ApplyInserts, tblOpt.ApplyUpdates, tblOpt.ApplyDeletes,
+			matchKeys, colMappings, tableDir,
+			tblOpt.ApplyInserts, tblOpt.ApplyUpdates, tblOpt.ApplyDeletes,
+			tblOpt.SelectedRowIDs, tblOpt.ExcludedRowIDs, tblOpt.RowDirections,
 			batchSize, throttle, continueOnError, sqlOut,
 		)
 		warnings += wCnt
-		totalInserted += ins
-		totalUpdated += upd
-		totalDeleted += del
+		totalInserted += res.inserted
+		totalUpdated += res.updated
+		totalDeleted += res.deleted
+		totalTargetWrites += res.targetWrites
+		totalSourceWrites += res.sourceWrites
 		if err != nil {
 			return nil, warnings, err
 		}
 
 		pct := 10.0 + 85.0*float64(idx+1)/float64(len(opts.Tables))
-		msg := fmt.Sprintf("表 %s 同步完成（新增 %d / 更新 %d / 删除 %d）", tgtTblName, ins, upd, del)
+		msg := fmt.Sprintf("表 %s → %s 同步完成（新增 %d / 更新 %d / 删除 %d）", srcTblName, tgtTblName, res.inserted, res.updated, res.deleted)
 		m.appendLog(job.ID, "info", msg)
 		if updated, ok := m.transition(job.ID, state.DbJobStateRunning, "syncing", msg, pct); ok {
 			proc := totalInserted + totalUpdated + totalDeleted
@@ -218,6 +286,8 @@ func (m *Manager) executeDataSync(ctx context.Context, rj *runningJob, job state
 		"inserted":     totalInserted,
 		"updated":      totalUpdated,
 		"deleted":      totalDeleted,
+		"targetWrites": totalTargetWrites,
+		"sourceWrites": totalSourceWrites,
 		"toSqlFile":    opts.ToSQLFile,
 		"warnings":     warnings,
 	}
@@ -232,26 +302,48 @@ func (m *Manager) executeDataSync(ctx context.Context, rj *runningJob, job state
 	return summary, warnings, nil
 }
 
+type tableSyncCounts struct {
+	inserted     int64
+	updated      int64
+	deleted      int64
+	targetWrites int64
+	sourceWrites int64
+}
+
 func (m *Manager) syncOneTable(
 	ctx context.Context,
 	jobID string,
-	srcConn, tgtReadConn, tgtWriteConn driver.PinnedConn,
+	srcReadConn, srcWriteConn, tgtReadConn, tgtWriteConn driver.PinnedConn,
 	srcDB, srcSchema, srcTable string,
 	tgtDB, tgtSchema, tgtTable string,
 	requestedKeys []string,
+	columnMappings map[string]string,
+	direction string,
 	applyInserts, applyUpdates, applyDeletes bool,
+	selectedRowIDs, excludedRowIDs []string,
+	rowDirections map[string]string,
 	batchSize int,
 	throttle time.Duration,
 	continueOnError bool,
 	sqlOut *sqlFileWriter,
-) (inserted, updated, deleted int64, warnings int, err error) {
-	srcInfo, err := srcConn.Introspector().InspectObject(ctx, srcDB, srcSchema, "table", srcTable)
+) (counts tableSyncCounts, warnings int, err error) {
+	srcInfo, err := srcReadConn.Introspector().InspectObject(ctx, srcDB, srcSchema, "table", srcTable)
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return counts, 0, err
 	}
 	tgtInfo, err := tgtReadConn.Introspector().InspectObject(ctx, tgtDB, tgtSchema, "table", tgtTable)
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return counts, 0, err
+	}
+
+	// Build normalized columnMappings (lower(srcCol) -> tgtCol)
+	colMap := make(map[string]string, len(columnMappings))
+	for sc, tc := range columnMappings {
+		scT := strings.TrimSpace(sc)
+		tcT := strings.TrimSpace(tc)
+		if scT != "" && tcT != "" {
+			colMap[strings.ToLower(scT)] = tcT
+		}
 	}
 
 	tgtColMap := make(map[string]string, len(tgtInfo.Columns))
@@ -267,13 +359,17 @@ func (m *Manager) syncOneTable(
 		}
 		k := strings.ToLower(c.Name)
 		srcColMap[k] = c.Name
-		if tc, ok := tgtColMap[k]; ok {
+		targetLookup := k
+		if mapped, ok := colMap[k]; ok {
+			targetLookup = strings.ToLower(mapped)
+		}
+		if tc, ok := tgtColMap[targetLookup]; ok {
 			srcCols = append(srcCols, c.Name)
 			tgtCols = append(tgtCols, tc)
 		}
 	}
 	if len(srcCols) == 0 {
-		return 0, 0, 0, 0, rpc.Error("BAD_PARAMS", fmt.Sprintf("表 %s 与目标表 %s 无公共列可同步", srcTable, tgtTable))
+		return counts, 0, rpc.Error("BAD_PARAMS", fmt.Sprintf("表 %s 与目标表 %s 无公共列可同步", srcTable, tgtTable))
 	}
 
 	candKeys := requestedKeys
@@ -286,8 +382,15 @@ func (m *Manager) syncOneTable(
 	for _, k := range candKeys {
 		lk := strings.ToLower(strings.TrimSpace(k))
 		sc, okS := srcColMap[lk]
-		tc, okT := tgtColMap[lk]
-		if okS && okT {
+		if !okS {
+			continue
+		}
+		targetLookup := lk
+		if mapped, ok := colMap[lk]; ok {
+			targetLookup = strings.ToLower(mapped)
+		}
+		tc, okT := tgtColMap[targetLookup]
+		if okT {
 			srcKeys = append(srcKeys, sc)
 			tgtKeys = append(tgtKeys, tc)
 			idx := slices.Index(srcCols, sc)
@@ -298,7 +401,27 @@ func (m *Manager) syncOneTable(
 		}
 	}
 	if len(srcKeys) == 0 {
-		return 0, 0, 0, 0, rpc.Error("BAD_PARAMS", fmt.Sprintf("表 %s 缺少主键或匹配键（matchKeys），无法安全执行数据同步", srcTable))
+		return counts, 0, rpc.Error("BAD_PARAMS", fmt.Sprintf("表 %s 缺少主键或匹配键（matchKeys），无法安全执行数据同步", srcTable))
+	}
+
+	selectedSet := make(map[string]bool, len(selectedRowIDs))
+	for _, id := range selectedRowIDs {
+		if t := strings.TrimSpace(id); t != "" {
+			selectedSet[t] = true
+		}
+	}
+	excludedSet := make(map[string]bool, len(excludedRowIDs))
+	for _, id := range excludedRowIDs {
+		if t := strings.TrimSpace(id); t != "" {
+			excludedSet[t] = true
+		}
+	}
+	rowDirOverrides := make(map[string]string, len(rowDirections))
+	for id, dir := range rowDirections {
+		d := strings.ToLower(strings.TrimSpace(dir))
+		if d == "source_to_target" || d == "target_to_source" {
+			rowDirOverrides[strings.TrimSpace(id)] = d
+		}
 	}
 
 	openStream := func(conn driver.PinnedConn, db, schema, tbl string, cols, keys []string) (driver.RowStream, error) {
@@ -312,21 +435,21 @@ func (m *Manager) syncOneTable(
 		return conn.Query(ctx, q)
 	}
 
-	sStream, err := openStream(srcConn, srcDB, srcSchema, srcTable, srcCols, srcKeys)
+	sStream, err := openStream(srcReadConn, srcDB, srcSchema, srcTable, srcCols, srcKeys)
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return counts, 0, err
 	}
 	defer sStream.Close()
 
 	tStream, err := openStream(tgtReadConn, tgtDB, tgtSchema, tgtTable, tgtCols, tgtKeys)
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return counts, 0, err
 	}
 	defer tStream.Close()
 
 	nextRow := func(st driver.RowStream) ([]any, bool, error) {
 		if st.Next() {
-			r, rErr := st.ScanRow(nil)
+			r, rErr := driver.ScanStreamRowRaw(st)
 			if rErr != nil {
 				return nil, false, rErr
 			}
@@ -335,11 +458,69 @@ func (m *Manager) syncOneTable(
 		return nil, false, st.Err()
 	}
 
-	tgtDialect := tgtWriteConn.Dialect()
+	srcDialect := srcReadConn.Dialect()
+	srcQuoted := srcDialect.QuoteTable(srcDB, srcSchema, srcTable)
+	srcQCols := quoteIdentSlice(srcDialect, srcCols)
+
+	tgtDialect := tgtReadConn.Dialect()
 	tgtQuoted := tgtDialect.QuoteTable(tgtDB, tgtSchema, tgtTable)
 	tgtQCols := quoteIdentSlice(tgtDialect, tgtCols)
 
 	opsBuf := make([]syncOp, 0, batchSize)
+
+	applyOpsToConn := func(conn driver.PinnedConn, sideName string, ops []syncOp) error {
+		if len(ops) == 0 {
+			return nil
+		}
+		if conn == nil {
+			return rpc.Error("INTERNAL", fmt.Sprintf("数据同步写入连接（%s）未初始化", sideName))
+		}
+		inTx := false
+		if conn.Capabilities().Transactions && !conn.InTransaction() {
+			if err := conn.TxBegin(ctx, false, ""); err == nil {
+				inTx = true
+			}
+		}
+		for _, op := range ops {
+			if err := ctx.Err(); err != nil {
+				if inTx {
+					_ = conn.TxRollback(context.Background(), "")
+				}
+				return err
+			}
+			if _, _, eErr := conn.Exec(ctx, op.sql, op.args...); eErr != nil {
+				warnings++
+				m.appendLog(jobID, "warn", fmt.Sprintf("数据同步 %s(%s/%s) 失败：%s", tgtTable, sideName, op.kind, sqlutil.RedactSQL(eErr.Error())))
+				if !continueOnError {
+					if inTx {
+						_ = conn.TxRollback(context.Background(), "")
+					}
+					return eErr
+				}
+				continue
+			}
+			switch op.kind {
+			case "insert":
+				counts.inserted++
+			case "update":
+				counts.updated++
+			case "delete":
+				counts.deleted++
+			}
+			if op.side == "source" {
+				counts.sourceWrites++
+			} else {
+				counts.targetWrites++
+			}
+		}
+		if inTx {
+			if err := conn.TxCommit(ctx); err != nil {
+				_ = conn.TxRollback(context.Background(), "")
+				return err
+			}
+		}
+		return nil
+	}
 
 	flushOps := func() error {
 		if len(opsBuf) == 0 {
@@ -352,55 +533,35 @@ func (m *Manager) syncOneTable(
 				}
 				switch op.kind {
 				case "insert":
-					inserted++
+					counts.inserted++
 				case "update":
-					updated++
+					counts.updated++
 				case "delete":
-					deleted++
+					counts.deleted++
+				}
+				if op.side == "source" {
+					counts.sourceWrites++
+				} else {
+					counts.targetWrites++
 				}
 			}
 			opsBuf = opsBuf[:0]
 			return nil
 		}
 
-		inTx := false
-		if tgtWriteConn.Capabilities().Transactions && !tgtWriteConn.InTransaction() {
-			if err := tgtWriteConn.TxBegin(ctx, false, ""); err == nil {
-				inTx = true
-			}
-		}
+		var tgtOps, srcOps []syncOp
 		for _, op := range opsBuf {
-			if err := ctx.Err(); err != nil {
-				if inTx {
-					_ = tgtWriteConn.TxRollback(context.Background(), "")
-				}
-				return err
-			}
-			if _, _, eErr := tgtWriteConn.Exec(ctx, op.sql, op.args...); eErr != nil {
-				warnings++
-				m.appendLog(jobID, "warn", fmt.Sprintf("数据同步 %s(%s) 失败：%s", tgtTable, op.kind, sqlutil.RedactSQL(eErr.Error())))
-				if !continueOnError {
-					if inTx {
-						_ = tgtWriteConn.TxRollback(context.Background(), "")
-					}
-					return eErr
-				}
-				continue
-			}
-			switch op.kind {
-			case "insert":
-				inserted++
-			case "update":
-				updated++
-			case "delete":
-				deleted++
+			if op.side == "source" {
+				srcOps = append(srcOps, op)
+			} else {
+				tgtOps = append(tgtOps, op)
 			}
 		}
-		if inTx {
-			if err := tgtWriteConn.TxCommit(ctx); err != nil {
-				_ = tgtWriteConn.TxRollback(context.Background(), "")
-				return err
-			}
+		if err := applyOpsToConn(tgtWriteConn, "target", tgtOps); err != nil {
+			return err
+		}
+		if err := applyOpsToConn(srcWriteConn, "source", srcOps); err != nil {
+			return err
 		}
 		opsBuf = opsBuf[:0]
 		if throttle > 0 {
@@ -415,40 +576,49 @@ func (m *Manager) syncOneTable(
 		return nil
 	}
 
-	buildInsert := func(row []any) syncOp {
-		phs := make([]string, len(tgtCols))
-		lits := make([]string, len(tgtCols))
-		args := make([]any, len(tgtCols))
-		for i := range tgtCols {
-			phs[i] = tgtDialect.Placeholder(i + 1)
+	buildInsertForSide := func(side string, row []any) syncOp {
+		d, quoted, qCols := tgtDialect, tgtQuoted, tgtQCols
+		if side == "source" {
+			d, quoted, qCols = srcDialect, srcQuoted, srcQCols
+		}
+		phs := make([]string, len(qCols))
+		lits := make([]string, len(qCols))
+		args := make([]any, len(qCols))
+		for i := range qCols {
+			phs[i] = d.Placeholder(i + 1)
 			var v any
 			if i < len(row) {
 				v = unwrapForExec(row[i])
 			}
 			args[i] = v
-			lits[i] = tgtDialect.FormatLiteral(v)
+			lits[i] = d.FormatLiteral(v)
 		}
-		colsSQL := strings.Join(tgtQCols, ", ")
+		colsSQL := strings.Join(qCols, ", ")
 		return syncOp{
+			side:   side,
 			kind:   "insert",
-			sql:    fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", tgtQuoted, colsSQL, strings.Join(phs, ", ")),
+			sql:    fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", quoted, colsSQL, strings.Join(phs, ", ")),
 			args:   args,
-			rawSQL: fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", tgtQuoted, colsSQL, strings.Join(lits, ", ")),
+			rawSQL: fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", quoted, colsSQL, strings.Join(lits, ", ")),
 		}
 	}
 
-	buildUpdate := func(sRow []any, changedIdx []int) syncOp {
+	buildUpdateForSide := func(side string, fromRow []any, changedIdx []int) syncOp {
+		d, quoted, qCols := tgtDialect, tgtQuoted, tgtQCols
+		if side == "source" {
+			d, quoted, qCols = srcDialect, srcQuoted, srcQCols
+		}
 		setParts := make([]string, 0, len(changedIdx))
 		rawSetParts := make([]string, 0, len(changedIdx))
 		args := make([]any, 0, len(changedIdx)+len(keyIndices))
 		p := 1
 		for _, ci := range changedIdx {
 			var v any
-			if ci < len(sRow) {
-				v = unwrapForExec(sRow[ci])
+			if ci < len(fromRow) {
+				v = unwrapForExec(fromRow[ci])
 			}
-			setParts = append(setParts, fmt.Sprintf("%s = %s", tgtQCols[ci], tgtDialect.Placeholder(p)))
-			rawSetParts = append(rawSetParts, fmt.Sprintf("%s = %s", tgtQCols[ci], tgtDialect.FormatLiteral(v)))
+			setParts = append(setParts, fmt.Sprintf("%s = %s", qCols[ci], d.Placeholder(p)))
+			rawSetParts = append(rawSetParts, fmt.Sprintf("%s = %s", qCols[ci], d.FormatLiteral(v)))
 			args = append(args, v)
 			p++
 		}
@@ -456,62 +626,174 @@ func (m *Manager) syncOneTable(
 		rawWhereParts := make([]string, 0, len(keyIndices))
 		for _, ki := range keyIndices {
 			var kv any
-			if ki < len(sRow) {
-				kv = unwrapForExec(sRow[ki])
+			if ki < len(fromRow) {
+				kv = unwrapForExec(fromRow[ki])
 			}
 			if kv == nil {
-				whereParts = append(whereParts, fmt.Sprintf("%s IS NULL", tgtQCols[ki]))
-				rawWhereParts = append(rawWhereParts, fmt.Sprintf("%s IS NULL", tgtQCols[ki]))
+				whereParts = append(whereParts, fmt.Sprintf("%s IS NULL", qCols[ki]))
+				rawWhereParts = append(rawWhereParts, fmt.Sprintf("%s IS NULL", qCols[ki]))
 			} else {
-				whereParts = append(whereParts, fmt.Sprintf("%s = %s", tgtQCols[ki], tgtDialect.Placeholder(p)))
-				rawWhereParts = append(rawWhereParts, fmt.Sprintf("%s = %s", tgtQCols[ki], tgtDialect.FormatLiteral(kv)))
+				whereParts = append(whereParts, fmt.Sprintf("%s = %s", qCols[ki], d.Placeholder(p)))
+				rawWhereParts = append(rawWhereParts, fmt.Sprintf("%s = %s", qCols[ki], d.FormatLiteral(kv)))
 				args = append(args, kv)
 				p++
 			}
 		}
 		return syncOp{
+			side:   side,
 			kind:   "update",
-			sql:    fmt.Sprintf("UPDATE %s SET %s WHERE %s", tgtQuoted, strings.Join(setParts, ", "), strings.Join(whereParts, " AND ")),
+			sql:    fmt.Sprintf("UPDATE %s SET %s WHERE %s", quoted, strings.Join(setParts, ", "), strings.Join(whereParts, " AND ")),
 			args:   args,
-			rawSQL: fmt.Sprintf("UPDATE %s SET %s WHERE %s", tgtQuoted, strings.Join(rawSetParts, ", "), strings.Join(rawWhereParts, " AND ")),
+			rawSQL: fmt.Sprintf("UPDATE %s SET %s WHERE %s", quoted, strings.Join(rawSetParts, ", "), strings.Join(rawWhereParts, " AND ")),
 		}
 	}
 
-	buildDelete := func(tRow []any) syncOp {
+	buildDeleteForSide := func(side string, row []any) syncOp {
+		d, quoted, qCols := tgtDialect, tgtQuoted, tgtQCols
+		if side == "source" {
+			d, quoted, qCols = srcDialect, srcQuoted, srcQCols
+		}
 		whereParts := make([]string, 0, len(keyIndices))
 		rawWhereParts := make([]string, 0, len(keyIndices))
 		args := make([]any, 0, len(keyIndices))
 		p := 1
 		for _, ki := range keyIndices {
 			var kv any
-			if ki < len(tRow) {
-				kv = unwrapForExec(tRow[ki])
+			if ki < len(row) {
+				kv = unwrapForExec(row[ki])
 			}
 			if kv == nil {
-				whereParts = append(whereParts, fmt.Sprintf("%s IS NULL", tgtQCols[ki]))
-				rawWhereParts = append(rawWhereParts, fmt.Sprintf("%s IS NULL", tgtQCols[ki]))
+				whereParts = append(whereParts, fmt.Sprintf("%s IS NULL", qCols[ki]))
+				rawWhereParts = append(rawWhereParts, fmt.Sprintf("%s IS NULL", qCols[ki]))
 			} else {
-				whereParts = append(whereParts, fmt.Sprintf("%s = %s", tgtQCols[ki], tgtDialect.Placeholder(p)))
-				rawWhereParts = append(rawWhereParts, fmt.Sprintf("%s = %s", tgtQCols[ki], tgtDialect.FormatLiteral(kv)))
+				whereParts = append(whereParts, fmt.Sprintf("%s = %s", qCols[ki], d.Placeholder(p)))
+				rawWhereParts = append(rawWhereParts, fmt.Sprintf("%s = %s", qCols[ki], d.FormatLiteral(kv)))
 				args = append(args, kv)
 				p++
 			}
 		}
 		return syncOp{
+			side:   side,
 			kind:   "delete",
-			sql:    fmt.Sprintf("DELETE FROM %s WHERE %s", tgtQuoted, strings.Join(whereParts, " AND ")),
+			sql:    fmt.Sprintf("DELETE FROM %s WHERE %s", quoted, strings.Join(whereParts, " AND ")),
 			args:   args,
-			rawSQL: fmt.Sprintf("DELETE FROM %s WHERE %s", tgtQuoted, strings.Join(rawWhereParts, " AND ")),
+			rawSQL: fmt.Sprintf("DELETE FROM %s WHERE %s", quoted, strings.Join(rawWhereParts, " AND ")),
+		}
+	}
+
+	computeRowID := func(row []any) string {
+		km := make(map[string]any, len(keyIndices))
+		for _, ki := range keyIndices {
+			if ki < len(srcCols) && ki < len(row) {
+				km[srcCols[ki]] = row[ki]
+			}
+		}
+		return syncengine.ComputeDiffRowID(km)
+	}
+
+	rowAllowed := func(rowID string) bool {
+		if len(selectedSet) > 0 && !selectedSet[rowID] {
+			return false
+		}
+		if excludedSet[rowID] {
+			return false
+		}
+		return true
+	}
+
+	handleSourceOnly := func(sRow []any) {
+		rowID := computeRowID(sRow)
+		if !rowAllowed(rowID) {
+			return
+		}
+		whitelistAllow := len(selectedSet) > 0 && selectedSet[rowID]
+		effDir := direction
+		if ov, ok := rowDirOverrides[rowID]; ok {
+			effDir = ov
+		}
+		switch effDir {
+		case "target_to_source":
+			if applyDeletes || whitelistAllow {
+				opsBuf = append(opsBuf, buildDeleteForSide("source", sRow))
+			}
+		default: // source_to_target | bidirectional
+			if applyInserts || whitelistAllow {
+				opsBuf = append(opsBuf, buildInsertForSide("target", sRow))
+			}
+		}
+	}
+
+	handleTargetOnly := func(tRow []any) {
+		rowID := computeRowID(tRow)
+		if !rowAllowed(rowID) {
+			return
+		}
+		whitelistAllow := len(selectedSet) > 0 && selectedSet[rowID]
+		effDir := direction
+		if ov, ok := rowDirOverrides[rowID]; ok {
+			effDir = ov
+		}
+		switch effDir {
+		case "target_to_source", "bidirectional":
+			if applyInserts || whitelistAllow {
+				opsBuf = append(opsBuf, buildInsertForSide("source", tRow))
+			}
+		default: // source_to_target
+			if applyDeletes || whitelistAllow {
+				opsBuf = append(opsBuf, buildDeleteForSide("target", tRow))
+			}
+		}
+	}
+
+	handleMatchedRows := func(sRow, tRow []any) {
+		if !applyUpdates && len(selectedSet) == 0 {
+			return
+		}
+		var changedIdx []int
+		for ci := range tgtCols {
+			if keySet[ci] {
+				continue
+			}
+			var sv, tv any
+			if ci < len(sRow) {
+				sv = sRow[ci]
+			}
+			if ci < len(tRow) {
+				tv = tRow[ci]
+			}
+			if !syncengine.ValuesEqual(sv, tv) {
+				changedIdx = append(changedIdx, ci)
+			}
+		}
+		if len(changedIdx) == 0 {
+			return
+		}
+		rowID := computeRowID(sRow)
+		if !rowAllowed(rowID) {
+			return
+		}
+		whitelistAllow := len(selectedSet) > 0 && selectedSet[rowID]
+		if !applyUpdates && !whitelistAllow {
+			return
+		}
+		effDir := direction
+		if ov, ok := rowDirOverrides[rowID]; ok {
+			effDir = ov
+		}
+		if effDir == "target_to_source" {
+			opsBuf = append(opsBuf, buildUpdateForSide("source", tRow, changedIdx))
+		} else {
+			opsBuf = append(opsBuf, buildUpdateForSide("target", sRow, changedIdx))
 		}
 	}
 
 	sRow, hasS, err := nextRow(sStream)
 	if err != nil {
-		return 0, 0, 0, warnings, err
+		return counts, warnings, err
 	}
 	tRow, hasT, err := nextRow(tStream)
 	if err != nil {
-		return 0, 0, 0, warnings, err
+		return counts, warnings, err
 	}
 
 	compareKeys := func(a, b []any) int {
@@ -532,85 +814,57 @@ func (m *Manager) syncOneTable(
 
 	for hasS || hasT {
 		if err := ctx.Err(); err != nil {
-			return inserted, updated, deleted, warnings, err
+			return counts, warnings, err
 		}
 		switch {
 		case hasS && !hasT:
-			if applyInserts {
-				opsBuf = append(opsBuf, buildInsert(sRow))
-			}
+			handleSourceOnly(sRow)
 			sRow, hasS, err = nextRow(sStream)
 			if err != nil {
-				return inserted, updated, deleted, warnings, err
+				return counts, warnings, err
 			}
 		case !hasS && hasT:
-			if applyDeletes {
-				opsBuf = append(opsBuf, buildDelete(tRow))
-			}
+			handleTargetOnly(tRow)
 			tRow, hasT, err = nextRow(tStream)
 			if err != nil {
-				return inserted, updated, deleted, warnings, err
+				return counts, warnings, err
 			}
 		default:
 			cmp := compareKeys(sRow, tRow)
 			if cmp < 0 {
-				if applyInserts {
-					opsBuf = append(opsBuf, buildInsert(sRow))
-				}
+				handleSourceOnly(sRow)
 				sRow, hasS, err = nextRow(sStream)
 				if err != nil {
-					return inserted, updated, deleted, warnings, err
+					return counts, warnings, err
 				}
 			} else if cmp > 0 {
-				if applyDeletes {
-					opsBuf = append(opsBuf, buildDelete(tRow))
-				}
+				handleTargetOnly(tRow)
 				tRow, hasT, err = nextRow(tStream)
 				if err != nil {
-					return inserted, updated, deleted, warnings, err
+					return counts, warnings, err
 				}
 			} else {
-				if applyUpdates {
-					var changedIdx []int
-					for ci := range tgtCols {
-						if keySet[ci] {
-							continue
-						}
-						var sv, tv any
-						if ci < len(sRow) {
-							sv = sRow[ci]
-						}
-						if ci < len(tRow) {
-							tv = tRow[ci]
-						}
-						if !syncengine.ValuesEqual(sv, tv) {
-							changedIdx = append(changedIdx, ci)
-						}
-					}
-					if len(changedIdx) > 0 {
-						opsBuf = append(opsBuf, buildUpdate(sRow, changedIdx))
-					}
-				}
+				handleMatchedRows(sRow, tRow)
 				sRow, hasS, err = nextRow(sStream)
 				if err != nil {
-					return inserted, updated, deleted, warnings, err
+					return counts, warnings, err
 				}
 				tRow, hasT, err = nextRow(tStream)
 				if err != nil {
-					return inserted, updated, deleted, warnings, err
+					return counts, warnings, err
 				}
 			}
 		}
 
 		if len(opsBuf) >= batchSize {
 			if err := flushOps(); err != nil {
-				return inserted, updated, deleted, warnings, err
+				return counts, warnings, err
 			}
 		}
 	}
 
 	if err := flushOps(); err != nil {
-		return inserted, updated, deleted, warnings, err
+		return counts, warnings, err
 	}
-	return inserted, updated, deleted, warnings, nil
+	return counts, warnings, nil
 }

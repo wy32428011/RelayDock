@@ -1,12 +1,24 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive, CircleAlert, CircleCheck, Clock3, CodeXml, Database, Download, Files, LayoutPanelTop, ListTodo, MoonStar,
   Package, RefreshCw, Server, Settings2, Sun, Terminal, Workflow,
 } from 'lucide-react';
 import { VERSION } from '@relaydock/protocol';
-import type { AppEntry, Bridge, DbConnection, Host, MenuActionEventData, MenuActionId, Task, Theme, UpdateState } from '@relaydock/protocol';
+import type {
+  AppEntry,
+  Bridge,
+  DbConnection,
+  Host,
+  MenuActionEventData,
+  MenuActionId,
+  SecurityLockStatus,
+  Task,
+  Theme,
+  UpdateState,
+  WindowDetachedInitEventData,
+} from '@relaydock/protocol';
 import type { CoreStatus } from './core';
-import { endpoint, faultText, hostEligibility, isActive, osLabel, readBridge } from './core';
+import { endpoint, extractFaultCode, faultText, hostEligibility, isActive, osLabel, readBridge } from './core';
 import { HostDialog, HostRail, RemoveHostDialog } from './hosts';
 import { OperationDialog } from './operations';
 import { Catalog, HostRoute } from './overview';
@@ -14,6 +26,7 @@ import type { OperationSelection } from './overview';
 import { DbJobDialog, mergeTasks, TaskDialog, TaskRail, useDbJobFeed, useTaskFeed } from './tasks';
 import { EmptyState, Modal, Notice, Spinner } from './ui';
 import { WorkspacePane } from './widgets';
+import { SecurityLockOverlay } from './widgets/database/security-lock-modal';
 import type { DbWorkspaceRequest, DbWorkspaceRequestPayload, DbWorkspaceSummary } from './widgets/database/types';
 import type { TerminalOpenRequest, TerminalWorkspaceSummary } from './widgets/terminal';
 
@@ -129,6 +142,16 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
   const [databaseMounted, setDatabaseMounted] = useState(false);
   const [dbSummary, setDbSummary] = useState<DbWorkspaceSummary>({ connections: 0, connected: 0, uncommitted: 0, activeJobs: 0 });
   const [dbRequest, setDbRequest] = useState<DbWorkspaceRequest>();
+  const [lockStatus, setLockStatus] = useState<SecurityLockStatus>({
+    configured: false,
+    locked: false,
+    idleTimeoutMin: 0,
+    failedAttempts: 0,
+  });
+  const [lockChecked, setLockChecked] = useState(false);
+  const [lockRevision, setLockRevision] = useState(0);
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const lockInFlightRef = useRef(false);
   const small = useMedia('(max-width: 760px)');
   const tasksInDrawer = useMedia('(max-width: 1120px)');
   const terminalMode = page === 'terminal';
@@ -138,8 +161,9 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
   const systemLight = useMedia('(prefers-color-scheme: light)');
   const health = useCoreHealth(api, revision);
   const ready = health.phase === 'ready';
-  const feed = useTaskFeed(api, ready);
-  const dbJobFeed = useDbJobFeed(api, ready);
+  const unlockedReady = ready && lockChecked && !lockStatus.locked;
+  const feed = useTaskFeed(api, unlockedReady);
+  const dbJobFeed = useDbJobFeed(api, unlockedReady);
   const host = hosts.find((item) => item.id === selectedId);
   const scopedHistory = hostHistory && hostHistory.id === host?.id ? hostHistory : undefined;
   const observations = scopedHistory ? mergeTasks(scopedHistory.tasks, feed.tasks) : feed.tasks;
@@ -159,24 +183,105 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
     document.documentElement.dataset.theme = lightTheme ? 'light' : 'dark';
   }, [lightTheme]);
 
+  // Probe application master password lock status as soon as core is ready (covers cold restart on overview page)
   useEffect(() => {
-    if (terminalMode && ready && api) setTerminalMounted(true);
-  }, [api, ready, terminalMode]);
+    if (!api || !ready) {
+      setLockChecked(false);
+      return;
+    }
+    let live = true;
+    void api.call('security.lock.status', {})
+      .then((res) => {
+        if (!live || !res || typeof res !== 'object') return;
+        setLockStatus({
+          configured: Boolean(res.configured),
+          locked: Boolean(res.locked),
+          idleTimeoutMin: typeof res.idleTimeoutMin === 'number' && Number.isFinite(res.idleTimeoutMin) ? res.idleTimeoutMin : 0,
+          failedAttempts: typeof res.failedAttempts === 'number' && Number.isFinite(res.failedAttempts) ? res.failedAttempts : 0,
+          ...(typeof res.lockoutUntil === 'string' && res.lockoutUntil ? { lockoutUntil: res.lockoutUntil } : {}),
+        });
+      })
+      .catch(() => { /* Ignore when security.lock.* is unavailable in older cores or partial mocks. */ })
+      .finally(() => {
+        if (live) setLockChecked(true);
+      });
+    return () => { live = false; };
+  }, [api, ready, revision]);
+
+  const handleTriggerAppLock = useCallback(async () => {
+    if (!api || !lockStatus.configured || lockStatus.locked || lockInFlightRef.current) return;
+    lockInFlightRef.current = true;
+    try {
+      const res = await api.call('security.lock.lock', {});
+      if (res?.locked) {
+        setDrawer(undefined);
+        setLockStatus((prev) => ({ ...prev, locked: true }));
+      }
+    } catch (cause) {
+      setFeedback(faultText(cause));
+    } finally {
+      lockInFlightRef.current = false;
+    }
+  }, [api, lockStatus.configured, lockStatus.locked]);
+
+  const { refresh: refreshTasks } = feed;
+  const { refresh: refreshDbJobs } = dbJobFeed;
+
+  const handleAppUnlocked = useCallback(() => {
+    lastActivityAtRef.current = Date.now();
+    setHostError('');
+    setCatalogError('');
+    setLockStatus((prev) => ({ ...prev, locked: false, failedAttempts: 0, lockoutUntil: undefined }));
+    setDataRevision((value) => value + 1);
+    setLockRevision((value) => value + 1);
+    refreshTasks();
+    refreshDbJobs();
+  }, [refreshDbJobs, refreshTasks]);
+
+  // App-wide idle auto-lock monitor across all views (hosts / terminal / database)
+  useEffect(() => {
+    if (!api || !ready || !lockStatus.configured || lockStatus.locked || lockStatus.idleTimeoutMin <= 0) return;
+    const timeoutMs = lockStatus.idleTimeoutMin * 60_000;
+    lastActivityAtRef.current = Date.now();
+    const touchActivity = () => {
+      lastActivityAtRef.current = Date.now();
+    };
+    window.addEventListener('pointerdown', touchActivity, { passive: true });
+    window.addEventListener('keydown', touchActivity, { passive: true });
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastActivityAtRef.current >= timeoutMs) {
+        void handleTriggerAppLock();
+      }
+    }, 1000);
+    return () => {
+      window.removeEventListener('pointerdown', touchActivity);
+      window.removeEventListener('keydown', touchActivity);
+      window.clearInterval(timer);
+    };
+  }, [api, handleTriggerAppLock, lockStatus.configured, lockStatus.idleTimeoutMin, lockStatus.locked, ready]);
 
   useEffect(() => {
-    if (dbMode && ready && api) setDatabaseMounted(true);
-  }, [api, dbMode, ready]);
+    if (terminalMode && unlockedReady && api) setTerminalMounted(true);
+  }, [api, terminalMode, unlockedReady]);
 
   useEffect(() => {
-    if (!api || !ready) return;
+    if (dbMode && unlockedReady && api) setDatabaseMounted(true);
+  }, [api, dbMode, unlockedReady]);
+
+  useEffect(() => {
+    if (!api || !unlockedReady) return;
     let live = true;
     setLoading(true);
     const hostRequest = api.call('host.list', {}).then((value) => {
       if (live) { setHosts(value ?? []); setHostError(''); }
-    }).catch((cause: unknown) => { if (live) setHostError(faultText(cause)); });
+    }).catch((cause: unknown) => {
+      if (live && extractFaultCode(cause) !== 'APP_LOCKED') setHostError(faultText(cause));
+    });
     const catalogRequest = api.call('catalog.list', {}).then((value) => {
       if (live) { setCatalog(value ?? []); setCatalogError(''); }
-    }).catch((cause: unknown) => { if (live) setCatalogError(faultText(cause)); });
+    }).catch((cause: unknown) => {
+      if (live && extractFaultCode(cause) !== 'APP_LOCKED') setCatalogError(faultText(cause));
+    });
     const dbConnRequest = api.call('db.connection.list', {}).then((value) => {
       if (live && Array.isArray(value)) {
         setDbConnections(value);
@@ -185,17 +290,19 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
     }).catch(() => { /* Ignore when DB methods are unavailable in older cores or partial mocks. */ });
     void Promise.all([hostRequest, catalogRequest, dbConnRequest]).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
-  }, [api, dataRevision, ready]);
+  }, [api, dataRevision, unlockedReady]);
 
   useEffect(() => {
     const hostId = host?.id;
-    if (!api || !ready || !hostId) return;
+    if (!api || !unlockedReady || !hostId) return;
     let live = true;
     api.call('operation.list', { hostId, limit: 100 }).then((tasks) => {
       if (live) setHostHistory({ id: hostId, tasks: tasks ?? [] });
-    }).catch((cause: unknown) => { if (live) setHostHistory({ id: hostId, tasks: [], error: faultText(cause) }); });
+    }).catch((cause: unknown) => {
+      if (live && extractFaultCode(cause) !== 'APP_LOCKED') setHostHistory({ id: hostId, tasks: [], error: faultText(cause) });
+    });
     return () => { live = false; };
-  }, [api, dataRevision, host?.id, ready]);
+  }, [api, dataRevision, host?.id, unlockedReady]);
 
   useEffect(() => {
     if (!api || !ready) return;
@@ -219,28 +326,61 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
   }, [api]);
 
   const navigate = useCallback((next: Page) => {
+    if (lockStatus.locked) return;
     if (next === 'terminal') {
-      if (ready && api) setTerminalMounted(true);
+      if (unlockedReady && api) setTerminalMounted(true);
     } else if (next === 'database') {
-      if (ready && api) setDatabaseMounted(true);
+      if (unlockedReady && api) setDatabaseMounted(true);
     } else {
       setLastWorkPage(next);
     }
     setPage(next);
     setDrawer(undefined);
-  }, [api, ready]);
+  }, [api, lockStatus.locked, unlockedReady]);
 
   const dispatchDbRequest = useCallback((req: DbWorkspaceRequestPayload) => {
-    if (ready && api) setDatabaseMounted(true);
+    if (lockStatus.locked) return;
+    if (unlockedReady && api) setDatabaseMounted(true);
     setPage('database');
     setDrawer(undefined);
     setDbRequest((prev) => ({ ...req, nonce: (prev?.nonce ?? 0) + 1 }));
-  }, [api, ready]);
+  }, [api, lockStatus.locked, unlockedReady]);
+
+  // Detached window initialization event from main process (cached safely even while DatabaseWorkspace is lazy-loading)
+  useEffect(() => {
+    if (!api) return;
+    return api.subscribe((event) => {
+      if (event.topic !== 'window.detachedInit' || !event.data || typeof event.data !== 'object') return;
+      const raw = event.data as Partial<WindowDetachedInitEventData>;
+      if (typeof raw.windowId !== 'number' || typeof raw.tabKind !== 'string' || typeof raw.title !== 'string') return;
+      const payload: WindowDetachedInitEventData = {
+        windowId: raw.windowId,
+        title: raw.title,
+        tabKind: raw.tabKind,
+        connectionId: typeof raw.connectionId === 'string' ? raw.connectionId : '',
+        ...(typeof raw.database === 'string' ? { database: raw.database } : {}),
+        ...(typeof raw.schema === 'string' ? { schema: raw.schema } : {}),
+        ...(typeof raw.objectName === 'string' ? { objectName: raw.objectName } : {}),
+        ...(raw.objectKind ? { objectKind: raw.objectKind } : {}),
+        ...(typeof raw.sql === 'string' ? { sql: raw.sql } : {}),
+        ...(typeof raw.redisDb === 'number' ? { redisDb: raw.redisDb } : {}),
+        ...(typeof raw.collection === 'string' ? { collection: raw.collection } : {}),
+        ...(typeof raw.modelId === 'string' ? { modelId: raw.modelId } : {}),
+        ...(typeof raw.workspaceId === 'string' ? { workspaceId: raw.workspaceId } : {}),
+        ...(typeof raw.dashboardId === 'string' ? { dashboardId: raw.dashboardId } : {}),
+      };
+      setPage('database');
+      setDrawer(undefined);
+      setDbRequest((prev) => ({ kind: 'open_detached', payload, nonce: (prev?.nonce ?? 0) + 1 }));
+      document.title = `${payload.title} · RelayDock 独立窗口`;
+    });
+  }, [api]);
 
   // Native application menu.action routing
   useEffect(() => {
     if (!api) return;
     return api.subscribe((event) => {
+      if (lockStatus.locked) return;
       if (event.topic !== 'menu.action' || !event.data || typeof event.data !== 'object') return;
       const action = (event.data as Partial<MenuActionEventData>).action;
       if (typeof action !== 'string') return;
@@ -255,19 +395,22 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
       }
       dispatchDbRequest({ kind: 'menu_action', action: menuAction });
     });
-  }, [api, dispatchDbRequest, lastWorkPage, navigate]);
+  }, [api, dispatchDbRequest, lastWorkPage, lockStatus.locked, navigate]);
 
-  // Global mode switching hotkeys: Ctrl+1 / Ctrl+2 / Ctrl+3
+  // Global mode switching hotkeys: Ctrl+1 / Ctrl+2 / Ctrl+3 (blocked while master password lock is active)
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
-      if (event.key === '1') { event.preventDefault(); navigate(lastWorkPage); }
-      else if (event.key === '2') { event.preventDefault(); navigate('terminal'); }
-      else if (event.key === '3') { event.preventDefault(); navigate('database'); }
+      if (event.key !== '1' && event.key !== '2' && event.key !== '3') return;
+      event.preventDefault();
+      if (lockStatus.locked) return;
+      if (event.key === '1') navigate(lastWorkPage);
+      else if (event.key === '2') navigate('terminal');
+      else if (event.key === '3') navigate('database');
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [lastWorkPage, navigate]);
+  }, [lastWorkPage, lockStatus.locked, navigate]);
 
   function refresh() {
     setRevision((value) => value + 1);
@@ -277,12 +420,13 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
   }
 
   const openTerminalForHost = useCallback((id: string, forceNew = true) => {
+    if (lockStatus.locked) return;
     setSelectedId(id);
     setDrawer(undefined);
-    if (ready && api) setTerminalMounted(true);
+    if (unlockedReady && api) setTerminalMounted(true);
     setPage('terminal');
     setTerminalRequest((prev) => ({ hostId: id, nonce: (prev?.nonce ?? 0) + 1, forceNew, autoConnect: true }));
-  }, [api, ready]);
+  }, [api, lockStatus.locked, unlockedReady]);
 
   const openHostFiles = useCallback((id: string, configPath?: string) => {
     setSelectedId(id);
@@ -422,7 +566,20 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
     ? `数据库工作台：${dbSummary.connected} 个活跃连接${dbSummary.uncommitted > 0 ? `，${dbSummary.uncommitted} 个未提交事务` : ''} (Ctrl+3)`
     : '数据库工作台：支持 16 大关系型、NoSQL、Elasticsearch 与国产云原生引擎 (Ctrl+3)';
 
-  return <div className="rd-shell">
+  return <>
+    {api && lockStatus.locked && (
+      <SecurityLockOverlay
+        api={api}
+        status={lockStatus}
+        onStatusChange={setLockStatus}
+        onUnlocked={handleAppUnlocked}
+      />
+    )}
+    <div
+      className="rd-shell"
+      style={lockStatus.locked ? { display: 'none' } : undefined}
+      aria-hidden={lockStatus.locked || undefined}
+    >
     <a className="skip-link" href="#workspace-main">跳到工作区</a>
     <header className="rd-topbar">
       <div className="rd-topbar-start">
@@ -500,9 +657,13 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
                 <DatabaseWorkspace
                   api={api}
                   hosts={hosts}
-                  visible={dbMode}
+                  visible={dbMode && !lockStatus.locked}
                   dbJobs={dbJobFeed.jobs}
                   request={dbRequest}
+                  lockStatus={lockStatus}
+                  lockRevision={lockRevision}
+                  onLockStatusChange={setLockStatus}
+                  onTriggerLock={handleTriggerAppLock}
                   onOpenHostTerminal={(id) => openTerminalForHost(id, false)}
                   onOpenHostFiles={openHostFiles}
                   onFocusHostOverview={focusHostOverview}
@@ -607,7 +768,8 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
       onDismiss={() => setTaskId(undefined)} onSnapshot={feed.ingest} />}
     {api && dbJobId && <DbJobDialog key={dbJobId} api={api} jobId={dbJobId} currentJob={dbJobFeed.jobs.find((item) => item.id === dbJobId)} available={ready}
       onDismiss={() => setDbJobId(undefined)} onSnapshot={dbJobFeed.ingest} />}
-  </div>;
+    </div>
+  </>;
 }
 
 export default App;

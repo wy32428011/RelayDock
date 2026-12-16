@@ -107,6 +107,7 @@ type parsedNcxConnection struct {
 	databaseName   string
 	username       string
 	groupName      string
+	ncxVersion     string
 	encPassword    string
 	savePassword   bool
 	tlsMode        string
@@ -162,6 +163,45 @@ func mapNcxConnType(connType, serverType string) (engine string, supported bool)
 	}
 }
 
+func mapEngineToNcxConnType(engine string) string {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "mysql":
+		return "MYSQL"
+	case "mariadb":
+		return "MARIADB"
+	case "postgresql":
+		return "PGSQL"
+	case "sqlite":
+		return "SQLITE"
+	case "mssql":
+		return "MSSQL"
+	case "oracle":
+		return "ORA"
+	case "mongodb":
+		return "MONGODB"
+	case "redis":
+		return "REDIS"
+	case "tidb":
+		return "TIDB"
+	case "oceanbase_mysql":
+		return "OCEANBASE_MYSQL"
+	case "oceanbase_oracle":
+		return "OCEANBASE_ORACLE"
+	case "kingbase":
+		return "KINGBASE"
+	case "opengauss":
+		return "OPENGAUSS"
+	case "clickhouse":
+		return "CLICKHOUSE"
+	case "dm":
+		return "DM"
+	case "elasticsearch":
+		return "ELASTICSEARCH"
+	default:
+		return strings.ToUpper(strings.TrimSpace(engine))
+	}
+}
+
 func parseXMLBool(val string) bool {
 	v := strings.ToLower(strings.TrimSpace(val))
 	return v == "true" || v == "1" || v == "yes"
@@ -176,6 +216,7 @@ func parseNcxXML(raw []byte) ([]parsedNcxConnection, []string, error) {
 
 	var (
 		seenRoot    bool
+		rootVersion string
 		groupStack  []string
 		connections []parsedNcxConnection
 		warnings    []string
@@ -199,12 +240,25 @@ func parseNcxXML(raw []byte) ([]parsedNcxConnection, []string, error) {
 			switch local {
 			case "connections":
 				seenRoot = true
+				if v := strings.TrimSpace(attrs["ver"]); v != "" {
+					rootVersion = v
+				} else if v := strings.TrimSpace(attrs["version"]); v != "" {
+					rootVersion = v
+				}
 			case "group":
 				groupStack = append(groupStack, strings.TrimSpace(attrs["name"]))
 			case "connection":
 				if !seenRoot {
 					seenRoot = true
 				}
+				connVersion := strings.TrimSpace(attrs["ver"])
+				if connVersion == "" {
+					connVersion = strings.TrimSpace(attrs["version"])
+				}
+				if connVersion == "" {
+					connVersion = rootVersion
+				}
+
 				name := strings.TrimSpace(attrs["connectionname"])
 				if name == "" {
 					name = strings.TrimSpace(attrs["name"])
@@ -288,6 +342,7 @@ func parseNcxXML(raw []byte) ([]parsedNcxConnection, []string, error) {
 					databaseName:   dbName,
 					username:       user,
 					groupName:      groupName,
+					ncxVersion:     connVersion,
 					encPassword:    encPass,
 					savePassword:   savePass,
 					tlsMode:        tlsMode,
@@ -346,11 +401,15 @@ func (s *Service) ImportNcxPreview(ctx context.Context, params ImportNcxPreviewP
 		decryptable := false
 		if hasPass {
 			if params.DecryptPasswords {
-				decryptable = canDecryptNavicat12Password(p.encPassword)
+				decryptable = canDecryptNcxPassword(p.encPassword, p.ncxVersion)
 			} else {
 				// Structural check only when decryptPasswords is false
 				dec, dErr := hex.DecodeString(p.encPassword)
-				decryptable = dErr == nil && len(dec) > 0 && len(dec)%aes.BlockSize == 0
+				if detectNcxCryptoVersion(p.ncxVersion) == "11" {
+					decryptable = dErr == nil && len(dec) > 0
+				} else {
+					decryptable = dErr == nil && len(dec) > 0 && (len(dec)%aes.BlockSize == 0 || detectNcxCryptoVersion(p.ncxVersion) == "")
+				}
 			}
 		}
 		out = append(out, NcxConnectionPreview{
@@ -488,7 +547,7 @@ func (s *Service) ImportNcxApply(ctx context.Context, params ImportNcxApplyParam
 			var tunStagedRef string
 			importedSSHSecret := false
 			if params.DecryptPasswords && p.encSSHPassword != "" {
-				if sshPlain, ok := decryptNavicat12PasswordBytes(p.encSSHPassword); ok {
+				if sshPlain, ok := decryptNcxPasswordBytes(p.encSSHPassword, p.ncxVersion); ok {
 					credJSON, _ := json.Marshal(map[string]string{"secret": string(sshPlain)})
 					clear(sshPlain)
 					patch, sr, usedSess, sErr := s.stageSecretWithFallback("db_ssh_tunnel", tunID, "credential", string(credJSON))
@@ -558,7 +617,7 @@ func (s *Service) ImportNcxApply(ctx context.Context, params ImportNcxApplyParam
 		var stagedRef string
 		importedDBSecret := false
 		if params.DecryptPasswords && p.encPassword != "" && p.savePassword {
-			if plainBytes, ok := decryptNavicat12PasswordBytes(p.encPassword); ok {
+			if plainBytes, ok := decryptNcxPasswordBytes(p.encPassword, p.ncxVersion); ok {
 				patch, sr, usedSess, sErr := s.stageSecretWithFallback("db_connection", conn.ID, "password", string(plainBytes))
 				clear(plainBytes)
 				if sErr == nil {
@@ -571,7 +630,7 @@ func (s *Service) ImportNcxApply(ctx context.Context, params ImportNcxApplyParam
 					}
 				}
 			} else {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("连接 %q 的密码格式不受 Navicat 12+ AES-128-CBC 解码支持，请在连接表单重新录入", name))
+				res.Warnings = append(res.Warnings, fmt.Sprintf("连接 %q 的密码格式不受 Navicat 11 Blowfish / 12+ AES-128-CBC 解码支持，请在连接表单重新录入", name))
 			}
 		}
 
@@ -593,4 +652,287 @@ func (s *Service) ImportNcxApply(ctx context.Context, params ImportNcxApplyParam
 	}
 
 	return res, nil
+}
+
+// ExportNcx implements db.workspace.exportNcx: exports selected (or all) saved DB connections
+// into a standard Navicat .ncx XML file. Plaintext passwords are NEVER written: by default
+// passwords are omitted; when includeEncryptedPasswords is true, they are encrypted using
+// Navicat 12+ AES-128-CBC ("12") or Navicat 11 Blowfish ("11").
+func (s *Service) ExportNcx(ctx context.Context, params ExportNcxParams) (ExportNcxResult, error) {
+	if strings.TrimSpace(params.OutputToken) == "" {
+		return ExportNcxResult{}, rpc.Error("BAD_PARAMS", "导出 .ncx 需要指定输出路径 outputToken")
+	}
+	navVer := strings.TrimSpace(params.NavicatVersion)
+	if navVer == "" {
+		navVer = "12"
+	}
+	if navVer != "12" && navVer != "11" {
+		return ExportNcxResult{}, rpc.Error("BAD_PARAMS", "navicatVersion 仅支持 '12' 或 '11'")
+	}
+
+	allConns, err := s.store.ListDbConnections(ctx)
+	if err != nil {
+		return ExportNcxResult{}, err
+	}
+
+	var selected []state.DbConnection
+	warnings := make([]string, 0)
+	if len(params.ConnectionIDs) > 0 {
+		byID := make(map[string]state.DbConnection, len(allConns))
+		for _, c := range allConns {
+			byID[c.ID] = c
+		}
+		seen := make(map[string]bool, len(params.ConnectionIDs))
+		for _, id := range params.ConnectionIDs {
+			trimmed := strings.TrimSpace(id)
+			if trimmed == "" || seen[trimmed] {
+				continue
+			}
+			seen[trimmed] = true
+			if c, ok := byID[trimmed]; ok {
+				selected = append(selected, c)
+			} else {
+				warnings = append(warnings, fmt.Sprintf("未找到连接 ID %q，已跳过导出", trimmed))
+			}
+		}
+	} else {
+		selected = allConns
+	}
+
+	groups, _ := s.store.ListDbGroups(ctx)
+	groupNames := make(map[string]string, len(groups))
+	for _, g := range groups {
+		groupNames[g.ID] = g.Name
+	}
+
+	tunnels, _ := s.store.ListDbSshTunnels(ctx)
+	tunnelsByID := make(map[string]state.DbSshTunnel, len(tunnels))
+	for _, t := range tunnels {
+		tunnelsByID[t.ID] = t
+	}
+
+	hostsByID := make(map[string]state.Host)
+	for _, c := range selected {
+		if c.SshHostID != "" {
+			if _, ok := hostsByID[c.SshHostID]; !ok {
+				if h, hErr := s.store.Host(ctx, c.SshHostID); hErr == nil {
+					hostsByID[c.SshHostID] = h
+				}
+			}
+		}
+	}
+
+	encryptSecret := func(plain string) (string, error) {
+		if plain == "" {
+			return "", nil
+		}
+		if navVer == "11" {
+			return EncryptNavicat11Password(plain)
+		}
+		return EncryptNavicat12Password(plain)
+	}
+
+	extractSSHPassword := func(raw string) string {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return ""
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(trimmed), &m) == nil && m != nil {
+			if sec, ok := m["secret"].(string); ok {
+				return sec
+			}
+			return ""
+		}
+		return raw
+	}
+
+	buildConnElement := func(c state.DbConnection) xml.StartElement {
+		connType := mapEngineToNcxConnType(c.Engine)
+		attrs := []xml.Attr{
+			{Name: xml.Name{Local: "ConnectionName"}, Value: c.Name},
+			{Name: xml.Name{Local: "ConnType"}, Value: connType},
+			{Name: xml.Name{Local: "Host"}, Value: c.Host},
+			{Name: xml.Name{Local: "Port"}, Value: strconv.Itoa(c.Port)},
+			{Name: xml.Name{Local: "Database"}, Value: c.DatabaseName},
+			{Name: xml.Name{Local: "UserName"}, Value: c.Username},
+		}
+		if c.Engine == "sqlite" {
+			warnings = append(warnings, fmt.Sprintf("出于路径安全隔离，SQLite 连接 %q 导出时不包含本机文件路径", c.Name))
+		}
+
+		encPass := ""
+		savePass := "false"
+		if params.IncludeEncryptedPasswords && c.PasswordRef != "" {
+			if val, rErr := s.store.ReadSecret(c.PasswordRef); rErr == nil && val != "" {
+				buf := []byte(val)
+				enc, eErr := encryptSecret(string(buf))
+				clear(buf)
+				if eErr == nil && enc != "" {
+					encPass = enc
+					savePass = "true"
+				}
+			} else if rErr != nil {
+				warnings = append(warnings, fmt.Sprintf("连接 %q 的密码无法从凭据库读取，已跳过密码导出", c.Name))
+			}
+		}
+		attrs = append(attrs,
+			xml.Attr{Name: xml.Name{Local: "Password"}, Value: encPass},
+			xml.Attr{Name: xml.Name{Local: "SavePassword"}, Value: savePass},
+		)
+
+		sslEnabled := "false"
+		switch strings.ToLower(strings.TrimSpace(c.TlsMode)) {
+		case "required", "verify_ca", "verify_full":
+			sslEnabled = "true"
+		}
+		attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "SSL"}, Value: sslEnabled})
+
+		// Optional SSH tunnel metadata (standalone_ssh or host_ssh).
+		var sshHost, sshUser, sshAuth, sshEncPass string
+		var sshPort int
+		switch strings.ToLower(strings.TrimSpace(c.TransportMode)) {
+		case "standalone_ssh":
+			if tun, ok := tunnelsByID[c.SshTunnelID]; ok {
+				sshHost = tun.Address
+				sshPort = tun.Port
+				sshUser = tun.Username
+				if strings.EqualFold(tun.Auth, "key") {
+					sshAuth = "PublicKey"
+				} else {
+					sshAuth = "Password"
+				}
+				if params.IncludeEncryptedPasswords && tun.CredentialRef != "" && !strings.EqualFold(tun.Auth, "key") {
+					if rawCred, rErr := s.store.ReadSecret(tun.CredentialRef); rErr == nil && rawCred != "" {
+						sec := extractSSHPassword(rawCred)
+						if sec != "" {
+							buf := []byte(sec)
+							enc, eErr := encryptSecret(string(buf))
+							clear(buf)
+							if eErr == nil {
+								sshEncPass = enc
+							}
+						}
+					}
+				}
+			}
+		case "host_ssh":
+			if host, ok := hostsByID[c.SshHostID]; ok {
+				sshHost = host.Address
+				sshPort = host.Port
+				sshUser = host.Username
+				if strings.EqualFold(host.Auth, "key") {
+					sshAuth = "PublicKey"
+				} else {
+					sshAuth = "Password"
+				}
+			}
+		}
+
+		if sshHost != "" {
+			if sshPort <= 0 {
+				sshPort = 22
+			}
+			attrs = append(attrs,
+				xml.Attr{Name: xml.Name{Local: "SSH"}, Value: "true"},
+				xml.Attr{Name: xml.Name{Local: "SSH_Host"}, Value: sshHost},
+				xml.Attr{Name: xml.Name{Local: "SSH_Port"}, Value: strconv.Itoa(sshPort)},
+				xml.Attr{Name: xml.Name{Local: "SSH_UserName"}, Value: sshUser},
+				xml.Attr{Name: xml.Name{Local: "SSH_AuthenMethod"}, Value: sshAuth},
+				xml.Attr{Name: xml.Name{Local: "SSH_Password"}, Value: sshEncPass},
+			)
+		} else {
+			attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "SSH"}, Value: "false"})
+		}
+
+		return xml.StartElement{Name: xml.Name{Local: "Connection"}, Attr: attrs}
+	}
+
+	verAttr := "1.2"
+	if navVer == "11" {
+		verAttr = "1.1"
+	}
+
+	var buf bytes.Buffer
+	buf.WriteString(xml.Header)
+	enc := xml.NewEncoder(&buf)
+	enc.Indent("", "  ")
+
+	rootStart := xml.StartElement{
+		Name: xml.Name{Local: "Connections"},
+		Attr: []xml.Attr{
+			{Name: xml.Name{Local: "Ver"}, Value: verAttr},
+			{Name: xml.Name{Local: "App"}, Value: "RelayDock"},
+		},
+	}
+	if err := enc.EncodeToken(rootStart); err != nil {
+		return ExportNcxResult{}, rpc.Error("INTERNAL", "生成 .ncx XML 失败")
+	}
+
+	// Organize into ungrouped connections followed by named groups in deterministic order.
+	var ungrouped []state.DbConnection
+	grouped := make(map[string][]state.DbConnection)
+	var groupOrder []string
+	for _, c := range selected {
+		gName := strings.TrimSpace(groupNames[c.GroupID])
+		if gName == "" {
+			ungrouped = append(ungrouped, c)
+		} else {
+			if _, exists := grouped[gName]; !exists {
+				groupOrder = append(groupOrder, gName)
+			}
+			grouped[gName] = append(grouped[gName], c)
+		}
+	}
+
+	for _, c := range ungrouped {
+		el := buildConnElement(c)
+		if err := enc.EncodeToken(el); err != nil {
+			return ExportNcxResult{}, rpc.Error("INTERNAL", "生成 .ncx 连接节点失败")
+		}
+		if err := enc.EncodeToken(el.End()); err != nil {
+			return ExportNcxResult{}, rpc.Error("INTERNAL", "生成 .ncx 连接节点失败")
+		}
+	}
+
+	for _, gName := range groupOrder {
+		gStart := xml.StartElement{
+			Name: xml.Name{Local: "Group"},
+			Attr: []xml.Attr{{Name: xml.Name{Local: "Name"}, Value: gName}},
+		}
+		if err := enc.EncodeToken(gStart); err != nil {
+			return ExportNcxResult{}, rpc.Error("INTERNAL", "生成 .ncx 分组节点失败")
+		}
+		for _, c := range grouped[gName] {
+			el := buildConnElement(c)
+			if err := enc.EncodeToken(el); err != nil {
+				return ExportNcxResult{}, rpc.Error("INTERNAL", "生成 .ncx 连接节点失败")
+			}
+			if err := enc.EncodeToken(el.End()); err != nil {
+				return ExportNcxResult{}, rpc.Error("INTERNAL", "生成 .ncx 连接节点失败")
+			}
+		}
+		if err := enc.EncodeToken(gStart.End()); err != nil {
+			return ExportNcxResult{}, rpc.Error("INTERNAL", "生成 .ncx 分组节点失败")
+		}
+	}
+
+	if err := enc.EncodeToken(rootStart.End()); err != nil {
+		return ExportNcxResult{}, rpc.Error("INTERNAL", "关闭 .ncx 根节点失败")
+	}
+	if err := enc.Flush(); err != nil {
+		return ExportNcxResult{}, rpc.Error("INTERNAL", "刷新 .ncx XML 缓冲区失败")
+	}
+	buf.WriteByte('\n')
+
+	written, err := writeLocalFileAtomic(params.OutputToken, buf.Bytes())
+	if err != nil {
+		return ExportNcxResult{}, err
+	}
+
+	return ExportNcxResult{
+		ExportedCount: len(selected),
+		BytesWritten:  written,
+		Warnings:      warnings,
+	}, nil
 }

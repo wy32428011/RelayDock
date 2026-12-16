@@ -802,6 +802,21 @@ func (s *chRowStream) ScanRow(reg CellRegistrar) ([]any, error) {
 	}
 	return out, nil
 }
+func (s *chRowStream) ScanRowRaw() ([]any, error) {
+	if s.idx < 0 || s.idx >= len(s.rows) {
+		return nil, io.EOF
+	}
+	rawRow := s.rows[s.idx]
+	out := make([]any, len(s.cols))
+	for i := range s.cols {
+		if i >= len(rawRow) || rawRow[i] == nil {
+			out[i] = nil
+			continue
+		}
+		out[i] = normalizeCHValue(rawRow[i])
+	}
+	return out, nil
+}
 func (s *chRowStream) Err() error   { return nil }
 func (s *chRowStream) Close() error { return nil }
 
@@ -1230,8 +1245,14 @@ func (in *chIntrospector) MaintainObject(ctx context.Context, database, _, _, ob
 		stmt = "OPTIMIZE TABLE " + in.dialect.QuoteTable(db, "", objectName) + " FINAL"
 	case "check":
 		stmt = "CHECK TABLE " + in.dialect.QuoteTable(db, "", objectName)
+	case "refresh_mview", "refresh_mview_concurrent":
+		stmt = "SYSTEM REFRESH VIEW " + in.dialect.QuoteTable(db, "", objectName)
+	case "enable_trigger", "disable_trigger":
+		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "ClickHouse 不支持触发器对象")
+	case "enable_event", "disable_event":
+		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "ClickHouse 不支持数据库定时事件（EVENT）")
 	default:
-		return MaintainObjectResult{}, rpc.Error("BAD_PARAMS", "ClickHouse 维护操作仅支持 optimize / check")
+		return MaintainObjectResult{}, rpc.Error("BAD_PARAMS", "ClickHouse 维护操作仅支持 optimize / check / refresh_mview")
 	}
 	readOnly := act == "check"
 	if in.http.cfg.ReadOnly && !readOnly {

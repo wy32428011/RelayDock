@@ -15,6 +15,8 @@ import type {
   DbSchemaDiffPlanResult,
   Host,
   MenuActionId,
+  SecurityLockStatus,
+  WindowDetachedInitEventData,
 } from '@relaydock/protocol';
 
 export interface DbWorkspaceSummary {
@@ -33,7 +35,8 @@ export type DbWorkspaceRequestPayload =
   | { kind: 'focus_host'; hostId: string }
   | { kind: 'menu_action'; action: MenuActionId }
   | { kind: 'run_profile'; profileId: string }
-  | { kind: 'open_workspace_sync'; section?: DbWorkspaceSyncSection };
+  | { kind: 'open_workspace_sync'; section?: DbWorkspaceSyncSection }
+  | { kind: 'open_detached'; payload: WindowDetachedInitEventData };
 
 export type DbWorkspaceRequest = DbWorkspaceRequestPayload & { nonce: number };
 
@@ -43,6 +46,10 @@ export interface DatabaseWorkspaceProps {
   visible: boolean;
   dbJobs?: DbJobSummary[];
   request?: DbWorkspaceRequest;
+  lockStatus?: SecurityLockStatus;
+  lockRevision?: number;
+  onLockStatusChange?: (status: SecurityLockStatus) => void;
+  onTriggerLock?: () => void | Promise<void>;
   onOpenHostTerminal: (hostId: string) => void;
   onOpenHostFiles: (hostId: string, configPath?: string) => void;
   onFocusHostOverview: (hostId: string) => void;
@@ -242,14 +249,22 @@ export type DbEsTab = DbTabBase & {
 export type DbWorkspaceSyncTab = DbTabBase & {
   kind: 'workspace_sync';
   initialSection?: DbWorkspaceSyncSection;
-  initialAction?: 'export_rdws' | 'import_rdws' | 'import_ncx' | 'sync';
+  initialAction?: 'export_rdws' | 'import_rdws' | 'import_ncx' | 'export_ncx' | 'sync';
   actionNonce?: number;
+};
+
+export type DbOverviewViewMode = 'icons' | 'list' | 'details';
+
+export type DbConsoleTab = DbTabBase & {
+  kind: 'console';
+  sessionId?: string;
 };
 
 export type DbTab =
   | DbOverviewTab
   | DbTableTab
   | DbQueryTab
+  | DbConsoleTab
   | DbRedisTab
   | DbDesignerTab
   | DbMongoTab

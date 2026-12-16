@@ -100,7 +100,7 @@ export const openDialogOptions: Record<DialogReadPurpose | DialogDirectoryPurpos
     buttonLabel: '选择数据文件',
     properties: ['openFile'],
     filters: [
-      { name: '数据文件', extensions: ['csv', 'tsv', 'xlsx', 'xls', 'json', 'jsonl', 'ndjson', 'xml', 'txt', 'sql'] },
+      { name: '数据文件', extensions: ['csv', 'tsv', 'txt', 'xlsx', 'xls', 'json', 'jsonl', 'ndjson', 'xml', 'md', 'yaml', 'yml', 'bson', 'resp', 'sql'] },
       { name: '所有文件', extensions: ['*'] },
     ],
   },
@@ -207,8 +207,13 @@ export const saveDialogPresets: Record<DialogWritePurpose, SaveDialogPreset> = {
     defaultName: 'export.csv',
     filters: [
       { name: 'CSV / TSV', extensions: ['csv', 'tsv'] },
+      { name: '固定宽度与纯文本', extensions: ['txt'] },
       { name: 'Excel 工作簿', extensions: ['xlsx'] },
       { name: 'JSON / XML / HTML', extensions: ['json', 'jsonl', 'xml', 'html'] },
+      { name: 'Markdown 表格', extensions: ['md'] },
+      { name: 'YAML 文档', extensions: ['yaml', 'yml'] },
+      { name: 'BSON 文档流', extensions: ['bson'] },
+      { name: 'Redis RESP 快照', extensions: ['resp'] },
       { name: 'SQL 脚本', extensions: ['sql'] },
       { name: '所有文件', extensions: ['*'] },
     ],
@@ -234,6 +239,8 @@ export const saveDialogPresets: Record<DialogWritePurpose, SaveDialogPreset> = {
     defaultName: 'model.rdmodel',
     filters: [
       { name: 'ER 模型文件', extensions: ['rdmodel', 'json'] },
+      { name: 'Word 文档', extensions: ['docx'] },
+      { name: 'PDF 文档', extensions: ['pdf'] },
       { name: 'Markdown 文档', extensions: ['md'] },
       { name: 'HTML 文档', extensions: ['html'] },
       { name: 'Excel 工作簿', extensions: ['xlsx'] },
@@ -258,6 +265,7 @@ export const saveDialogPresets: Record<DialogWritePurpose, SaveDialogPreset> = {
     defaultName: 'connections.json',
     filters: [
       { name: '连接配置文件', extensions: ['json'] },
+      { name: 'Navicat 连接文件 (*.ncx)', extensions: ['ncx'] },
       { name: '所有文件', extensions: ['*'] },
     ],
   },
@@ -267,6 +275,7 @@ export const saveDialogPresets: Record<DialogWritePurpose, SaveDialogPreset> = {
     defaultName: 'workspace.rdws',
     filters: [
       { name: 'RelayDock 工作区', extensions: ['rdws'] },
+      { name: 'Navicat 连接文件 (*.ncx)', extensions: ['ncx'] },
       { name: '所有文件', extensions: ['*'] },
     ],
   },

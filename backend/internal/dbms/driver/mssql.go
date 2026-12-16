@@ -497,6 +497,53 @@ func (c *mssqlPinned) Exec(ctx context.Context, sqlText string, args ...any) (in
 	return aff, "", nil
 }
 
+// BulkInsert loads rows directly via SQL Server TDS Bulk Copy (mssql.CopyIn).
+func (c *mssqlPinned) BulkInsert(ctx context.Context, database, schema, table string, columns []string, rows [][]any) (int64, error) {
+	if c.ro {
+		return 0, rpc.Error("DB_READ_ONLY", "当前 SQL Server 连接处于只读模式，禁止执行 Bulk Copy 批量导入")
+	}
+	if len(rows) == 0 || len(columns) == 0 {
+		return 0, nil
+	}
+	targetDB := strings.TrimSpace(database)
+	targetSchema := strings.TrimSpace(schema)
+	if targetSchema == "" {
+		targetSchema = strings.TrimSpace(c.SchemaName())
+	}
+	targetTable := c.dialect.QuoteTable(targetDB, targetSchema, table)
+	copySQL := mssql.CopyIn(targetTable, mssql.BulkOptions{KeepNulls: true}, columns...)
+
+	stmt, err := c.conn.PrepareContext(ctx, copySQL)
+	if err != nil {
+		return 0, classifyMSSQLErr(err)
+	}
+	defer stmt.Close()
+
+	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		args := make([]any, len(columns))
+		for i := range columns {
+			if i < len(row) {
+				args[i] = row[i]
+			}
+		}
+		if _, err := stmt.ExecContext(ctx, args...); err != nil {
+			return 0, classifyMSSQLErr(err)
+		}
+	}
+	res, err := stmt.ExecContext(ctx)
+	if err != nil {
+		return 0, classifyMSSQLErr(err)
+	}
+	aff, err := res.RowsAffected()
+	if err != nil || aff <= 0 {
+		return int64(len(rows)), nil
+	}
+	return aff, nil
+}
+
 // CancelActive relies on TDS attention (context cancellation) plus server-side KILL SPID fallback if needed.
 func (c *mssqlPinned) CancelActive(ctx context.Context) error {
 	if c.spid <= 0 || c.db == nil {
@@ -773,6 +820,55 @@ func (i *mssqlIntrospector) InspectObject(ctx context.Context, database, schema,
 		Triggers:    []TriggerDef{},
 	}
 
+	if kind == "sequence" {
+		var startVal, incVal, minVal, maxVal, curVal sql.NullInt64
+		var cacheVal sql.NullInt64
+		var isCycling bool
+		err := i.q.QueryRowContext(ctx, `SELECT CAST(start_value AS BIGINT), CAST(increment AS BIGINT), CAST(minimum_value AS BIGINT),
+				CAST(maximum_value AS BIGINT), CAST(current_value AS BIGINT), CAST(cache_size AS BIGINT), is_cycling
+			FROM sys.sequences seq
+			JOIN sys.schemas s ON s.schema_id = seq.schema_id
+			WHERE s.name = @p1 AND seq.name = @p2`, sc, name).
+			Scan(&startVal, &incVal, &minVal, &maxVal, &curVal, &cacheVal, &isCycling)
+		if errors.Is(err, sql.ErrNoRows) {
+			return res, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("找不到 SQL Server 序列 %s.%s", sc, name))
+		}
+		if err != nil {
+			return res, classifyMSSQLErr(err)
+		}
+		seqDef := &SequenceDef{Name: name, Cycle: isCycling}
+		if startVal.Valid {
+			v := startVal.Int64
+			seqDef.StartWith = &v
+		}
+		if incVal.Valid {
+			v := incVal.Int64
+			seqDef.IncrementBy = &v
+		}
+		if minVal.Valid {
+			v := minVal.Int64
+			seqDef.MinValue = &v
+		}
+		if maxVal.Valid {
+			v := maxVal.Int64
+			seqDef.MaxValue = &v
+		}
+		if curVal.Valid {
+			v := curVal.Int64
+			seqDef.CurrentValue = &v
+		}
+		if cacheVal.Valid {
+			v := cacheVal.Int64
+			seqDef.CacheSize = &v
+		}
+		res.Sequence = seqDef
+		if stmts, sErr := buildSequenceDDL(i.dialect, DDLChangeSpec{Action: "create_sequence", Database: database, Schema: sc, Sequence: seqDef}); sErr == nil && len(stmts) > 0 {
+			res.DDL = stmts[0] + ";"
+			res.Definition = res.DDL
+		}
+		return res, nil
+	}
+
 	if kind == "view" || kind == "function" || kind == "procedure" || kind == "trigger" {
 		var def sql.NullString
 		_ = i.q.QueryRowContext(ctx, `SELECT OBJECT_DEFINITION(OBJECT_ID(@p1))`, i.dialect.QuoteTable("", sc, name)).Scan(&def)
@@ -784,6 +880,31 @@ func (i *mssqlIntrospector) InspectObject(ctx context.Context, database, schema,
 					Name:     name,
 					QuerySQL: StripCreateViewPrefix(def.String),
 				}
+			} else if kind == "function" || kind == "procedure" {
+				res.Routine = &RoutineDef{
+					Kind: kind,
+					Name: name,
+					Body: def.String,
+				}
+			} else if kind == "trigger" {
+				var tblName string
+				var isDisabled bool
+				_ = i.q.QueryRowContext(ctx, `SELECT OBJECT_NAME(tr.parent_id), tr.is_disabled
+					FROM sys.triggers tr
+					JOIN sys.objects o ON o.object_id = tr.parent_id
+					JOIN sys.schemas s ON s.schema_id = o.schema_id
+					WHERE s.name = @p1 AND tr.name = @p2`, sc, name).Scan(&tblName, &isDisabled)
+				timing, ev := parseTriggerTimingEvent(def.String)
+				body, _ := NormalizeTriggerBody("mssql", def.String)
+				en := !isDisabled
+				res.Triggers = []TriggerDef{{
+					Name:      name,
+					TableName: tblName,
+					Timing:    timing,
+					Event:     ev,
+					Statement: body,
+					Enabled:   &en,
+				}}
 			}
 		}
 		if kind != "view" {
@@ -1086,6 +1207,33 @@ func (i *mssqlIntrospector) MaintainObject(ctx context.Context, database, schema
 		stmt = "DBCC SHRINKDATABASE (DB_NAME())"
 	case "repair":
 		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "SQL Server DBCC REPAIR 需在单用户模式下由 DBA 执行，已出于安全拦截")
+	case "enable_trigger", "disable_trigger":
+		trigName := strings.TrimSpace(objectName)
+		if trigName == "" {
+			return MaintainObjectResult{}, rpc.Error("BAD_PARAMS", "启停触发器需要指定触发器名称")
+		}
+		var tblName string
+		if tbl, trg, ok := strings.Cut(trigName, "."); ok && tbl != "" && trg != "" {
+			tblName = tbl
+			trigName = trg
+		} else {
+			if qErr := i.q.QueryRowContext(ctx, `SELECT OBJECT_NAME(tr.parent_id)
+				FROM sys.triggers tr
+				JOIN sys.objects o ON o.object_id = tr.parent_id
+				JOIN sys.schemas s ON s.schema_id = o.schema_id
+				WHERE s.name = @p1 AND tr.name = @p2`, sc, trigName).Scan(&tblName); qErr != nil || tblName == "" {
+				return MaintainObjectResult{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("未在 SQL Server Schema %s 中找到触发器 %s", sc, trigName))
+			}
+		}
+		verb := "ENABLE"
+		if act == "disable_trigger" {
+			verb = "DISABLE"
+		}
+		stmt = fmt.Sprintf("ALTER TABLE %s %s TRIGGER %s", i.dialect.QuoteTable(database, sc, tblName), verb, i.dialect.QuoteIdent(trigName))
+	case "refresh_mview", "refresh_mview_concurrent":
+		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "SQL Server 请通过索引视图（Indexed View）自动维护物化结果，不支持 REFRESH MATERIALIZED VIEW")
+	case "enable_event", "disable_event":
+		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "SQL Server 不支持 MySQL 风格的定时事件（EVENT），请使用 SQL Server Agent 作业")
 	default:
 		return MaintainObjectResult{}, rpc.Error("BAD_PARAMS", "不支持的对象维护操作类型："+act)
 	}

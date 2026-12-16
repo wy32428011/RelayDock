@@ -5,6 +5,50 @@ import { CALL_CHANNEL, EVENT_CHANNEL, allowedEventTopics, allowedMethods } from 
 
 const allowed = new Set<string>(allowedMethods);
 const allowedTopics = new Set<string>(allowedEventTopics);
+const MAX_BUFFERED_DETACHED_INIT = 4;
+
+type EventListener = (event: CoreEvent) => void;
+
+const subscribers = new Set<EventListener>();
+const bufferedDetachedInit: CoreEvent[] = [];
+let flushScheduled = false;
+let hasHadSubscriber = false;
+
+function dispatchToSubscribers(data: CoreEvent): void {
+  for (const notify of Array.from(subscribers)) {
+    notify(data);
+  }
+}
+
+function flushBufferedDetachedInit(): void {
+  flushScheduled = false;
+  if (subscribers.size === 0 || bufferedDetachedInit.length === 0) return;
+  const pending = bufferedDetachedInit.splice(0, bufferedDetachedInit.length);
+  for (const event of pending) {
+    dispatchToSubscribers(event);
+  }
+}
+
+function scheduleDetachedInitFlush(): void {
+  if (flushScheduled || bufferedDetachedInit.length === 0) return;
+  flushScheduled = true;
+  queueMicrotask(flushBufferedDetachedInit);
+}
+
+function onIpcEvent(_event: IpcRendererEvent, data: CoreEvent): void {
+  if (!data || typeof data !== 'object' || typeof data.topic !== 'string' || !allowedTopics.has(data.topic)) {
+    return;
+  }
+  if (data.topic === 'window.detachedInit' && (!hasHadSubscriber || flushScheduled)) {
+    if (bufferedDetachedInit.length >= MAX_BUFFERED_DETACHED_INIT) {
+      bufferedDetachedInit.shift();
+    }
+    bufferedDetachedInit.push(data);
+    if (subscribers.size > 0) scheduleDetachedInitFlush();
+    return;
+  }
+  dispatchToSubscribers(data);
+}
 
 const bridge: Bridge = {
   async call<K extends keyof Methods>(method: K, params: Methods[K][0]): Promise<Methods[K][1]> {
@@ -24,21 +68,23 @@ const bridge: Bridge = {
   },
   subscribe(listener) {
     if (typeof listener !== 'function') throw new TypeError('需要传入事件监听函数。');
-    const receive = (_event: IpcRendererEvent, data: CoreEvent) => {
-      if (!data || typeof data !== 'object' || typeof data.topic !== 'string' || !allowedTopics.has(data.topic)) {
-        return;
-      }
+    const notify: EventListener = (data) => {
       try {
         listener(data);
       } catch {
         // Do not let one renderer subscriber disrupt delivery to the others.
       }
     };
-    ipcRenderer.on(EVENT_CHANNEL, receive);
+    subscribers.add(notify);
+    hasHadSubscriber = true;
+    scheduleDetachedInitFlush();
     return () => {
-      ipcRenderer.removeListener(EVENT_CHANNEL, receive);
+      subscribers.delete(notify);
     };
   },
 };
 
-if (process.isMainFrame) contextBridge.exposeInMainWorld('relayDock', bridge);
+if (process.isMainFrame) {
+  ipcRenderer.on(EVENT_CHANNEL, onIpcEvent);
+  contextBridge.exposeInMainWorld('relayDock', bridge);
+}

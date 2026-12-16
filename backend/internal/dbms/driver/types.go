@@ -4,8 +4,10 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 
 	"remoteinstaller.local/core/internal/dbms/netx"
 )
@@ -38,6 +40,35 @@ type EngineOptions struct {
 	KeepAliveSeconds  int                     `json:"keepAliveSeconds,omitempty"`
 	DatabaseWhitelist []string                `json:"databaseWhitelist,omitempty"`
 	DatabaseBlacklist []string                `json:"databaseBlacklist,omitempty"`
+}
+
+// ProxyConfig mirrors DbConnectionProxyConfig in packages/protocol/index.ts.
+// Passwords are NEVER serialized in this struct; they live exclusively in state.Store secret slots.
+type ProxyConfig struct {
+	Enabled     bool   `json:"enabled"`
+	Scheme      string `json:"scheme"` // http | https | socks5 | socks5h
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	Username    string `json:"username,omitempty"`
+	HasPassword bool   `json:"hasPassword,omitempty"`
+}
+
+// ConnectionMetaOptions represents the persisted JSON shape stored in db_connections.options_json
+// (combining DbEngineOptions with safe top-level connection metadata).
+type ConnectionMetaOptions struct {
+	EngineOptions
+	Proxy               *ProxyConfig `json:"proxy,omitempty"`
+	HideSystemDatabases bool         `json:"hideSystemDatabases,omitempty"`
+	CloudPreset         string       `json:"cloudPreset,omitempty"`
+}
+
+// ParseConnectionMetaOptions decodes options_json safely, extracting EngineOptions and safe metadata.
+func ParseConnectionMetaOptions(raw json.RawMessage) ConnectionMetaOptions {
+	var out ConnectionMetaOptions
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out)
+	}
+	return out
 }
 
 type MySQLOptions struct {
@@ -204,6 +235,9 @@ type ResolvedConfig struct {
 	AuthMode              string
 	TLSMode               string
 	Options               EngineOptions
+	Proxy                 *ProxyConfig
+	HideSystemDatabases   bool
+	CloudPreset           string
 	DataDir               string
 	Dialer                *netx.DialerHandle
 	TimeoutSeconds        int
@@ -371,44 +405,70 @@ type EventDef struct {
 }
 
 type SequenceDef struct {
-	Name        string `json:"name"`
-	DataType    string `json:"dataType,omitempty"`
-	StartWith   *int64 `json:"startWith,omitempty"`
-	IncrementBy *int64 `json:"incrementBy,omitempty"`
-	MinValue    *int64 `json:"minValue,omitempty"`
-	MaxValue    *int64 `json:"maxValue,omitempty"`
-	CacheSize   *int64 `json:"cacheSize,omitempty"`
-	Cycle       bool   `json:"cycle,omitempty"`
-	OwnedBy     string `json:"ownedBy,omitempty"`
-	RestartWith *int64 `json:"restartWith,omitempty"`
-	Comment     string `json:"comment,omitempty"`
+	Name         string `json:"name"`
+	DataType     string `json:"dataType,omitempty"`
+	StartWith    *int64 `json:"startWith,omitempty"`
+	IncrementBy  *int64 `json:"incrementBy,omitempty"`
+	MinValue     *int64 `json:"minValue,omitempty"`
+	MaxValue     *int64 `json:"maxValue,omitempty"`
+	CacheSize    *int64 `json:"cacheSize,omitempty"`
+	Cycle        bool   `json:"cycle,omitempty"`
+	OwnedBy      string `json:"ownedBy,omitempty"`
+	RestartWith  *int64 `json:"restartWith,omitempty"`
+	CurrentValue *int64 `json:"currentValue,omitempty"`
+	IsCalled     *bool  `json:"isCalled,omitempty"`
+	Comment      string `json:"comment,omitempty"`
+}
+
+type PartitionDef struct {
+	Name             string         `json:"name"`
+	Method           string         `json:"method,omitempty"`
+	Expression       string         `json:"expression,omitempty"`
+	Values           string         `json:"values,omitempty"`
+	Tablespace       string         `json:"tablespace,omitempty"`
+	Comment          string         `json:"comment,omitempty"`
+	Subpartitions    []PartitionDef `json:"subpartitions,omitempty"`
+	RowCountEstimate *int64         `json:"rowCountEstimate,omitempty"`
+	DataBytes        *int64         `json:"dataBytes,omitempty"`
 }
 
 type TableInspect struct {
-	Database         string               `json:"database,omitempty"`
-	Schema           string               `json:"schema,omitempty"`
-	Name             string               `json:"name"`
-	Kind             string               `json:"kind"`
-	StorageEngine    string               `json:"storageEngine,omitempty"`
-	Charset          string               `json:"charset,omitempty"`
-	Collation        string               `json:"collation,omitempty"`
-	Comment          string               `json:"comment,omitempty"`
-	RowCountEstimate *int64               `json:"rowCountEstimate,omitempty"`
-	DataBytes        *int64               `json:"dataBytes,omitempty"`
-	IndexBytes       *int64               `json:"indexBytes,omitempty"`
-	AutoIncrement    *int64               `json:"autoIncrement,omitempty"`
-	Columns          []ColumnDef          `json:"columns"`
-	PrimaryKey       []string             `json:"primaryKey"`
-	Indexes          []IndexDef           `json:"indexes"`
-	ForeignKeys      []ForeignKeyDef      `json:"foreignKeys"`
-	Checks           []CheckConstraintDef `json:"checks"`
-	Triggers         []TriggerDef         `json:"triggers"`
-	View             *ViewDef             `json:"view,omitempty"`
-	Routine          *RoutineDef          `json:"routine,omitempty"`
-	Event            *EventDef            `json:"event,omitempty"`
-	Sequence         *SequenceDef         `json:"sequence,omitempty"`
-	DDL              string               `json:"ddl,omitempty"`
-	Definition       string               `json:"definition,omitempty"`
+	Database               string               `json:"database,omitempty"`
+	Schema                 string               `json:"schema,omitempty"`
+	Name                   string               `json:"name"`
+	Kind                   string               `json:"kind"`
+	StorageEngine          string               `json:"storageEngine,omitempty"`
+	Charset                string               `json:"charset,omitempty"`
+	Collation              string               `json:"collation,omitempty"`
+	Comment                string               `json:"comment,omitempty"`
+	RowCountEstimate       *int64               `json:"rowCountEstimate,omitempty"`
+	DataBytes              *int64               `json:"dataBytes,omitempty"`
+	IndexBytes             *int64               `json:"indexBytes,omitempty"`
+	AutoIncrement          *int64               `json:"autoIncrement,omitempty"`
+	RowFormat              string               `json:"rowFormat,omitempty"`
+	Tablespace             string               `json:"tablespace,omitempty"`
+	Compression            string               `json:"compression,omitempty"`
+	Fillfactor             *int                 `json:"fillfactor,omitempty"`
+	Unlogged               bool                 `json:"unlogged,omitempty"`
+	WithoutRowID           bool                 `json:"withoutRowId,omitempty"`
+	Strict                 bool                 `json:"strict,omitempty"`
+	PartitionStrategy      string               `json:"partitionStrategy,omitempty"`
+	PartitionExpression    string               `json:"partitionExpression,omitempty"`
+	SubpartitionStrategy   string               `json:"subpartitionStrategy,omitempty"`
+	SubpartitionExpression string               `json:"subpartitionExpression,omitempty"`
+	Partitions             []PartitionDef       `json:"partitions,omitempty"`
+	Columns                []ColumnDef          `json:"columns"`
+	PrimaryKey             []string             `json:"primaryKey"`
+	Indexes                []IndexDef           `json:"indexes"`
+	ForeignKeys            []ForeignKeyDef      `json:"foreignKeys"`
+	Checks                 []CheckConstraintDef `json:"checks"`
+	Triggers               []TriggerDef         `json:"triggers"`
+	View                   *ViewDef             `json:"view,omitempty"`
+	Routine                *RoutineDef          `json:"routine,omitempty"`
+	Event                  *EventDef            `json:"event,omitempty"`
+	Sequence               *SequenceDef         `json:"sequence,omitempty"`
+	DDL                    string               `json:"ddl,omitempty"`
+	Definition             string               `json:"definition,omitempty"`
 }
 
 type DDLColumnChange struct {
@@ -421,32 +481,53 @@ type DDLColumnChange struct {
 }
 
 type DDLChangeSpec struct {
-	Action          string              `json:"action"`
-	Database        string              `json:"database,omitempty"`
-	Schema          string              `json:"schema,omitempty"`
-	ObjectKind      string              `json:"objectKind,omitempty"`
-	ObjectName      string              `json:"objectName,omitempty"`
-	NewName         string              `json:"newName,omitempty"`
-	Table           *TableInspect       `json:"table,omitempty"`
-	PreviousTable   *TableInspect       `json:"previousTable,omitempty"`
-	ColumnChanges   []DDLColumnChange   `json:"columnChanges,omitempty"`
-	Definition      string              `json:"definition,omitempty"`
-	Charset         string              `json:"charset,omitempty"`
-	Collation       string              `json:"collation,omitempty"`
-	Comment         string              `json:"comment,omitempty"`
-	StorageEngine   string              `json:"storageEngine,omitempty"`
-	AutoIncrement   *int64              `json:"autoIncrement,omitempty"`
-	Index           *IndexDef           `json:"index,omitempty"`
-	ForeignKey      *ForeignKeyDef      `json:"foreignKey,omitempty"`
-	CheckConstraint *CheckConstraintDef `json:"checkConstraint,omitempty"`
-	Trigger         *TriggerDef         `json:"trigger,omitempty"`
-	View            *ViewDef            `json:"view,omitempty"`
-	Routine         *RoutineDef         `json:"routine,omitempty"`
-	Event           *EventDef           `json:"event,omitempty"`
-	Sequence        *SequenceDef        `json:"sequence,omitempty"`
-	OrReplace       bool                `json:"orReplace,omitempty"`
-	IfNotExists     bool                `json:"ifNotExists,omitempty"`
-	SQL             string              `json:"sql,omitempty"`
+	Action                 string              `json:"action"`
+	Database               string              `json:"database,omitempty"`
+	Schema                 string              `json:"schema,omitempty"`
+	ObjectKind             string              `json:"objectKind,omitempty"`
+	ObjectName             string              `json:"objectName,omitempty"`
+	NewName                string              `json:"newName,omitempty"`
+	Table                  *TableInspect       `json:"table,omitempty"`
+	PreviousTable          *TableInspect       `json:"previousTable,omitempty"`
+	ColumnChanges          []DDLColumnChange   `json:"columnChanges,omitempty"`
+	Definition             string              `json:"definition,omitempty"`
+	Charset                string              `json:"charset,omitempty"`
+	Collation              string              `json:"collation,omitempty"`
+	Comment                string              `json:"comment,omitempty"`
+	StorageEngine          string              `json:"storageEngine,omitempty"`
+	AutoIncrement          *int64              `json:"autoIncrement,omitempty"`
+	RowFormat              string              `json:"rowFormat,omitempty"`
+	Tablespace             string              `json:"tablespace,omitempty"`
+	Compression            string              `json:"compression,omitempty"`
+	Fillfactor             *int                `json:"fillfactor,omitempty"`
+	Unlogged               *bool               `json:"unlogged,omitempty"`
+	WithoutRowID           *bool               `json:"withoutRowId,omitempty"`
+	Strict                 *bool               `json:"strict,omitempty"`
+	PartitionStrategy      string              `json:"partitionStrategy,omitempty"`
+	PartitionExpression    string              `json:"partitionExpression,omitempty"`
+	SubpartitionStrategy   string              `json:"subpartitionStrategy,omitempty"`
+	SubpartitionExpression string              `json:"subpartitionExpression,omitempty"`
+	Partitions             []PartitionDef      `json:"partitions,omitempty"`
+	Concurrently           bool                `json:"concurrently,omitempty"`
+	WithData               *bool               `json:"withData,omitempty"`
+	Enabled                *bool               `json:"enabled,omitempty"`
+	SequenceValue          *int64              `json:"sequenceValue,omitempty"`
+	SequenceIsCalled       *bool               `json:"sequenceIsCalled,omitempty"`
+	PackageSpec            string              `json:"packageSpec,omitempty"`
+	PackageBody            string              `json:"packageBody,omitempty"`
+	SynonymTarget          string              `json:"synonymTarget,omitempty"`
+	IsPublic               bool                `json:"isPublic,omitempty"`
+	Index                  *IndexDef           `json:"index,omitempty"`
+	ForeignKey             *ForeignKeyDef      `json:"foreignKey,omitempty"`
+	CheckConstraint        *CheckConstraintDef `json:"checkConstraint,omitempty"`
+	Trigger                *TriggerDef         `json:"trigger,omitempty"`
+	View                   *ViewDef            `json:"view,omitempty"`
+	Routine                *RoutineDef         `json:"routine,omitempty"`
+	Event                  *EventDef           `json:"event,omitempty"`
+	Sequence               *SequenceDef        `json:"sequence,omitempty"`
+	OrReplace              bool                `json:"orReplace,omitempty"`
+	IfNotExists            bool                `json:"ifNotExists,omitempty"`
+	SQL                    string              `json:"sql,omitempty"`
 }
 
 type DDLPreview struct {
@@ -536,18 +617,27 @@ type EditableTable struct {
 }
 
 type ExplainNode struct {
-	ID            string        `json:"id"`
-	Operation     string        `json:"operation"`
-	Relation      string        `json:"relation,omitempty"`
-	AccessType    string        `json:"accessType,omitempty"`
-	IndexName     string        `json:"indexName,omitempty"`
-	EstimatedRows *float64      `json:"estimatedRows,omitempty"`
-	ActualRows    *float64      `json:"actualRows,omitempty"`
-	Cost          *float64      `json:"cost,omitempty"`
-	ActualTimeMs  *float64      `json:"actualTimeMs,omitempty"`
-	FullTableScan bool          `json:"fullTableScan,omitempty"`
-	Extra         string        `json:"extra,omitempty"`
-	Children      []ExplainNode `json:"children,omitempty"`
+	ID                  string        `json:"id"`
+	Operation           string        `json:"operation"`
+	Relation            string        `json:"relation,omitempty"`
+	AccessType          string        `json:"accessType,omitempty"`
+	IndexName           string        `json:"indexName,omitempty"`
+	EstimatedRows       *float64      `json:"estimatedRows,omitempty"`
+	ActualRows          *float64      `json:"actualRows,omitempty"`
+	Cost                *float64      `json:"cost,omitempty"`
+	ActualTimeMs        *float64      `json:"actualTimeMs,omitempty"`
+	Loops               *float64      `json:"loops,omitempty"`
+	SharedHitBlocks     *int64        `json:"sharedHitBlocks,omitempty"`
+	SharedReadBlocks    *int64        `json:"sharedReadBlocks,omitempty"`
+	SharedDirtiedBlocks *int64        `json:"sharedDirtiedBlocks,omitempty"`
+	SharedWrittenBlocks *int64        `json:"sharedWrittenBlocks,omitempty"`
+	TempReadBlocks      *int64        `json:"tempReadBlocks,omitempty"`
+	TempWrittenBlocks   *int64        `json:"tempWrittenBlocks,omitempty"`
+	Filter              string        `json:"filter,omitempty"`
+	RowsRemovedByFilter *float64      `json:"rowsRemovedByFilter,omitempty"`
+	FullTableScan       bool          `json:"fullTableScan,omitempty"`
+	Extra               string        `json:"extra,omitempty"`
+	Children            []ExplainNode `json:"children,omitempty"`
 }
 
 type ExplainResult struct {
@@ -560,6 +650,31 @@ type ExplainResult struct {
 	Warnings  []string      `json:"warnings,omitempty"`
 }
 
+// QueryProfileStage mirrors DbQueryProfileStage in packages/protocol/index.ts.
+type QueryProfileStage struct {
+	Status             string   `json:"status"`
+	DurationSec        float64  `json:"durationSec"`
+	CPUUserSec         *float64 `json:"cpuUserSec,omitempty"`
+	CPUSystemSec       *float64 `json:"cpuSystemSec,omitempty"`
+	ContextVoluntary   *int64   `json:"contextVoluntary,omitempty"`
+	ContextInvoluntary *int64   `json:"contextInvoluntary,omitempty"`
+	BlockOpsIn         *int64   `json:"blockOpsIn,omitempty"`
+	BlockOpsOut        *int64   `json:"blockOpsOut,omitempty"`
+	SourceFunction     string   `json:"sourceFunction,omitempty"`
+}
+
+// QueryProfileResult mirrors DbQueryProfileResult in packages/protocol/index.ts.
+type QueryProfileResult struct {
+	Engine          string              `json:"engine"`
+	ElapsedMs       float64             `json:"elapsedMs"`
+	PlanningTimeMs  *float64            `json:"planningTimeMs,omitempty"`
+	ExecutionTimeMs *float64            `json:"executionTimeMs,omitempty"`
+	Stages          []QueryProfileStage `json:"stages"`
+	StatusDelta     map[string]float64  `json:"statusDelta"`
+	ExplainNodes    []ExplainNode       `json:"explainNodes,omitempty"`
+	RawText         string              `json:"rawText,omitempty"`
+}
+
 type DataFilter struct {
 	Column   string `json:"column"`
 	Operator string `json:"operator"`
@@ -568,22 +683,75 @@ type DataFilter struct {
 	Logic    string `json:"logic,omitempty"`
 }
 
+// DataFilterGroup mirrors recursive DbDataFilterGroup in packages/protocol/index.ts.
+type DataFilterGroup struct {
+	Logic      string           `json:"logic"`
+	Conditions []DataFilterNode `json:"conditions"`
+}
+
+// DataFilterNode represents a union element of DbDataFilter | DbDataFilterGroup.
+type DataFilterNode struct {
+	Filter *DataFilter
+	Group  *DataFilterGroup
+}
+
+func (n *DataFilterNode) UnmarshalJSON(data []byte) error {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return err
+	}
+	_, hasConds := probe["conditions"]
+	_, hasCol := probe["column"]
+	if hasConds && hasCol {
+		return errors.New("filter node cannot contain both conditions and column")
+	}
+	dec := json.NewDecoder(jsonBytesReader(data))
+	dec.DisallowUnknownFields()
+	if hasConds {
+		var g DataFilterGroup
+		if err := dec.Decode(&g); err != nil {
+			return err
+		}
+		n.Group = &g
+		n.Filter = nil
+		return nil
+	}
+	var f DataFilter
+	if err := dec.Decode(&f); err != nil {
+		return err
+	}
+	n.Filter = &f
+	n.Group = nil
+	return nil
+}
+
+func (n DataFilterNode) MarshalJSON() ([]byte, error) {
+	if n.Group != nil {
+		return json.Marshal(n.Group)
+	}
+	if n.Filter != nil {
+		return json.Marshal(n.Filter)
+	}
+	return []byte("null"), nil
+}
+
 type DataSort struct {
 	Column    string `json:"column"`
 	Direction string `json:"direction"`
 }
 
 type DataBrowseSpec struct {
-	Database   string       `json:"database,omitempty"`
-	Schema     string       `json:"schema,omitempty"`
-	Table      string       `json:"table"`
-	Columns    []string     `json:"columns,omitempty"`
-	Filters    []DataFilter `json:"filters,omitempty"`
-	WhereSQL   string       `json:"whereSql,omitempty"`
-	Sorts      []DataSort   `json:"sorts,omitempty"`
-	Limit      int          `json:"limit,omitempty"`
-	Offset     int          `json:"offset,omitempty"`
-	CountTotal bool         `json:"countTotal,omitempty"`
+	Database    string           `json:"database,omitempty"`
+	Schema      string           `json:"schema,omitempty"`
+	Table       string           `json:"table"`
+	Columns     []string         `json:"columns,omitempty"`
+	Filters     []DataFilter     `json:"filters,omitempty"`
+	FilterGroup *DataFilterGroup `json:"filterGroup,omitempty"`
+	WhereSQL    string           `json:"whereSql,omitempty"`
+	Sorts       []DataSort       `json:"sorts,omitempty"`
+	Limit       int              `json:"limit,omitempty"`
+	Offset      int              `json:"offset,omitempty"`
+	CountTotal  bool             `json:"countTotal,omitempty"`
 }
 
 type DataBrowseResult struct {
@@ -625,6 +793,7 @@ type DataChange struct {
 	Original   map[string]any    `json:"original,omitempty"`
 	Values     map[string]any    `json:"values,omitempty"`
 	BlobTokens map[string]string `json:"blobTokens,omitempty"`
+	HexUpdates map[string]string `json:"hexUpdates,omitempty"`
 }
 
 type DataApplySpec struct {
@@ -672,6 +841,18 @@ type RedisStreamEntry struct {
 	Fields map[string]string `json:"fields"`
 }
 
+type RedisBitSample struct {
+	Offset int64 `json:"offset"`
+	Bit    int   `json:"bit"`
+}
+
+type RedisGeoMember struct {
+	Member    string  `json:"member"`
+	Longitude float64 `json:"longitude"`
+	Latitude  float64 `json:"latitude"`
+	Geohash   string  `json:"geohash,omitempty"`
+}
+
 type RedisKeyValue struct {
 	Key             string             `json:"key"`
 	DB              int                `json:"db"`
@@ -689,6 +870,11 @@ type RedisKeyValue struct {
 	ZSetMembers     []RedisZSetMember  `json:"zsetMembers,omitempty"`
 	StreamEntries   []RedisStreamEntry `json:"streamEntries,omitempty"`
 	JSONValue       string             `json:"jsonValue,omitempty"`
+	BitCount        *int64             `json:"bitCount,omitempty"`
+	BitLength       *int64             `json:"bitLength,omitempty"`
+	BitSamples      []RedisBitSample   `json:"bitSamples,omitempty"`
+	HLLCount        *int64             `json:"hllCount,omitempty"`
+	GeoMembers      []RedisGeoMember   `json:"geoMembers,omitempty"`
 	Cursor          string             `json:"cursor,omitempty"`
 	HasMore         bool               `json:"hasMore,omitempty"`
 }
@@ -714,6 +900,12 @@ type RedisMutateSpec struct {
 	Direction  string            `json:"direction,omitempty"`
 	StreamID   string            `json:"streamId,omitempty"`
 	Fields     map[string]string `json:"fields,omitempty"`
+	BitOffset  *int64            `json:"bitOffset,omitempty"`
+	BitValue   *int              `json:"bitValue,omitempty"`
+	Members    []string          `json:"members,omitempty"`
+	Longitude  *float64          `json:"longitude,omitempty"`
+	Latitude   *float64          `json:"latitude,omitempty"`
+	JSONPath   string            `json:"jsonPath,omitempty"`
 	Confirmed  bool              `json:"confirmed,omitempty"`
 }
 
@@ -758,6 +950,88 @@ type RedisPubSubMessage struct {
 	Pattern        string `json:"pattern,omitempty"`
 	Payload        string `json:"payload"`
 	ReceivedAt     string `json:"receivedAt"`
+}
+
+type RedisMemoryAnalyzeSpec struct {
+	DB      *int   `json:"db,omitempty"`
+	Pattern string `json:"pattern,omitempty"`
+	MaxKeys int    `json:"maxKeys,omitempty"`
+	TopN    int    `json:"topN,omitempty"`
+}
+
+type RedisMemoryTypeStat struct {
+	Count int   `json:"count"`
+	Bytes int64 `json:"bytes"`
+}
+
+type RedisMemoryPrefixStat struct {
+	Prefix     string `json:"prefix"`
+	KeyCount   int    `json:"keyCount"`
+	TotalBytes int64  `json:"totalBytes"`
+}
+
+type RedisMemoryAnalyzeResult struct {
+	ScannedKeys int                            `json:"scannedKeys"`
+	TotalBytes  int64                          `json:"totalBytes"`
+	ByType      map[string]RedisMemoryTypeStat `json:"byType"`
+	ByPrefix    []RedisMemoryPrefixStat        `json:"byPrefix"`
+	TopKeys     []RedisKeySummary              `json:"topKeys"`
+	ElapsedMs   int64                          `json:"elapsedMs"`
+}
+
+type RedisSnapshotSpec struct {
+	DB              *int   `json:"db,omitempty"`
+	Action          string `json:"action"`
+	Pattern         string `json:"pattern,omitempty"`
+	OutputToken     string `json:"outputToken,omitempty"`
+	FileToken       string `json:"fileToken,omitempty"`
+	ReplaceExisting bool   `json:"replaceExisting,omitempty"`
+	Confirmed       bool   `json:"confirmed,omitempty"`
+}
+
+type RedisSnapshotResult struct {
+	Action         string `json:"action"`
+	Summary        string `json:"summary"`
+	KeyCount       *int   `json:"keyCount,omitempty"`
+	BytesProcessed *int64 `json:"bytesProcessed,omitempty"`
+	ElapsedMs      int64  `json:"elapsedMs"`
+}
+
+type RedisKeySyncOptions struct {
+	SourceDB        *int     `json:"sourceDb,omitempty"`
+	TargetDB        *int     `json:"targetDb,omitempty"`
+	Action          string   `json:"action"`
+	Pattern         string   `json:"pattern,omitempty"`
+	Keys            []string `json:"keys,omitempty"`
+	ReplaceExisting bool     `json:"replaceExisting,omitempty"`
+	PreserveTTL     bool     `json:"preserveTtl,omitempty"`
+	MaxKeys         int      `json:"maxKeys,omitempty"`
+	Confirmed       bool     `json:"confirmed,omitempty"`
+}
+
+type RedisKeyDiffItem struct {
+	Key        string `json:"key"`
+	Status     string `json:"status"`
+	SourceType string `json:"sourceType,omitempty"`
+	TargetType string `json:"targetType,omitempty"`
+	SourceTTL  *int64 `json:"sourceTtl,omitempty"`
+	TargetTTL  *int64 `json:"targetTtl,omitempty"`
+}
+
+type RedisKeySyncStats struct {
+	OnlySource int `json:"onlySource"`
+	OnlyTarget int `json:"onlyTarget"`
+	Different  int `json:"different"`
+	Same       int `json:"same"`
+}
+
+type RedisKeySyncResult struct {
+	Action      string             `json:"action"`
+	Items       []RedisKeyDiffItem `json:"items"`
+	Transferred *int               `json:"transferred,omitempty"`
+	Skipped     *int               `json:"skipped,omitempty"`
+	Stats       RedisKeySyncStats  `json:"stats"`
+	ElapsedMs   int64              `json:"elapsedMs"`
 }
 
 // MongoDB types mirroring packages/protocol/index.ts.
@@ -894,6 +1168,125 @@ type MongoGridFSDeleteSpec struct {
 	Confirmed bool   `json:"confirmed,omitempty"`
 }
 
+type MongoCreateCollectionSpec struct {
+	Database           string `json:"database"`
+	Name               string `json:"name"`
+	Kind               string `json:"kind,omitempty"`
+	CappedSizeBytes    *int64 `json:"cappedSizeBytes,omitempty"`
+	CappedMaxDocs      *int64 `json:"cappedMaxDocs,omitempty"`
+	TimeField          string `json:"timeField,omitempty"`
+	MetaField          string `json:"metaField,omitempty"`
+	Granularity        string `json:"granularity,omitempty"`
+	ExpireAfterSeconds *int64 `json:"expireAfterSeconds,omitempty"`
+	ViewOn             string `json:"viewOn,omitempty"`
+	PipelineJSON       string `json:"pipelineJson,omitempty"`
+	ValidatorJSON      string `json:"validatorJson,omitempty"`
+	ValidationLevel    string `json:"validationLevel,omitempty"`
+	ValidationAction   string `json:"validationAction,omitempty"`
+}
+
+type MongoCreateCollectionResult struct {
+	OK        bool   `json:"ok"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	ElapsedMs int64  `json:"elapsedMs"`
+}
+
+type MongoDiffOptions struct {
+	SourceDatabase    string `json:"sourceDatabase"`
+	SourceCollection  string `json:"sourceCollection"`
+	TargetDatabase    string `json:"targetDatabase"`
+	TargetCollection  string `json:"targetCollection"`
+	CompareIndexes    *bool  `json:"compareIndexes,omitempty"`
+	CompareValidation *bool  `json:"compareValidation,omitempty"`
+	CompareDocuments  *bool  `json:"compareDocuments,omitempty"`
+	MaxDocs           int    `json:"maxDocs,omitempty"`
+}
+
+type MongoDocDiffItem struct {
+	ID            string   `json:"id"`
+	Status        string   `json:"status"`
+	SourceJSON    string   `json:"sourceJson,omitempty"`
+	TargetJSON    string   `json:"targetJson,omitempty"`
+	ChangedFields []string `json:"changedFields,omitempty"`
+}
+
+type MongoValidationDiff struct {
+	Different bool                   `json:"different"`
+	Source    *MongoValidationResult `json:"source,omitempty"`
+	Target    *MongoValidationResult `json:"target,omitempty"`
+}
+
+type MongoDocDiffStats struct {
+	Inserted      int `json:"inserted"`
+	Updated       int `json:"updated"`
+	Deleted       int `json:"deleted"`
+	Identical     int `json:"identical"`
+	ScannedSource int `json:"scannedSource"`
+	ScannedTarget int `json:"scannedTarget"`
+}
+
+type MongoDiffResult struct {
+	IndexOnlyInSource []MongoIndexInfo     `json:"indexOnlyInSource"`
+	IndexOnlyInTarget []MongoIndexInfo     `json:"indexOnlyInTarget"`
+	ValidationDiff    *MongoValidationDiff `json:"validationDiff,omitempty"`
+	DocStats          MongoDocDiffStats    `json:"docStats"`
+	DocItems          []MongoDocDiffItem   `json:"docItems"`
+	ElapsedMs         int64                `json:"elapsedMs"`
+}
+
+type MongoTransferOptions struct {
+	SourceDatabase   string `json:"sourceDatabase"`
+	SourceCollection string `json:"sourceCollection"`
+	TargetDatabase   string `json:"targetDatabase"`
+	TargetCollection string `json:"targetCollection"`
+	Mode             string `json:"mode,omitempty"`
+	CopyIndexes      bool   `json:"copyIndexes,omitempty"`
+	CopyValidation   bool   `json:"copyValidation,omitempty"`
+	DropTarget       bool   `json:"dropTarget,omitempty"`
+	FilterJSON       string `json:"filterJson,omitempty"`
+	Confirmed        bool   `json:"confirmed,omitempty"`
+}
+
+type MongoTransferResult struct {
+	CopiedDocs       int64 `json:"copiedDocs"`
+	CopiedIndexes    int   `json:"copiedIndexes"`
+	ValidationCopied bool  `json:"validationCopied"`
+	ElapsedMs        int64 `json:"elapsedMs"`
+}
+
+type MongoBackupSpec struct {
+	Database          string   `json:"database"`
+	Collections       []string `json:"collections,omitempty"`
+	OutputToken       string   `json:"outputToken"`
+	IncludeIndexes    *bool    `json:"includeIndexes,omitempty"`
+	IncludeValidation *bool    `json:"includeValidation,omitempty"`
+	Compress          bool     `json:"compress,omitempty"`
+}
+
+type MongoBackupResult struct {
+	Collections  int   `json:"collections"`
+	Documents    int64 `json:"documents"`
+	BytesWritten int64 `json:"bytesWritten"`
+	ElapsedMs    int64 `json:"elapsedMs"`
+}
+
+type MongoRestoreSpec struct {
+	Database          string `json:"database"`
+	FileToken         string `json:"fileToken"`
+	DropExisting      bool   `json:"dropExisting,omitempty"`
+	RestoreIndexes    *bool  `json:"restoreIndexes,omitempty"`
+	RestoreValidation *bool  `json:"restoreValidation,omitempty"`
+	Confirmed         bool   `json:"confirmed,omitempty"`
+}
+
+type MongoRestoreResult struct {
+	Collections int   `json:"collections"`
+	Documents   int64 `json:"documents"`
+	Indexes     int   `json:"indexes"`
+	ElapsedMs   int64 `json:"elapsedMs"`
+}
+
 // CellRegistrar registers an oversized or binary cell payload in the session's CellStore
 // and returns its opaque cellId.
 type CellRegistrar func(data []byte, binary bool, mimeHint string) string
@@ -905,6 +1298,23 @@ type RowStream interface {
 	ScanRow(reg CellRegistrar) ([]any, error)
 	Err() error
 	Close() error
+}
+
+// MultiResultStream is optionally implemented by RowStream implementations backed by *sql.Rows
+// so stored procedures / multi-result-set statements can advance across all result sets.
+type MultiResultStream interface {
+	NextResultSet() bool
+}
+
+// RawRowScanner is optionally implemented by RowStream implementations to scan complete,
+// untruncated cell values (preserving full strings >16 KiB and raw []byte BLOBs) for
+// lossless export, transfer, data synchronization, and logical SQL dumps.
+type RawRowScanner interface {
+	ScanRowRaw() ([]any, error)
+}
+
+func jsonBytesReader(b []byte) *bytes.Reader {
+	return bytes.NewReader(b)
 }
 
 // ParseEngineOptions decodes options_json safely.

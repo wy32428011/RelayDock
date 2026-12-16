@@ -22,22 +22,26 @@ type TransportConfig struct {
 	Timeout           time.Duration
 	KeepAlive         time.Duration
 	UseGlobalProxy    bool
+	Proxy             *ProxyConfig
 	RelayHost         *state.Host
 	StandaloneSSH     *remote.StandaloneSSHConfig
 	TLS               TLSOptions
 	HTTPTunnelURL     string
 	AllowInsecureHTTP bool
+	HTTPTunnel        HTTPTunnelConfig
 }
 
-// DialerHandle holds the resolved dial function, optional TLS config, and tunnel release callback.
+// DialerHandle holds the resolved dial function, optional TLS config, optional HTTP tunnel client,
+// and tunnel release callback.
 type DialerHandle struct {
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	TLSConfig   *tls.Config
+	HTTPTunnel  *HTTPTunnelClient
 	Close       func()
 }
 
-// DialerFactory unites direct, global proxy, RelayDock host SSH tunnel, standalone SSH tunnel,
-// HTTP tunnel validation, and TLS/mTLS configuration.
+// DialerFactory unites direct, per-connection/global proxy, RelayDock host SSH tunnel,
+// standalone SSH tunnel, Navicat-compatible HTTP tunnel, and TLS/mTLS configuration.
 type DialerFactory struct {
 	proxy   ProxyResolver
 	tunnels *TunnelManager
@@ -101,6 +105,12 @@ func (f *DialerFactory) Build(ctx context.Context, cfg TransportConfig) (*Dialer
 		mode = "direct"
 	}
 
+	if cfg.Proxy != nil && cfg.Proxy.Enabled {
+		if _, err := ValidateProxyConfig(cfg.Proxy); err != nil {
+			return nil, err
+		}
+	}
+
 	tlsCfg, err := BuildTLSConfig(cfg.TLS, cfg.TargetHost)
 	if err != nil {
 		return nil, err
@@ -115,11 +125,17 @@ func (f *DialerFactory) Build(ctx context.Context, cfg TransportConfig) (*Dialer
 		keepAlive = 30 * time.Second
 	}
 
+	var connProxyCopy *ProxyConfig
+	if cfg.Proxy != nil && cfg.Proxy.Enabled {
+		cp := *cfg.Proxy
+		connProxyCopy = &cp
+	}
+
 	switch mode {
 	case "direct":
 		return &DialerHandle{
 			DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-				return DialDirect(dialCtx, timeout, keepAlive, cfg.UseGlobalProxy, f.proxy, network, addr)
+				return DialWithProxy(dialCtx, timeout, keepAlive, connProxyCopy, cfg.UseGlobalProxy, f.proxy, network, addr)
 			},
 			TLSConfig: tlsCfg,
 			Close:     func() {},
@@ -161,10 +177,26 @@ func (f *DialerFactory) Build(ctx context.Context, cfg TransportConfig) (*Dialer
 		}, nil
 
 	case "http_tunnel":
-		if _, err := ValidateHTTPTunnel(cfg.HTTPTunnelURL, cfg.AllowInsecureHTTP); err != nil {
+		hcfg := cfg.HTTPTunnel
+		if strings.TrimSpace(hcfg.URL) == "" {
+			hcfg.URL = cfg.HTTPTunnelURL
+		}
+		if !hcfg.AllowInsecureHTTP && cfg.AllowInsecureHTTP {
+			hcfg.AllowInsecureHTTP = true
+		}
+		dialViaSelectedProxy := func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			return DialWithProxy(dialCtx, timeout, keepAlive, connProxyCopy, cfg.UseGlobalProxy, f.proxy, network, addr)
+		}
+		client, err := NewHTTPTunnelClient(hcfg, dialViaSelectedProxy, tlsCfg, timeout)
+		if err != nil {
 			return nil, err
 		}
-		return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "HTTP 隧道已通过安全配置校验，当前版本暂未启用无状态 HTTP 隧道数据平面，请改用直连或 SSH 隧道")
+		return &DialerHandle{
+			DialContext: client.DialContext,
+			TLSConfig:   tlsCfg,
+			HTTPTunnel:  client,
+			Close:       client.Close,
+		}, nil
 
 	default:
 		return nil, rpc.Error("BAD_PARAMS", "不支持的网络传输模式")

@@ -54,6 +54,10 @@ func BuildPlan(engine string, spec ChangeSpec, secretPassword string) (CompiledA
 		return CompiledAdminPlan{}, rpc.Error("BAD_PARAMS", "主体名称包含非法控制字符")
 	}
 
+	if spec.Action == "clone_user" {
+		return BuildCloneUserPlan(eng, spec, nil, secretPassword)
+	}
+
 	switch driver.BaseSQLFamily(eng) {
 	case "mysql", "mariadb":
 		return buildMySQLPlan(eng, spec, secretPassword)
@@ -97,6 +101,32 @@ func sanitizePrivileges(privs []string) ([]string, error) {
 		out = append(out, clean)
 	}
 	return out, nil
+}
+
+func formatPrivilegesForScope(d driver.Dialect, privs []string, scope string, columns []string) (string, error) {
+	if !strings.EqualFold(strings.TrimSpace(scope), "column") || len(columns) == 0 {
+		return strings.Join(privs, ", "), nil
+	}
+	quotedCols := make([]string, 0, len(columns))
+	for _, col := range columns {
+		c := strings.TrimSpace(col)
+		if c == "" {
+			continue
+		}
+		if strings.ContainsAny(c, "\r\n\x00;") {
+			return "", rpc.Error("BAD_PARAMS", fmt.Sprintf("无效的列名：%s", col))
+		}
+		quotedCols = append(quotedCols, d.QuoteIdent(c))
+	}
+	if len(quotedCols) == 0 {
+		return strings.Join(privs, ", "), nil
+	}
+	colList := strings.Join(quotedCols, ", ")
+	parts := make([]string, len(privs))
+	for i, p := range privs {
+		parts[i] = fmt.Sprintf("%s (%s)", p, colList)
+	}
+	return strings.Join(parts, ", "), nil
 }
 
 func buildMySQLPlan(engine string, spec ChangeSpec, pw string) (CompiledAdminPlan, error) {
@@ -256,9 +286,13 @@ func buildMySQLPlan(engine string, spec ChangeSpec, pw string) (CompiledAdminPla
 		if err != nil {
 			return CompiledAdminPlan{}, err
 		}
+		privClause, err := formatPrivilegesForScope(d, privs, spec.Scope, spec.Columns)
+		if err != nil {
+			return CompiledAdminPlan{}, err
+		}
 		target := mysqlGrantTarget(d, spec)
 		if spec.Action == "grant" {
-			stmt := fmt.Sprintf("GRANT %s ON %s TO %s", strings.Join(privs, ", "), target, userRef)
+			stmt := fmt.Sprintf("GRANT %s ON %s TO %s", privClause, target, userRef)
 			if spec.WithGrantOption {
 				stmt += " WITH GRANT OPTION"
 				plan.Warnings = append(plan.Warnings, "WITH GRANT OPTION 允许目标账号将权限继续转授给其他用户")
@@ -269,7 +303,7 @@ func buildMySQLPlan(engine string, spec ChangeSpec, pw string) (CompiledAdminPla
 			addPair(stmt, stmt)
 		} else {
 			plan.Destructive = true
-			stmt := fmt.Sprintf("REVOKE %s ON %s FROM %s", strings.Join(privs, ", "), target, userRef)
+			stmt := fmt.Sprintf("REVOKE %s ON %s FROM %s", privClause, target, userRef)
 			addPair(stmt, stmt)
 		}
 
@@ -479,8 +513,12 @@ func buildPostgresPlan(spec ChangeSpec, pw string) (CompiledAdminPlan, error) {
 		if err != nil {
 			return CompiledAdminPlan{}, err
 		}
+		privClause, err := formatPrivilegesForScope(d, privs, spec.Scope, spec.Columns)
+		if err != nil {
+			return CompiledAdminPlan{}, err
+		}
 		target := pgGrantTarget(d, spec)
-		stmt := fmt.Sprintf("%s %s ON %s %s %s", verb, strings.Join(privs, ", "), target, prep, ident)
+		stmt := fmt.Sprintf("%s %s ON %s %s %s", verb, privClause, target, prep, ident)
 		if spec.Action == "grant" && spec.WithGrantOption {
 			stmt += " WITH GRANT OPTION"
 		}
@@ -503,6 +541,9 @@ func pgGrantTarget(d driver.Dialect, spec ChangeSpec) string {
 		}
 		return "SCHEMA " + d.QuoteIdent(sch)
 	case "table", "column":
+		if strings.EqualFold(spec.ObjectKind, "sequence") && strings.TrimSpace(spec.ObjectName) != "" {
+			return "SEQUENCE " + d.QuoteTable("", spec.Schema, spec.ObjectName)
+		}
 		if strings.TrimSpace(spec.ObjectName) == "" || spec.ObjectName == "*" {
 			sch := strings.TrimSpace(spec.Schema)
 			if sch == "" {
@@ -512,7 +553,11 @@ func pgGrantTarget(d driver.Dialect, spec ChangeSpec) string {
 		}
 		return "TABLE " + d.QuoteTable("", spec.Schema, spec.ObjectName)
 	case "routine":
-		return "FUNCTION " + d.QuoteTable("", spec.Schema, spec.ObjectName)
+		kw := "FUNCTION "
+		if strings.EqualFold(spec.ObjectKind, "procedure") {
+			kw = "PROCEDURE "
+		}
+		return kw + d.QuoteTable("", spec.Schema, spec.ObjectName)
 	default:
 		if strings.TrimSpace(spec.Database) != "" {
 			return "DATABASE " + d.QuoteIdent(spec.Database)
@@ -589,13 +634,20 @@ func buildMSSQLPlan(spec ChangeSpec, pw string) (CompiledAdminPlan, error) {
 		if err != nil {
 			return CompiledAdminPlan{}, err
 		}
+		privClause, err := formatPrivilegesForScope(d, privs, spec.Scope, spec.Columns)
+		if err != nil {
+			return CompiledAdminPlan{}, err
+		}
 		target := ""
 		if strings.TrimSpace(spec.ObjectName) != "" {
 			target = " ON " + d.QuoteTable(spec.Database, spec.Schema, spec.ObjectName)
 		} else if strings.TrimSpace(spec.Schema) != "" {
 			target = " ON SCHEMA::" + d.QuoteIdent(spec.Schema)
 		}
-		stmt := fmt.Sprintf("%s %s%s %s %s", verb, strings.Join(privs, ", "), target, prep, ident)
+		stmt := fmt.Sprintf("%s %s%s %s %s", verb, privClause, target, prep, ident)
+		if spec.Action == "grant" && spec.WithGrantOption {
+			stmt += " WITH GRANT OPTION"
+		}
 		addPair(stmt, stmt)
 	default:
 		return CompiledAdminPlan{}, rpc.Error("BAD_PARAMS", fmt.Sprintf("SQL Server 不支持权限变更操作：%s", spec.Action))
@@ -669,11 +721,22 @@ func buildOraclePlan(spec ChangeSpec, pw string) (CompiledAdminPlan, error) {
 		if err != nil {
 			return CompiledAdminPlan{}, err
 		}
+		privClause, err := formatPrivilegesForScope(d, privs, spec.Scope, spec.Columns)
+		if err != nil {
+			return CompiledAdminPlan{}, err
+		}
 		target := ""
 		if strings.TrimSpace(spec.ObjectName) != "" {
 			target = " ON " + d.QuoteTable("", spec.Schema, spec.ObjectName)
 		}
-		stmt := fmt.Sprintf("%s %s%s %s %s", verb, strings.Join(privs, ", "), target, prep, ident)
+		stmt := fmt.Sprintf("%s %s%s %s %s", verb, privClause, target, prep, ident)
+		if spec.Action == "grant" && spec.WithGrantOption {
+			if target == "" {
+				stmt += " WITH ADMIN OPTION"
+			} else {
+				stmt += " WITH GRANT OPTION"
+			}
+		}
 		addPair(stmt, stmt)
 	default:
 		return CompiledAdminPlan{}, rpc.Error("BAD_PARAMS", fmt.Sprintf("Oracle 不支持权限变更操作：%s", spec.Action))

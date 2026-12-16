@@ -1,19 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
-  ArrowLeft, CheckCircle2, Database, FileKey, Fingerprint, Globe, Link2, Lock,
-  Server, ShieldAlert, ShieldCheck, Sparkles, Upload,
+  ArrowLeft, CheckCircle2, Cloud, Database, FileKey, Filter, Fingerprint, Globe, Link2, Lock,
+  Network, Server, ShieldAlert, ShieldCheck, Sparkles, Upload,
 } from 'lucide-react';
+import { dbConnectionProxySchemes, dbHttpTunnelScriptTypes } from '@relaydock/protocol';
 import type {
   Bridge,
+  DbCloudPreset,
   DbConnection,
   DbConnectionDraft,
   DbConnectionProbeResult,
+  DbConnectionProxyScheme,
   DbDriverCategory,
   DbDriverDescriptor,
   DbEngine,
   DbEnvTag,
   DbGroup,
+  DbHttpTunnelScriptType,
   DbTlsMode,
   DbTransportMode,
   Host,
@@ -27,13 +31,31 @@ import {
   DB_DRIVER_CATEGORY_ORDER,
   DB_DRIVER_SUPPORT_LEVEL_LABELS,
   DB_ENV_META,
+  DEFAULT_CLOUD_PRESETS,
   DEFAULT_DRIVER_CATALOG,
+  formatDbFilterList,
   getEngineMeta,
+  parseDbFilterList,
+  validateProxyHost,
 } from './utils';
 
 type ConfigTab = 'general' | 'ssh' | 'ssl' | 'http' | 'safety';
 
 const COLOR_PRESETS = ['#2f9e6f', '#3b82f6', '#8b5cf6', '#d97706', '#dc2626', '#0ea5e9', '#64748b'];
+
+const HTTP_TUNNEL_SCRIPT_LABELS: Record<DbHttpTunnelScriptType, string> = {
+  php: 'PHP (ntunnel_mysql.php / ntunnel_pgsql.php)',
+  asp: 'ASP (ntunnel.asp)',
+  jsp: 'JSP (ntunnel.jsp)',
+  generic: '通用 HTTP 网关 (generic)',
+};
+
+const PROXY_SCHEME_LABELS: Record<DbConnectionProxyScheme, string> = {
+  http: 'HTTP 代理 (http)',
+  https: 'HTTPS 代理 (https)',
+  socks5: 'SOCKS5 代理 (socks5)',
+  socks5h: 'SOCKS5H 远端解析 (socks5h)',
+};
 
 function formatOceanBasePreview(username?: string, tenant?: string, cluster?: string): string {
   const u = (username ?? '').trim() || 'root';
@@ -80,8 +102,18 @@ function buildInitialDraft(
     },
     tlsMode: initialDraft?.tlsMode ?? 'disabled',
     tls: initialDraft?.tls ?? { mode: initialDraft?.tlsMode ?? 'disabled', minVersion: '1.2' },
-    httpTunnel: initialDraft?.httpTunnel ?? { url: '', authMode: 'none', allowInsecureHttp: false },
+    httpTunnel: initialDraft?.httpTunnel ?? {
+      url: '',
+      authMode: 'none',
+      allowInsecureHttp: false,
+      scriptType: 'php',
+      encoding: 'UTF-8',
+      useBase64: false,
+    },
+    proxy: initialDraft?.proxy,
     options: initialDraft?.options,
+    hideSystemDatabases: initialDraft?.hideSystemDatabases,
+    cloudPreset: initialDraft?.cloudPreset,
     groupId: initialDraft?.groupId,
     sourceHostId: initialDraft?.sourceHostId,
     sourceAppId: initialDraft?.sourceAppId,
@@ -112,6 +144,8 @@ export function ConnectionModal({
   const [tab, setTab] = useState<ConfigTab>('general');
   const [draft, setDraft] = useState<DbConnectionDraft>(() => buildInitialDraft(existing, initialDraft, hosts));
   const [driverCatalog, setDriverCatalog] = useState<readonly DbDriverDescriptor[]>(DEFAULT_DRIVER_CATALOG);
+  const [cloudPresets, setCloudPresets] = useState<readonly DbCloudPreset[]>(DEFAULT_CLOUD_PRESETS);
+  const [presetProvider, setPresetProvider] = useState<string>('all');
   const [selectedCategory, setSelectedCategory] = useState<DbDriverCategory>(() => getEngineMeta(existing?.engine ?? initialDraft?.engine ?? 'mysql').category);
   const [uriInput, setUriInput] = useState('');
   const [uriMessage, setUriMessage] = useState('');
@@ -120,6 +154,15 @@ export function ConnectionModal({
   const [caName, setCaName] = useState(existing?.tls?.caName ?? '');
   const [certName, setCertName] = useState(existing?.tls?.certName ?? '');
   const [tlsKeyName, setTlsKeyName] = useState(existing?.tls?.keyName ?? '');
+  // Proxy password is kept strictly outside draft/connection and sent only as top-level RPC parameter.
+  const [proxyPassword, setProxyPassword] = useState('');
+  const [clearProxyPassword, setClearProxyPassword] = useState(false);
+  const [whitelistText, setWhitelistText] = useState(() =>
+    formatDbFilterList(existing?.options?.databaseWhitelist ?? initialDraft?.options?.databaseWhitelist),
+  );
+  const [blacklistText, setBlacklistText] = useState(() =>
+    formatDbFilterList(existing?.options?.databaseBlacklist ?? initialDraft?.options?.databaseBlacklist),
+  );
   const [probe, setProbe] = useState<DbConnectionProbeResult>();
   const [trustedSsh, setTrustedSsh] = useState(false);
   const [pending, setPending] = useState<'uri' | 'pick' | 'probe' | 'save'>();
@@ -139,6 +182,38 @@ export function ConnectionModal({
       });
     return () => { live = false; };
   }, [api]);
+
+  useEffect(() => {
+    if (existing) return;
+    let live = true;
+    api.call('db.connection.presets', {})
+      .then((res) => {
+        if (live && res && Array.isArray(res.presets) && res.presets.length > 0) {
+          setCloudPresets(res.presets);
+        }
+      })
+      .catch(() => {
+        // Fallback silently to DEFAULT_CLOUD_PRESETS when mock does not implement db.connection.presets.
+      });
+    return () => { live = false; };
+  }, [api, existing]);
+
+  const presetProviders = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const preset of cloudPresets) {
+      if (preset.provider && !seen.has(preset.provider)) {
+        seen.add(preset.provider);
+        list.push(preset.provider);
+      }
+    }
+    return list;
+  }, [cloudPresets]);
+
+  const visiblePresets = useMemo(
+    () => (presetProvider === 'all' ? cloudPresets : cloudPresets.filter((p) => p.provider === presetProvider)),
+    [cloudPresets, presetProvider],
+  );
 
   const driversByCategory = useMemo(() => {
     const map = new Map<DbDriverCategory, DbDriverDescriptor[]>();
@@ -167,6 +242,7 @@ export function ConnectionModal({
     draft.sshTunnel?.secret,
     draft.tls?.keyPassphrase,
     draft.httpTunnel?.secret,
+    proxyPassword,
     uriInput,
   ];
 
@@ -179,6 +255,29 @@ export function ConnectionModal({
     setProbe(undefined);
     setTrustedSsh(false);
     setError('');
+  }
+
+  function applyCloudPreset(preset: DbCloudPreset) {
+    const nextMeta = getEngineMeta(preset.engine);
+    setSelectedCategory(nextMeta.category);
+    const mergedOptions = {
+      ...(draft.options ?? {}),
+      ...(preset.options ?? {}),
+    };
+    updateDraft({
+      engine: preset.engine,
+      name: draft.name.trim() ? draft.name : preset.label,
+      port: nextMeta.hasFile ? undefined : preset.defaultPort,
+      tlsMode: preset.tlsMode,
+      tls: {
+        ...(draft.tls ?? { mode: preset.tlsMode, minVersion: '1.2' }),
+        mode: preset.tlsMode,
+      },
+      username: preset.defaultUsername ?? nextMeta.defaultUser,
+      authMode: nextMeta.hasFile ? 'none' : 'password',
+      options: mergedOptions,
+      cloudPreset: preset.id,
+    });
   }
 
   function handleEngineChange(nextEngine: DbEngine) {
@@ -332,7 +431,20 @@ export function ConnectionModal({
     if (draft.transportMode === 'http_tunnel' && !draft.httpTunnel?.url.trim()) {
       return '请填写 HTTP 隧道地址。';
     }
+    if (draft.proxy?.enabled) {
+      const hostIssue = validateProxyHost(draft.proxy.host ?? '');
+      if (hostIssue) return hostIssue;
+      if (!draft.proxy.port || !Number.isInteger(draft.proxy.port) || draft.proxy.port < 1 || draft.proxy.port > 65535) {
+        return '请输入有效的代理端口号（1–65535）。';
+      }
+    }
     return undefined;
+  }
+
+  function buildProxySecretParams(): { proxyPassword?: string; clearProxyPassword?: boolean } {
+    if (clearProxyPassword) return { clearProxyPassword: true };
+    if (proxyPassword.length > 0) return { proxyPassword };
+    return {};
   }
 
   async function runProbe(trustReply?: Extract<DbConnectionProbeResult, { state: 'trust_ssh' }>) {
@@ -349,6 +461,7 @@ export function ConnectionModal({
       const cleaned = cleanConnectionDraftForRpc(draft);
       const result = await api.call('db.connection.probe', {
         connection: cleaned,
+        ...buildProxySecretParams(),
         ...(trustReply ? {
           acceptSshFingerprint: trustReply.sshFingerprint,
           replaceSshFingerprint: trustReply.changed,
@@ -375,6 +488,7 @@ export function ConnectionModal({
     setError('');
     try {
       const cleaned = cleanConnectionDraftForRpc(draft);
+      const proxySecretParams = buildProxySecretParams();
       if (probe?.state === 'ready') {
         const { fileToken: _ignoredFileToken, sshTunnel, tls, ...rest } = cleaned;
         const overlay: DbConnectionDraft = {
@@ -382,10 +496,17 @@ export function ConnectionModal({
           ...(sshTunnel ? { sshTunnel: (({ keyToken: _ignoredSshKey, ...s }) => s)(sshTunnel) } : {}),
           ...(tls ? { tls: (({ caToken: _c1, certToken: _c2, keyToken: _c3, ...t }) => t)(tls) } : {}),
         };
-        const saved = await api.call('db.connection.save', { probeId: probe.probeId, connection: overlay });
+        const saved = await api.call('db.connection.save', {
+          probeId: probe.probeId,
+          connection: overlay,
+          ...proxySecretParams,
+        });
         onSaved(saved);
       } else {
-        const saved = await api.call('db.connection.save', { connection: cleaned });
+        const saved = await api.call('db.connection.save', {
+          connection: cleaned,
+          ...proxySecretParams,
+        });
         onSaved(saved);
       }
     } catch (cause) {
@@ -400,7 +521,7 @@ export function ConnectionModal({
   return (
     <Modal
       title={existing ? `编辑数据库连接 · ${existing.name}` : '新建数据库连接'}
-      description="支持复用 RelayDock 主机 SSH 隧道、独立跳板机（强制指纹核对）、SSL/TLS 与环境只读安全护栏。"
+      description="支持云厂商快捷预设、复用 RelayDock 主机 SSH 隧道、独立跳板机（强制指纹核对）、单连接代理、SSL/TLS 与环境只读安全护栏。"
       onDismiss={onCancel}
       busy={Boolean(pending)}
       className="db-connection-modal"
@@ -464,7 +585,7 @@ export function ConnectionModal({
                 ['ssh', 'SSH 隧道'],
                 ['ssl', 'SSL / TLS'],
                 ['http', 'HTTP 隧道'],
-                ['safety', '安全与高级'],
+                ['safety', '高级与代理'],
               ] as const).map(([id, label]) => (
                 <button
                   key={id}
@@ -482,6 +603,87 @@ export function ConnectionModal({
             <form id="db-conn-form" className="rd-form" onSubmit={(e) => void handleSave(e)}>
               {tab === 'general' && (
                 <>
+                  {!existing && cloudPresets.length > 0 && (
+                    <div className="db-cloud-preset-bar" aria-label="云厂商快捷预设">
+                      <div className="db-cloud-preset-head">
+                        <span className="db-cloud-preset-title">
+                          <Cloud size={14} aria-hidden="true" />
+                          <strong>云厂商快捷预设</strong>
+                          {draft.cloudPreset && (
+                            <Badge tone="info">
+                              已套用：{cloudPresets.find((p) => p.id === draft.cloudPreset)?.label ?? draft.cloudPreset}
+                            </Badge>
+                          )}
+                        </span>
+                        <select
+                          className="db-tb-select"
+                          aria-label="云厂商快捷预设下拉"
+                          value={draft.cloudPreset ?? ''}
+                          disabled={Boolean(pending)}
+                          onChange={(e) => {
+                            const presetId = e.currentTarget.value;
+                            if (!presetId) {
+                              updateDraft({ cloudPreset: undefined });
+                              return;
+                            }
+                            const found = cloudPresets.find((p) => p.id === presetId);
+                            if (found) applyCloudPreset(found);
+                          }}
+                        >
+                          <option value="">选择云数据库模板一键套用…</option>
+                          {presetProviders.map((prov) => (
+                            <optgroup key={prov} label={prov}>
+                              {cloudPresets.filter((p) => p.provider === prov).map((preset) => (
+                                <option key={preset.id} value={preset.id}>
+                                  {preset.label} (:{preset.defaultPort} · TLS {preset.tlsMode})
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="db-cloud-preset-providers">
+                        <button
+                          type="button"
+                          className={`db-engine-cat-tab${presetProvider === 'all' ? ' is-active' : ''}`}
+                          onClick={() => setPresetProvider('all')}
+                        >
+                          全部云厂商
+                        </button>
+                        {presetProviders.map((prov) => (
+                          <button
+                            key={prov}
+                            type="button"
+                            className={`db-engine-cat-tab${presetProvider === prov ? ' is-active' : ''}`}
+                            onClick={() => setPresetProvider(prov)}
+                          >
+                            {prov}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="db-cloud-preset-grid">
+                        {visiblePresets.map((preset) => {
+                          const isSelected = draft.cloudPreset === preset.id;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              className={`db-cloud-preset-card${isSelected ? ' is-active' : ''}`}
+                              disabled={Boolean(pending)}
+                              title={preset.description}
+                              onClick={() => applyCloudPreset(preset)}
+                            >
+                              <span className="db-cloud-preset-card-name">{preset.label}</span>
+                              <small>
+                                {getEngineMeta(preset.engine).shortLabel} · :{preset.defaultPort} · TLS {preset.tlsMode}
+                              </small>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   {!existing && (
                     <div className="db-engine-wizard" aria-label="数据库引擎分类向导">
                       <div className="db-engine-cat-tabs" role="tablist" aria-label="引擎大类">
@@ -1681,10 +1883,10 @@ export function ConnectionModal({
                   )}
 
                   {draft.transportMode === 'direct' && (
-                    <Notice tone="info">将直接从本机工作站访问目标数据库地址与端口（如配置了全局代理可在「安全与高级」中启用）。</Notice>
+                    <Notice tone="info">将直接从本机工作站访问目标数据库地址与端口；如需通过 HTTP / HTTPS / SOCKS5 代理中转，请在「高级与代理」页签独立配置单连接代理。</Notice>
                   )}
                   {draft.transportMode === 'http_tunnel' && (
-                    <Notice tone="info">请切换到「HTTP 隧道」标签页填写 HTTPS 隧道网关与认证信息。</Notice>
+                    <Notice tone="info">请切换到「HTTP 隧道」标签页填写 HTTPS 隧道网关、脚本类型与认证信息。</Notice>
                   )}
                 </div>
               )}
@@ -1766,13 +1968,14 @@ export function ConnectionModal({
               {tab === 'http' && (
                 <div className="db-subform">
                   <Notice tone="info">
-                    <Globe size={15} aria-hidden="true" /> 默认要求 <code>https://</code> 协议且禁止在 URL 中嵌入密码；仅当「网络连接方式」选为 HTTP 隧道时生效。
+                    <Globe size={15} aria-hidden="true" /> 默认要求 <code>https://</code> 协议且禁止在 URL 中嵌入密码；兼容 Navicat ntunnel 协议，仅当「网络连接方式」选为 HTTP 隧道时生效。
                   </Notice>
                   <label>
                     HTTP 隧道 URL
                     <input
+                      aria-label="HTTP 隧道 URL"
                       value={draft.httpTunnel?.url ?? ''}
-                      placeholder="https://db-gateway.example.com/tunnel"
+                      placeholder="https://db-gateway.example.com/ntunnel_mysql.php"
                       disabled={Boolean(pending)}
                       onChange={(e) => updateDraft({
                         transportMode: e.currentTarget.value.trim() ? 'http_tunnel' : draft.transportMode,
@@ -1782,8 +1985,39 @@ export function ConnectionModal({
                   </label>
                   <div className="rd-fields">
                     <label>
+                      隧道脚本类型 (scriptType)
+                      <select
+                        aria-label="HTTP 隧道脚本类型"
+                        value={draft.httpTunnel?.scriptType ?? 'php'}
+                        disabled={Boolean(pending)}
+                        onChange={(e) => updateDraft({
+                          httpTunnel: {
+                            ...(draft.httpTunnel ?? { url: '' }),
+                            scriptType: e.currentTarget.value as DbHttpTunnelScriptType,
+                          },
+                        })}
+                      >
+                        {dbHttpTunnelScriptTypes.map((st) => (
+                          <option key={st} value={st}>{HTTP_TUNNEL_SCRIPT_LABELS[st]}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      内容编码 (encoding)
+                      <input
+                        aria-label="HTTP 隧道编码"
+                        value={draft.httpTunnel?.encoding ?? 'UTF-8'}
+                        placeholder="UTF-8"
+                        disabled={Boolean(pending)}
+                        onChange={(e) => updateDraft({
+                          httpTunnel: { ...(draft.httpTunnel ?? { url: '' }), encoding: e.currentTarget.value },
+                        })}
+                      />
+                    </label>
+                    <label>
                       认证方式
                       <select
+                        aria-label="HTTP 隧道认证方式"
                         value={draft.httpTunnel?.authMode ?? 'none'}
                         disabled={Boolean(pending)}
                         onChange={(e) => updateDraft({
@@ -1802,6 +2036,7 @@ export function ConnectionModal({
                     <label>
                       用户名（Basic 认证）
                       <input
+                        aria-label="HTTP 隧道用户名"
                         value={draft.httpTunnel?.username ?? ''}
                         disabled={Boolean(pending) || draft.httpTunnel?.authMode !== 'basic'}
                         onChange={(e) => updateDraft({ httpTunnel: { ...(draft.httpTunnel ?? { url: '' }), username: e.currentTarget.value } })}
@@ -1811,12 +2046,23 @@ export function ConnectionModal({
                   <label>
                     隧道密码 / 令牌
                     <input
+                      aria-label="HTTP 隧道密码"
                       type="password"
                       autoComplete="new-password"
                       value={draft.httpTunnel?.secret ?? ''}
                       disabled={Boolean(pending) || (draft.httpTunnel?.authMode ?? 'none') === 'none'}
                       onChange={(e) => updateDraft({ httpTunnel: { ...(draft.httpTunnel ?? { url: '' }), secret: e.currentTarget.value } })}
                     />
+                  </label>
+                  <label className="rd-check">
+                    <input
+                      type="checkbox"
+                      aria-label="启用 Base64 编码传输"
+                      checked={Boolean(draft.httpTunnel?.useBase64)}
+                      disabled={Boolean(pending)}
+                      onChange={(e) => updateDraft({ httpTunnel: { ...(draft.httpTunnel ?? { url: '' }), useBase64: e.currentTarget.checked } })}
+                    />
+                    使用 Base64 编码传输请求载荷 (useBase64)
                   </label>
                   <label className="rd-check">
                     <input
@@ -1867,6 +2113,242 @@ export function ConnectionModal({
                     <ShieldAlert size={14} aria-hidden="true" />
                     安全护栏（对 DROP / TRUNCATE / 无 WHERE 更新删除 / FLUSHALL 强制二次确认）
                   </label>
+
+                  {/* Per-connection Proxy Configuration */}
+                  <div className="db-proxy-box" aria-label="单连接代理设置">
+                    <div className="db-proxy-box-head">
+                      <h4><Network size={14} aria-hidden="true" />单连接代理设置</h4>
+                      {existing?.proxy?.hasPassword && !clearProxyPassword && (
+                        <Badge tone="good">已保存代理密码</Badge>
+                      )}
+                      {clearProxyPassword && (
+                        <Badge tone="warn">保存时将清除代理密码</Badge>
+                      )}
+                    </div>
+                    <label className="rd-check">
+                      <input
+                        type="checkbox"
+                        aria-label="启用单连接代理"
+                        checked={Boolean(draft.proxy?.enabled)}
+                        disabled={Boolean(pending)}
+                        onChange={(e) => {
+                          const enabled = e.currentTarget.checked;
+                          updateDraft({
+                            proxy: {
+                              scheme: draft.proxy?.scheme ?? 'http',
+                              host: draft.proxy?.host ?? '',
+                              port: draft.proxy?.port ?? 8080,
+                              ...(draft.proxy?.username ? { username: draft.proxy.username } : {}),
+                              enabled,
+                            },
+                          });
+                        }}
+                      />
+                      为此连接启用独立网络代理（HTTP / HTTPS / SOCKS5 / SOCKS5H）
+                    </label>
+
+                    {draft.proxy?.enabled && (
+                      <div className="rd-fields">
+                        <label>
+                          代理协议 (scheme)
+                          <select
+                            aria-label="代理协议"
+                            value={draft.proxy.scheme}
+                            disabled={Boolean(pending)}
+                            onChange={(e) => {
+                              const nextScheme = e.currentTarget.value as DbConnectionProxyScheme;
+                              const curPort = draft.proxy?.port;
+                              const nextPort =
+                                (!curPort || curPort === 8080 || curPort === 1080)
+                                  ? (nextScheme === 'socks5' || nextScheme === 'socks5h' ? 1080 : 8080)
+                                  : curPort;
+                              updateDraft({
+                                proxy: {
+                                  ...(draft.proxy ?? { enabled: true, scheme: nextScheme, host: '', port: nextPort }),
+                                  scheme: nextScheme,
+                                  port: nextPort,
+                                },
+                              });
+                            }}
+                          >
+                            {dbConnectionProxySchemes.map((sc) => (
+                              <option key={sc} value={sc}>{PROXY_SCHEME_LABELS[sc]}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <label>
+                          代理端口
+                          <input
+                            type="number"
+                            aria-label="代理端口"
+                            min={1}
+                            max={65535}
+                            value={draft.proxy.port ?? ''}
+                            disabled={Boolean(pending)}
+                            onChange={(e) => updateDraft({
+                              proxy: {
+                                ...(draft.proxy ?? { enabled: true, scheme: 'http', host: '', port: 8080 }),
+                                port: Number.isNaN(e.currentTarget.valueAsNumber) ? 0 : e.currentTarget.valueAsNumber,
+                              },
+                            })}
+                          />
+                        </label>
+                        <label>
+                          代理主机
+                          <input
+                            aria-label="代理主机"
+                            value={draft.proxy.host}
+                            placeholder="127.0.0.1 或 proxy.corp.local"
+                            disabled={Boolean(pending)}
+                            onChange={(e) => updateDraft({
+                              proxy: {
+                                ...(draft.proxy ?? { enabled: true, scheme: 'http', host: '', port: 8080 }),
+                                host: e.currentTarget.value,
+                              },
+                            })}
+                          />
+                        </label>
+                        <label>
+                          代理用户名（可选）
+                          <input
+                            aria-label="代理用户名"
+                            value={draft.proxy.username ?? ''}
+                            placeholder="留空表示无鉴权"
+                            disabled={Boolean(pending)}
+                            onChange={(e) => updateDraft({
+                              proxy: {
+                                ...(draft.proxy ?? { enabled: true, scheme: 'http', host: '', port: 8080 }),
+                                username: e.currentTarget.value || undefined,
+                              },
+                            })}
+                          />
+                        </label>
+                        <label className="db-span-2">
+                          代理密码（可选 · 独立凭据通道）
+                          <input
+                            aria-label="代理密码"
+                            type="password"
+                            autoComplete="new-password"
+                            value={proxyPassword}
+                            placeholder={
+                              existing?.proxy?.hasPassword
+                                ? '留空继续使用系统凭据库中已保存的代理密码'
+                                : '请输入代理密码（通过独立安全槽存储，绝不写入连接配置）'
+                            }
+                            disabled={Boolean(pending) || clearProxyPassword}
+                            onChange={(e) => {
+                              setProxyPassword(e.currentTarget.value);
+                              if (e.currentTarget.value.length > 0) setClearProxyPassword(false);
+                              setProbe(undefined);
+                              setError('');
+                            }}
+                          />
+                        </label>
+                        <label className="rd-check db-span-2">
+                          <input
+                            type="checkbox"
+                            aria-label="记住代理凭据到系统凭据库"
+                            checked={draft.rememberPassword ?? true}
+                            disabled={Boolean(pending) || clearProxyPassword}
+                            onChange={(e) => updateDraft({ rememberPassword: e.currentTarget.checked })}
+                          />
+                          记住凭据到系统凭据库（取消勾选则仅在本次会话内存中保留代理与连接密码，不写入系统密钥库）
+                        </label>
+                        {existing?.proxy?.hasPassword && (
+                          <label className="rd-check db-span-2">
+                            <input
+                              type="checkbox"
+                              aria-label="清除已保存代理密码"
+                              checked={clearProxyPassword}
+                              disabled={Boolean(pending)}
+                              onChange={(e) => {
+                                setClearProxyPassword(e.currentTarget.checked);
+                                if (e.currentTarget.checked) setProxyPassword('');
+                                setProbe(undefined);
+                              }}
+                            />
+                            清除系统凭据库中已保存的代理密码
+                          </label>
+                        )}
+                      </div>
+                    )}
+
+                    {!draft.proxy?.enabled && (
+                      <label className="rd-check">
+                        <input
+                          type="checkbox"
+                          aria-label="使用全局网络代理"
+                          checked={Boolean(draft.options?.useGlobalProxy)}
+                          disabled={Boolean(pending)}
+                          onChange={(e) => updateDraft({
+                            options: { ...(draft.options ?? {}), useGlobalProxy: e.currentTarget.checked },
+                          })}
+                        />
+                        未配置单连接代理时，回退使用 RelayDock 全局网络代理
+                      </label>
+                    )}
+                  </div>
+
+                  {/* Database Whitelist / Blacklist & Hide System Databases */}
+                  <div className="db-filter-list-box" aria-label="数据库可见性过滤">
+                    <h4><Filter size={14} aria-hidden="true" />数据库可见性过滤</h4>
+                    <label className="rd-check">
+                      <input
+                        type="checkbox"
+                        aria-label="隐藏系统数据库"
+                        checked={Boolean(draft.hideSystemDatabases)}
+                        disabled={Boolean(pending)}
+                        onChange={(e) => updateDraft({ hideSystemDatabases: e.currentTarget.checked })}
+                      />
+                      隐藏系统数据库（如 information_schema / mysql / performance_schema / pg_catalog / master 等）
+                    </label>
+                    <div className="rd-fields">
+                      <label>
+                        包含数据库列表（白名单）
+                        <textarea
+                          className="db-textarea"
+                          aria-label="包含数据库列表（白名单）"
+                          rows={2}
+                          value={whitelistText}
+                          placeholder="逗号或换行分隔，留空显示全部，如：orders, billing"
+                          disabled={Boolean(pending)}
+                          onChange={(e) => {
+                            const raw = e.currentTarget.value;
+                            setWhitelistText(raw);
+                            const parsed = parseDbFilterList(raw);
+                            updateDraft({
+                              options: {
+                                ...(draft.options ?? {}),
+                                databaseWhitelist: parsed.length > 0 ? parsed : undefined,
+                              },
+                            });
+                          }}
+                        />
+                      </label>
+                      <label>
+                        排除数据库列表（黑名单）
+                        <textarea
+                          className="db-textarea"
+                          aria-label="排除数据库列表（黑名单）"
+                          rows={2}
+                          value={blacklistText}
+                          placeholder="逗号或换行分隔，如：temp_db, archive_old"
+                          disabled={Boolean(pending)}
+                          onChange={(e) => {
+                            const raw = e.currentTarget.value;
+                            setBlacklistText(raw);
+                            const parsed = parseDbFilterList(raw);
+                            updateDraft({
+                              options: {
+                                ...(draft.options ?? {}),
+                                databaseBlacklist: parsed.length > 0 ? parsed : undefined,
+                              },
+                            });
+                          }}
+                        />
+                      </label>
+                    </div>
+                  </div>
 
                   {draft.engine === 'redis' && (
                     <label>

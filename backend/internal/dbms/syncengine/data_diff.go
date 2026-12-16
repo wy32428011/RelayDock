@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -111,6 +112,7 @@ func (e *Engine) runDataPlan(ctx context.Context, planID string, params DataDiff
 	if params.Options != nil {
 		opts = *params.Options
 	}
+	direction := NormalizeSyncDirection(opts.Direction)
 	chunkSize := opts.ChunkSize
 	if chunkSize <= 0 {
 		chunkSize = defaultDataDiffChunkSize
@@ -179,8 +181,10 @@ func (e *Engine) runDataPlan(ctx context.Context, planID string, params DataDiff
 
 	var summaries []DataDiffTableSummary
 	var warnings []string
+	cachedRowsByTable := make(map[string]*CachedTableDiffRows, len(specs))
 	totalTables := len(specs)
 	remainingEventSamples := maxTotalSamplesPerEvent
+	remainingPlanRowBudget := MaxCachedDiffRowsPerPlan
 
 	for idx, spec := range specs {
 		if err := ctx.Err(); err != nil {
@@ -193,11 +197,11 @@ func (e *Engine) runDataPlan(ctx context.Context, planID string, params DataDiff
 		emitProgress("comparing", pct, fmt.Sprintf("正在比对表 %s 数据...", srcTblName), srcTblName, idx, totalTables)
 
 		perTableSampleCap := min(maxSamples, remainingEventSamples)
-		sum, tErr := diffSingleTable(
+		sum, tableRows, tErr := diffSingleTable(
 			ctx, srcConn, tgtConn,
 			srcDB, srcSchema, srcTblName,
 			tgtDB, tgtSchema, tgtTblName,
-			spec, chunkSize, perTableSampleCap,
+			spec, direction, chunkSize, perTableSampleCap, remainingPlanRowBudget,
 			cmpInserts, cmpUpdates, cmpDeletes, throttle,
 		)
 		if tErr != nil {
@@ -207,6 +211,16 @@ func (e *Engine) runDataPlan(ctx context.Context, planID string, params DataDiff
 			}
 			warnings = append(warnings, fmt.Sprintf("表 %s 数据比对失败：%s", srcTblName, sqlutil.RedactSQL(tErr.Error())))
 			continue
+		}
+		if tableRows != nil {
+			cachedRowsByTable[strings.ToLower(srcTblName)] = tableRows
+			remainingPlanRowBudget -= len(tableRows.Rows)
+			if remainingPlanRowBudget < 0 {
+				remainingPlanRowBudget = 0
+			}
+			if tableRows.Truncated {
+				warnings = append(warnings, fmt.Sprintf("表 %s 差异行数超过单计划缓存上限（%d 行），分页浏览仅展示前段缓存行", srcTblName, MaxCachedDiffRowsPerPlan))
+			}
 		}
 		remainingEventSamples -= len(sum.Samples)
 		if remainingEventSamples < 0 {
@@ -233,6 +247,7 @@ func (e *Engine) runDataPlan(ctx context.Context, planID string, params DataDiff
 	e.plans.Put(&CachedPlan{
 		PlanID:             planID,
 		Kind:               "data",
+		Direction:          direction,
 		SourceConnectionID: params.SourceConnectionID,
 		SourceDatabase:     srcDB,
 		SourceSchema:       srcSchema,
@@ -240,6 +255,7 @@ func (e *Engine) runDataPlan(ctx context.Context, planID string, params DataDiff
 		TargetDatabase:     tgtDB,
 		TargetSchema:       tgtSchema,
 		DataResult:         result,
+		DataRows:           cachedRowsByTable,
 	})
 
 	emitProgress("done", 100, fmt.Sprintf("数据比对完成，共分析 %d 张表", len(summaries)), "", totalTables, totalTables)
@@ -262,17 +278,28 @@ func diffSingleTable(
 	srcDB, srcSchema, srcTable string,
 	tgtDB, tgtSchema, tgtTable string,
 	spec DataDiffTableSpec,
-	chunkSize, maxSamples int,
+	direction string,
+	chunkSize, maxSamples, maxCachedRows int,
 	cmpInserts, cmpUpdates, cmpDeletes bool,
 	throttle time.Duration,
-) (DataDiffTableSummary, error) {
+) (DataDiffTableSummary, *CachedTableDiffRows, error) {
 	srcInfo, err := srcConn.Introspector().InspectObject(ctx, srcDB, srcSchema, "table", srcTable)
 	if err != nil {
-		return DataDiffTableSummary{}, err
+		return DataDiffTableSummary{}, nil, err
 	}
 	tgtInfo, err := tgtConn.Introspector().InspectObject(ctx, tgtDB, tgtSchema, "table", tgtTable)
 	if err != nil {
-		return DataDiffTableSummary{}, err
+		return DataDiffTableSummary{}, nil, err
+	}
+
+	// Build normalized columnMappings (lower(srcCol) -> tgtCol)
+	colMap := make(map[string]string, len(spec.ColumnMappings))
+	for sc, tc := range spec.ColumnMappings {
+		scT := strings.TrimSpace(sc)
+		tcT := strings.TrimSpace(tc)
+		if scT != "" && tcT != "" {
+			colMap[strings.ToLower(scT)] = tcT
+		}
 	}
 
 	// Build common columns mapping (srcName -> tgtName) preserving order.
@@ -296,13 +323,17 @@ func diffSingleTable(
 		if len(requested) > 0 && !requested[k] {
 			continue
 		}
-		if tgtCol, ok := tgtColLookup[k]; ok {
+		targetLookupKey := k
+		if mapped, ok := colMap[k]; ok {
+			targetLookupKey = strings.ToLower(mapped)
+		}
+		if tgtCol, ok := tgtColLookup[targetLookupKey]; ok {
 			srcCols = append(srcCols, c.Name)
 			tgtCols = append(tgtCols, tgtCol)
 		}
 	}
 	if len(srcCols) == 0 {
-		return DataDiffTableSummary{}, rpc.Error("BAD_PARAMS", fmt.Sprintf("表 %s 与目标表 %s 之间没有可比对的公共列", srcTable, tgtTable))
+		return DataDiffTableSummary{}, nil, rpc.Error("BAD_PARAMS", fmt.Sprintf("表 %s 与目标表 %s 之间没有可比对的公共列", srcTable, tgtTable))
 	}
 
 	var warnings []string
@@ -315,8 +346,15 @@ func diffSingleTable(
 	for _, mk := range candidateKeys {
 		k := strings.ToLower(strings.TrimSpace(mk))
 		sc, okS := srcColLookup[k]
-		tc, okT := tgtColLookup[k]
-		if okS && okT {
+		if !okS {
+			continue
+		}
+		targetLookupKey := k
+		if mapped, ok := colMap[k]; ok {
+			targetLookupKey = strings.ToLower(mapped)
+		}
+		tc, okT := tgtColLookup[targetLookupKey]
+		if okT {
 			matchKeys = append(matchKeys, sc)
 			tgtMatchKeys = append(tgtMatchKeys, tc)
 			// Ensure match key is present in selected columns
@@ -344,6 +382,16 @@ func diffSingleTable(
 		Warnings:    warnings,
 	}
 
+	cached := &CachedTableDiffRows{
+		Table:          srcTable,
+		TargetTable:    tgtTable,
+		MatchKeys:      append([]string(nil), matchKeys...),
+		Columns:        append([]string(nil), srcCols...),
+		ColumnMappings: spec.ColumnMappings,
+		Direction:      direction,
+		Rows:           []DataDiffRowSample{},
+	}
+
 	// Choose chunked PK hash drill-down when table has single match key and exceeds chunkSize rows.
 	if len(matchKeys) == 1 && (srcCount >= int64(chunkSize) || tgtCount >= int64(chunkSize)) && (srcCount > 0 || tgtCount > 0) {
 		summary.ChunkedVerified = true
@@ -351,11 +399,11 @@ func diffSingleTable(
 			ctx, srcConn, tgtConn,
 			srcDB, srcSchema, srcTable, srcCols, matchKeys[0],
 			tgtDB, tgtSchema, tgtTable, tgtCols, tgtMatchKeys[0],
-			whereClause, chunkSize, maxSamples,
+			whereClause, direction, chunkSize, maxSamples, maxCachedRows,
 			cmpInserts, cmpUpdates, cmpDeletes, throttle,
-			&summary,
+			&summary, cached,
 		)
-		return summary, err
+		return summary, cached, err
 	}
 
 	// Small table / composite key: direct streaming ordered cursor merge.
@@ -364,10 +412,11 @@ func diffSingleTable(
 		srcDB, srcSchema, srcTable, srcCols, matchKeys,
 		tgtDB, tgtSchema, tgtTable, tgtCols, tgtMatchKeys,
 		whereClause, nil, nil,
-		maxSamples, cmpInserts, cmpUpdates, cmpDeletes,
-		chunkSize, throttle, &summary,
+		direction, maxSamples, maxCachedRows,
+		cmpInserts, cmpUpdates, cmpDeletes,
+		chunkSize, throttle, &summary, cached,
 	)
-	return summary, err
+	return summary, cached, err
 }
 
 func sanitizeOptionalWhere(where string) string {
@@ -394,7 +443,7 @@ func countTableRows(ctx context.Context, conn driver.PinnedConn, db, schema, tab
 	}
 	defer st.Close()
 	if st.Next() {
-		row, rErr := st.ScanRow(nil)
+		row, rErr := driver.ScanStreamRowRaw(st)
 		if rErr == nil && len(row) > 0 {
 			if n, ok := asInt64(row[0]); ok {
 				return n, nil
@@ -417,11 +466,12 @@ func diffTableChunked(
 	srcConn, tgtConn driver.PinnedConn,
 	srcDB, srcSchema, srcTable string, srcCols []string, srcPK string,
 	tgtDB, tgtSchema, tgtTable string, tgtCols []string, tgtPK string,
-	where string,
-	chunkSize, maxSamples int,
+	where, direction string,
+	chunkSize, maxSamples, maxCachedRows int,
 	cmpInserts, cmpUpdates, cmpDeletes bool,
 	throttle time.Duration,
 	summary *DataDiffTableSummary,
+	cached *CachedTableDiffRows,
 ) error {
 	// Step 1: Collect unified chunk boundary keys from source & target (lightweight PK-only streaming pass).
 	bounds, err := buildChunkBoundaries(ctx, srcConn, tgtConn, srcDB, srcSchema, srcTable, srcPK, tgtDB, tgtSchema, tgtTable, tgtPK, where, chunkSize)
@@ -467,8 +517,9 @@ func diffTableChunked(
 			tgtDB, tgtSchema, tgtTable, tgtCols, []string{tgtPK},
 			rangeWhereSrc, []any{b.start, b.end},
 			&rangeOverride{tgtWhere: rangeWhereTgt, tgtArgs: []any{b.start, b.end}},
-			maxSamples, cmpInserts, cmpUpdates, cmpDeletes,
-			chunkSize, 0, summary,
+			direction, maxSamples, maxCachedRows,
+			cmpInserts, cmpUpdates, cmpDeletes,
+			chunkSize, 0, summary, cached,
 		); err != nil {
 			return err
 		}
@@ -519,7 +570,7 @@ func buildChunkBoundaries(
 
 	nextVal := func(st driver.RowStream) (any, bool, error) {
 		for st.Next() {
-			r, err := st.ScanRow(nil)
+			r, err := driver.ScanStreamRowRaw(st)
 			if err != nil {
 				return nil, false, err
 			}
@@ -638,7 +689,7 @@ func computeChunkHash(
 		if err := ctx.Err(); err != nil {
 			return 0, "", err
 		}
-		row, rErr := st.ScanRow(nil)
+		row, rErr := driver.ScanStreamRowRaw(st)
 		if rErr != nil {
 			return 0, "", rErr
 		}
@@ -665,11 +716,13 @@ func diffTableStreamingMerge(
 	tgtDB, tgtSchema, tgtTable string, tgtCols, tgtKeys []string,
 	srcWhere string, srcArgs []any,
 	tgtOverride *rangeOverride,
-	maxSamples int,
+	direction string,
+	maxSamples, maxCachedRows int,
 	cmpInserts, cmpUpdates, cmpDeletes bool,
 	throttleEvery int,
 	throttle time.Duration,
 	summary *DataDiffTableSummary,
+	cached *CachedTableDiffRows,
 ) error {
 	tgtWhere := srcWhere
 	tgtArgs := srcArgs
@@ -713,13 +766,88 @@ func diffTableStreamingMerge(
 
 	nextRow := func(st driver.RowStream) ([]any, bool, error) {
 		if st.Next() {
-			r, rErr := st.ScanRow(nil)
+			r, rErr := driver.ScanStreamRowRaw(st)
 			if rErr != nil {
 				return nil, false, rErr
 			}
 			return r, true, nil
 		}
 		return nil, false, st.Err()
+	}
+
+	recordSample := func(sample DataDiffRowSample) {
+		if len(summary.Samples) < maxSamples {
+			summary.Samples = append(summary.Samples, sample)
+		}
+		if cached != nil {
+			if len(cached.Rows) < maxCachedRows {
+				cached.Rows = append(cached.Rows, sample)
+			} else {
+				cached.Truncated = true
+			}
+		}
+	}
+
+	recordSourceOnly := func(sRow []any) {
+		switch direction {
+		case "target_to_source":
+			if !cmpDeletes {
+				return
+			}
+			summary.DeleteCount++
+			km := extractKeyMap(srcCols, srcKeyIdx, sRow)
+			recordSample(DataDiffRowSample{
+				RowID:     ComputeDiffRowID(km),
+				Action:    "delete",
+				Direction: "target_to_source",
+				Key:       km,
+				SourceRow: buildBoundedRowMap(srcCols, sRow),
+			})
+		default: // source_to_target | bidirectional
+			if !cmpInserts {
+				return
+			}
+			summary.InsertCount++
+			km := extractKeyMap(srcCols, srcKeyIdx, sRow)
+			recordSample(DataDiffRowSample{
+				RowID:     ComputeDiffRowID(km),
+				Action:    "insert",
+				Direction: "source_to_target",
+				Key:       km,
+				SourceRow: buildBoundedRowMap(srcCols, sRow),
+			})
+		}
+	}
+
+	recordTargetOnly := func(tRow []any) {
+		switch direction {
+		case "target_to_source", "bidirectional":
+			if !cmpInserts {
+				return
+			}
+			summary.InsertCount++
+			km := extractKeyMap(srcCols, tgtKeyIdx, tRow)
+			recordSample(DataDiffRowSample{
+				RowID:     ComputeDiffRowID(km),
+				Action:    "insert",
+				Direction: "target_to_source",
+				Key:       km,
+				TargetRow: buildBoundedRowMap(srcCols, tRow),
+			})
+		default: // source_to_target
+			if !cmpDeletes {
+				return
+			}
+			summary.DeleteCount++
+			km := extractKeyMap(srcCols, tgtKeyIdx, tRow)
+			recordSample(DataDiffRowSample{
+				RowID:     ComputeDiffRowID(km),
+				Action:    "delete",
+				Direction: "source_to_target",
+				Key:       km,
+				TargetRow: buildBoundedRowMap(srcCols, tRow),
+			})
+		}
 	}
 
 	sRow, hasS, err := nextRow(sStream)
@@ -745,32 +873,14 @@ func diffTableStreamingMerge(
 
 		switch {
 		case hasS && !hasT:
-			if cmpInserts {
-				summary.InsertCount++
-				if len(summary.Samples) < maxSamples {
-					summary.Samples = append(summary.Samples, DataDiffRowSample{
-						Action:    "insert",
-						Key:       extractKeyMap(srcCols, srcKeyIdx, sRow),
-						SourceRow: buildBoundedRowMap(srcCols, sRow),
-					})
-				}
-			}
+			recordSourceOnly(sRow)
 			sRow, hasS, err = nextRow(sStream)
 			if err != nil {
 				return err
 			}
 
 		case !hasS && hasT:
-			if cmpDeletes {
-				summary.DeleteCount++
-				if len(summary.Samples) < maxSamples {
-					summary.Samples = append(summary.Samples, DataDiffRowSample{
-						Action:    "delete",
-						Key:       extractKeyMap(srcCols, tgtKeyIdx, tRow),
-						TargetRow: buildBoundedRowMap(srcCols, tRow),
-					})
-				}
-			}
+			recordTargetOnly(tRow)
 			tRow, hasT, err = nextRow(tStream)
 			if err != nil {
 				return err
@@ -779,31 +889,13 @@ func diffTableStreamingMerge(
 		default:
 			cmp := compareRowKeys(sRow, srcKeyIdx, tRow, tgtKeyIdx)
 			if cmp < 0 {
-				if cmpInserts {
-					summary.InsertCount++
-					if len(summary.Samples) < maxSamples {
-						summary.Samples = append(summary.Samples, DataDiffRowSample{
-							Action:    "insert",
-							Key:       extractKeyMap(srcCols, srcKeyIdx, sRow),
-							SourceRow: buildBoundedRowMap(srcCols, sRow),
-						})
-					}
-				}
+				recordSourceOnly(sRow)
 				sRow, hasS, err = nextRow(sStream)
 				if err != nil {
 					return err
 				}
 			} else if cmp > 0 {
-				if cmpDeletes {
-					summary.DeleteCount++
-					if len(summary.Samples) < maxSamples {
-						summary.Samples = append(summary.Samples, DataDiffRowSample{
-							Action:    "delete",
-							Key:       extractKeyMap(srcCols, tgtKeyIdx, tRow),
-							TargetRow: buildBoundedRowMap(srcCols, tRow),
-						})
-					}
-				}
+				recordTargetOnly(tRow)
 				tRow, hasT, err = nextRow(tStream)
 				if err != nil {
 					return err
@@ -814,15 +906,20 @@ func diffTableStreamingMerge(
 					summary.SameCount++
 				} else if cmpUpdates {
 					summary.UpdateCount++
-					if len(summary.Samples) < maxSamples {
-						summary.Samples = append(summary.Samples, DataDiffRowSample{
-							Action:         "update",
-							Key:            extractKeyMap(srcCols, srcKeyIdx, sRow),
-							SourceRow:      buildBoundedRowMap(srcCols, sRow),
-							TargetRow:      buildBoundedRowMap(srcCols, tRow),
-							ChangedColumns: changed,
-						})
+					rowDir := "source_to_target"
+					if direction == "target_to_source" {
+						rowDir = "target_to_source"
 					}
+					km := extractKeyMap(srcCols, srcKeyIdx, sRow)
+					recordSample(DataDiffRowSample{
+						RowID:          ComputeDiffRowID(km),
+						Action:         "update",
+						Direction:      rowDir,
+						Key:            km,
+						SourceRow:      buildBoundedRowMap(srcCols, sRow),
+						TargetRow:      buildBoundedRowMap(srcCols, tRow),
+						ChangedColumns: changed,
+					})
 				}
 				sRow, hasS, err = nextRow(sStream)
 				if err != nil {
@@ -1048,4 +1145,135 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
+}
+
+// ComputeDiffRowID computes a stable, deterministic rowId from a canonicalized primary-key map.
+func ComputeDiffRowID(key map[string]any) string {
+	keys := make([]string, 0, len(key))
+	norm := make(map[string]any, len(key))
+	for k, v := range key {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if _, dup := norm[lk]; !dup {
+			keys = append(keys, lk)
+		}
+		norm[lk] = v
+	}
+	slices.Sort(keys)
+	pairs := make([][2]string, len(keys))
+	for i, k := range keys {
+		pairs[i] = [2]string{k, canonicalCellHashToken(norm[k])}
+	}
+	raw, _ := json.Marshal(pairs)
+	sum := sha256.Sum256(raw)
+	return "row-" + hex.EncodeToString(sum[:8])
+}
+
+// QueryDataRows implements db.diff.dataRows paginated browsing over cached row-level diff plans.
+func (e *Engine) QueryDataRows(params DataDiffRowsParams) (DataDiffRowsResult, error) {
+	planID := strings.TrimSpace(params.PlanID)
+	table := strings.TrimSpace(params.Table)
+	if planID == "" || table == "" {
+		return DataDiffRowsResult{}, rpc.Error("BAD_PARAMS", "查询差异行需要提供 planId 与 table")
+	}
+	plan, ok := e.plans.Get(planID)
+	if !ok || plan.Kind != "data" {
+		return DataDiffRowsResult{}, rpc.Error("DB_NOT_FOUND", "指定的数据比对计划不存在或已过期，请重新执行数据比对")
+	}
+	var tblRows *CachedTableDiffRows
+	if plan.DataRows != nil {
+		if r, exists := plan.DataRows[strings.ToLower(table)]; exists {
+			tblRows = r
+		} else {
+			for _, candidate := range plan.DataRows {
+				if strings.EqualFold(candidate.TargetTable, table) {
+					tblRows = candidate
+					break
+				}
+			}
+		}
+	}
+	if tblRows == nil {
+		return DataDiffRowsResult{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("比对计划 %s 中不包含表 %s 的差异明细", planID, table))
+	}
+
+	actionFilter := strings.ToLower(strings.TrimSpace(params.ActionFilter))
+	switch actionFilter {
+	case "", "all", "insert", "update", "delete":
+	default:
+		return DataDiffRowsResult{}, rpc.Error("BAD_PARAMS", "actionFilter 仅支持 all / insert / update / delete")
+	}
+	search := strings.ToLower(strings.TrimSpace(params.Search))
+	offset := params.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	limit := params.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	filtered := make([]DataDiffRowSample, 0, min(len(tblRows.Rows), limit))
+	for _, r := range tblRows.Rows {
+		if actionFilter != "" && actionFilter != "all" && r.Action != actionFilter {
+			continue
+		}
+		if search != "" && !diffRowMatchesSearch(r, search) {
+			continue
+		}
+		filtered = append(filtered, r)
+	}
+
+	total := len(filtered)
+	var page []DataDiffRowSample
+	if offset < total {
+		end := min(offset+limit, total)
+		page = append([]DataDiffRowSample(nil), filtered[offset:end]...)
+	} else {
+		page = []DataDiffRowSample{}
+	}
+
+	matchKeys := tblRows.MatchKeys
+	if matchKeys == nil {
+		matchKeys = []string{}
+	}
+	cols := tblRows.Columns
+	if cols == nil {
+		cols = []string{}
+	}
+	return DataDiffRowsResult{
+		PlanID:      planID,
+		Table:       tblRows.Table,
+		TargetTable: tblRows.TargetTable,
+		MatchKeys:   matchKeys,
+		Columns:     cols,
+		Total:       total,
+		Offset:      offset,
+		Limit:       limit,
+		Rows:        page,
+	}, nil
+}
+
+func diffRowMatchesSearch(r DataDiffRowSample, needle string) bool {
+	if strings.Contains(strings.ToLower(r.RowID), needle) {
+		return true
+	}
+	for _, m := range []map[string]any{r.Key, r.SourceRow, r.TargetRow} {
+		for k, v := range m {
+			if strings.Contains(strings.ToLower(k), needle) {
+				return true
+			}
+			if v != nil && strings.Contains(strings.ToLower(fmt.Sprint(v)), needle) {
+				return true
+			}
+		}
+	}
+	for _, col := range r.ChangedColumns {
+		if strings.Contains(strings.ToLower(col), needle) {
+			return true
+		}
+	}
+	return false
 }

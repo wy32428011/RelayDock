@@ -30,13 +30,14 @@ type TableReader interface {
 
 // ReaderOptions configures opening a local data file for streaming import or inspection.
 type ReaderOptions struct {
-	Format    string
-	Encoding  string
-	Delimiter string
-	QuoteChar string
-	Sheet     string
-	HasHeader *bool
-	StartRow  int
+	Format      string
+	Encoding    string
+	Delimiter   string
+	QuoteChar   string
+	Sheet       string
+	HasHeader   *bool
+	StartRow    int
+	FixedWidths []int
 }
 
 // OpenLocalFileRoot opens a regular local file safely using os.OpenRoot.
@@ -75,6 +76,8 @@ func DetectFormatFromPath(filePath string) string {
 		return "tsv"
 	case ".txt":
 		return "txt"
+	case ".fwf":
+		return "fixed_width"
 	case ".xlsx", ".xlsm":
 		return "xlsx"
 	case ".json":
@@ -87,6 +90,14 @@ func DetectFormatFromPath(filePath string) string {
 		return "html"
 	case ".sql":
 		return "sql"
+	case ".md", ".markdown":
+		return "markdown"
+	case ".yaml", ".yml":
+		return "yaml"
+	case ".bson":
+		return "bson"
+	case ".resp":
+		return "resp"
 	default:
 		return "csv"
 	}
@@ -223,6 +234,61 @@ func OpenTableReader(filePath string, opts ReaderOptions) (TableReader, string, 
 			return nil, "", "", nil, "", err
 		}
 		return r, "html", enc, nil, "", nil
+
+	case "fixed_width":
+		decR, enc, err := DetectAndDecodeReader(f, opts.Encoding)
+		if err != nil {
+			closeOnErr()
+			return nil, "", "", nil, "", err
+		}
+		r, err := newFixedWidthTableReader(decR, opts.FixedWidths, hasHeader, opts.StartRow, bundle)
+		if err != nil {
+			closeOnErr()
+			return nil, "", "", nil, "", err
+		}
+		return r, "fixed_width", enc, nil, "", nil
+
+	case "markdown":
+		decR, enc, err := DetectAndDecodeReader(f, opts.Encoding)
+		if err != nil {
+			closeOnErr()
+			return nil, "", "", nil, "", err
+		}
+		r, err := newMarkdownTableReader(bufio.NewReaderSize(decR, StreamBufSize), hasHeader, bundle)
+		if err != nil {
+			closeOnErr()
+			return nil, "", "", nil, "", err
+		}
+		return r, "markdown", enc, nil, "", nil
+
+	case "yaml":
+		decR, enc, err := DetectAndDecodeReader(f, opts.Encoding)
+		if err != nil {
+			closeOnErr()
+			return nil, "", "", nil, "", err
+		}
+		r, err := newYAMLTableReader(bufio.NewReaderSize(decR, StreamBufSize), bundle)
+		if err != nil {
+			closeOnErr()
+			return nil, "", "", nil, "", err
+		}
+		return r, "yaml", enc, nil, "", nil
+
+	case "bson":
+		r, err := newBSONTableReader(f, bundle)
+		if err != nil {
+			closeOnErr()
+			return nil, "", "", nil, "", err
+		}
+		return r, "bson", "binary", nil, "", nil
+
+	case "resp":
+		r, err := newRESPTableReader(f, bundle)
+		if err != nil {
+			closeOnErr()
+			return nil, "", "", nil, "", err
+		}
+		return r, "resp", "utf-8", nil, "", nil
 
 	case "sql":
 		decR, enc, err := DetectAndDecodeReader(f, opts.Encoding)

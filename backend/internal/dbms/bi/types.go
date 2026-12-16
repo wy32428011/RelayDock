@@ -97,27 +97,31 @@ type DatasourceDraft struct {
 
 // DatasourceQueryParams mirrors DbBiDatasourceQueryParams.
 type DatasourceQueryParams struct {
-	DatasourceID string        `json:"datasourceId,omitempty"`
-	ConnectionID string        `json:"connectionId,omitempty"`
-	Database     string        `json:"database,omitempty"`
-	Schema       string        `json:"schema,omitempty"`
-	SourceType   string        `json:"sourceType"`
-	SQL          string        `json:"sql,omitempty"`
-	Table        string        `json:"table,omitempty"`
-	FileToken    string        `json:"fileToken,omitempty"`
-	Filters      []Filter      `json:"filters,omitempty"`
-	Aggregations []Aggregation `json:"aggregations,omitempty"`
-	GroupBy      []string      `json:"groupBy,omitempty"`
-	Limit        int           `json:"limit,omitempty"`
-	TimeoutMs    int           `json:"timeoutMs,omitempty"`
+	DatasourceID     string        `json:"datasourceId,omitempty"`
+	ConnectionID     string        `json:"connectionId,omitempty"`
+	Database         string        `json:"database,omitempty"`
+	Schema           string        `json:"schema,omitempty"`
+	SourceType       string        `json:"sourceType"`
+	SQL              string        `json:"sql,omitempty"`
+	Table            string        `json:"table,omitempty"`
+	FileToken        string        `json:"fileToken,omitempty"`
+	Filters          []Filter      `json:"filters,omitempty"`
+	Aggregations     []Aggregation `json:"aggregations,omitempty"`
+	GroupBy          []string      `json:"groupBy,omitempty"`
+	CalculatedFields []Field       `json:"calculatedFields,omitempty"`
+	PushdownGroupBy  *bool         `json:"pushdownGroupBy,omitempty"`
+	Limit            int           `json:"limit,omitempty"`
+	TimeoutMs        int           `json:"timeoutMs,omitempty"`
 }
 
 // DatasourceQueryResult mirrors DbBiDatasourceQueryResult.
 type DatasourceQueryResult struct {
-	Columns   []driver.QueryColumn `json:"columns"`
-	Rows      [][]any              `json:"rows"`
-	Truncated bool                 `json:"truncated"`
-	ElapsedMs int64                `json:"elapsedMs"`
+	Columns          []driver.QueryColumn `json:"columns"`
+	Rows             [][]any              `json:"rows"`
+	Truncated        bool                 `json:"truncated"`
+	ElapsedMs        int64                `json:"elapsedMs"`
+	PushedDown       bool                 `json:"pushedDown"`
+	TotalRowsScanned *int64               `json:"totalRowsScanned,omitempty"`
 }
 
 // ChartSort mirrors DbBiChartConfig.sortBy.
@@ -128,29 +132,35 @@ type ChartSort struct {
 
 // ChartConfig mirrors DbBiChartConfig in packages/protocol/index.ts.
 type ChartConfig struct {
-	ID              string         `json:"id"`
-	Title           string         `json:"title"`
-	Subtitle        string         `json:"subtitle,omitempty"`
-	ChartType       string         `json:"chartType"`
-	DatasourceID    string         `json:"datasourceId"`
-	XField          string         `json:"xField,omitempty"`
-	YFields         []string       `json:"yFields,omitempty"`
-	SeriesField     string         `json:"seriesField,omitempty"`
-	ValueField      string         `json:"valueField,omitempty"`
-	CategoryField   string         `json:"categoryField,omitempty"`
-	PivotRows       []string       `json:"pivotRows,omitempty"`
-	PivotCols       []string       `json:"pivotCols,omitempty"`
-	Aggregations    []Aggregation  `json:"aggregations,omitempty"`
-	Filters         []Filter       `json:"filters,omitempty"`
-	GroupBy         []string       `json:"groupBy,omitempty"`
-	SortBy          *ChartSort     `json:"sortBy,omitempty"`
-	Limit           int            `json:"limit,omitempty"`
-	ColorPalette    []string       `json:"colorPalette,omitempty"`
-	ShowLegend      *bool          `json:"showLegend,omitempty"`
-	ShowLabels      *bool          `json:"showLabels,omitempty"`
-	Unit            string         `json:"unit,omitempty"`
-	KpiCompareField string         `json:"kpiCompareField,omitempty"`
-	Options         map[string]any `json:"options,omitempty"`
+	ID                 string         `json:"id"`
+	Title              string         `json:"title"`
+	Subtitle           string         `json:"subtitle,omitempty"`
+	ChartType          string         `json:"chartType"`
+	DatasourceID       string         `json:"datasourceId"`
+	XField             string         `json:"xField,omitempty"`
+	YFields            []string       `json:"yFields,omitempty"`
+	Y2Fields           []string       `json:"y2Fields,omitempty"`
+	SizeField          string         `json:"sizeField,omitempty"`
+	SeriesField        string         `json:"seriesField,omitempty"`
+	ValueField         string         `json:"valueField,omitempty"`
+	CategoryField      string         `json:"categoryField,omitempty"`
+	PivotRows          []string       `json:"pivotRows,omitempty"`
+	PivotCols          []string       `json:"pivotCols,omitempty"`
+	PivotShowSubtotals *bool          `json:"pivotShowSubtotals,omitempty"`
+	PivotColorScale    *bool          `json:"pivotColorScale,omitempty"`
+	GaugeMin           *float64       `json:"gaugeMin,omitempty"`
+	GaugeMax           *float64       `json:"gaugeMax,omitempty"`
+	Aggregations       []Aggregation  `json:"aggregations,omitempty"`
+	Filters            []Filter       `json:"filters,omitempty"`
+	GroupBy            []string       `json:"groupBy,omitempty"`
+	SortBy             *ChartSort     `json:"sortBy,omitempty"`
+	Limit              int            `json:"limit,omitempty"`
+	ColorPalette       []string       `json:"colorPalette,omitempty"`
+	ShowLegend         *bool          `json:"showLegend,omitempty"`
+	ShowLabels         *bool          `json:"showLabels,omitempty"`
+	Unit               string         `json:"unit,omitempty"`
+	KpiCompareField    string         `json:"kpiCompareField,omitempty"`
+	Options            map[string]any `json:"options,omitempty"`
 }
 
 // LayoutItem mirrors DbBiLayoutItem in packages/protocol/index.ts.
@@ -171,6 +181,24 @@ type DashboardLayout struct {
 	Items     []LayoutItem `json:"items"`
 }
 
+// DashboardPage mirrors DbBiDashboardPage in packages/protocol/index.ts.
+type DashboardPage struct {
+	ID      string          `json:"id"`
+	Title   string          `json:"title"`
+	Layout  DashboardLayout `json:"layout"`
+	Charts  []ChartConfig   `json:"charts"`
+	Filters []Filter        `json:"filters,omitempty"`
+}
+
+// storedDashboardLayout extends DashboardLayout solely inside SQLite layout_json so multi-page
+// workbooks persist losslessly without changing state.db v2 schema.
+type storedDashboardLayout struct {
+	Columns   int             `json:"columns,omitempty"`
+	RowHeight int             `json:"rowHeight,omitempty"`
+	Items     []LayoutItem    `json:"items"`
+	Pages     []DashboardPage `json:"pages,omitempty"`
+}
+
 // Dashboard mirrors DbBiDashboard in packages/protocol/index.ts.
 type Dashboard struct {
 	ID          string          `json:"id"`
@@ -179,6 +207,7 @@ type Dashboard struct {
 	Layout      DashboardLayout `json:"layout"`
 	Charts      []ChartConfig   `json:"charts"`
 	Filters     []Filter        `json:"filters"`
+	Pages       []DashboardPage `json:"pages,omitempty"`
 	CreatedAt   string          `json:"createdAt"`
 	UpdatedAt   string          `json:"updatedAt"`
 }
@@ -191,6 +220,7 @@ type DashboardDraft struct {
 	Layout      *DashboardLayout `json:"layout,omitempty"`
 	Charts      []ChartConfig    `json:"charts,omitempty"`
 	Filters     []Filter         `json:"filters,omitempty"`
+	Pages       []DashboardPage  `json:"pages,omitempty"`
 }
 
 // ReportSection mirrors DbBiReportSection in packages/protocol/index.ts.
@@ -241,10 +271,33 @@ func datasourceFromState(s state.DbBiDatasource) Datasource {
 	}
 }
 
+func normalizeDashboardPages(pages []DashboardPage) []DashboardPage {
+	if len(pages) == 0 {
+		return nil
+	}
+	out := make([]DashboardPage, len(pages))
+	for i, p := range pages {
+		cp := p
+		if cp.Layout.Items == nil {
+			cp.Layout.Items = []LayoutItem{}
+		}
+		if cp.Charts == nil {
+			cp.Charts = []ChartConfig{}
+		}
+		out[i] = cp
+	}
+	return out
+}
+
 func dashboardFromState(s state.DbBiDashboard) Dashboard {
-	layout := DashboardLayout{Items: []LayoutItem{}}
+	var stored storedDashboardLayout
 	if strings.TrimSpace(s.LayoutJSON) != "" && s.LayoutJSON != "{}" {
-		_ = json.Unmarshal([]byte(s.LayoutJSON), &layout)
+		_ = json.Unmarshal([]byte(s.LayoutJSON), &stored)
+	}
+	layout := DashboardLayout{
+		Columns:   stored.Columns,
+		RowHeight: stored.RowHeight,
+		Items:     stored.Items,
 	}
 	if layout.Items == nil {
 		layout.Items = []LayoutItem{}
@@ -263,6 +316,7 @@ func dashboardFromState(s state.DbBiDashboard) Dashboard {
 	if filters == nil {
 		filters = []Filter{}
 	}
+	pages := normalizeDashboardPages(stored.Pages)
 	return Dashboard{
 		ID:          s.ID,
 		WorkspaceID: s.WorkspaceID,
@@ -270,6 +324,7 @@ func dashboardFromState(s state.DbBiDashboard) Dashboard {
 		Layout:      layout,
 		Charts:      charts,
 		Filters:     filters,
+		Pages:       pages,
 		CreatedAt:   s.CreatedAt,
 		UpdatedAt:   s.UpdatedAt,
 	}

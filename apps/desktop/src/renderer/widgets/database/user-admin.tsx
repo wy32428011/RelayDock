@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle, Check, Database, Eye, KeyRound, Lock, Plus, RefreshCw,
+  AlertTriangle, Check, Copy, Database, Eye, KeyRound, Lock, Plus, RefreshCw,
   Shield, ShieldAlert, Trash2, Unlock, UserPlus, Users,
 } from 'lucide-react';
 import type {
   Bridge,
+  DbAdminChangeAction,
   DbAdminChangeSpec,
   DbAdminInspectGrantsResult,
   DbAdminPreviewGrantDDLResult,
+  DbColumnDef,
   DbConnection,
   DbPrivilegeGrant,
   DbPrivilegeScope,
@@ -23,9 +25,17 @@ import {
   getEngineMeta,
 } from './utils';
 
+const EMPTY_CONNECTIONS: DbConnection[] = [];
+const COLUMN_PRIVILEGES = ['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'] as const;
+
+function getAdminActionLabel(action: DbAdminChangeAction): string {
+  if (action === 'clone_user') return '克隆用户';
+  return DB_ADMIN_ACTION_LABELS[action] ?? action;
+}
+
 export interface DbUserAdminPaneProps {
   api: Bridge;
-  connections: DbConnection[];
+  connections?: DbConnection[];
   defaultConnectionId?: string;
   onLog?: (level: 'info' | 'warn' | 'error' | 'success', source: string, text: string) => void;
 }
@@ -84,6 +94,9 @@ function sanitizeChangeSpec(change: DbAdminChangeSpec): DbAdminChangeSpec {
     const cleanRules = change.redisAclRules.map((r) => r.trim()).filter(Boolean);
     if (cleanRules.length > 0) out.redisAclRules = cleanRules;
   }
+  if (change.sourceUser?.trim()) out.sourceUser = change.sourceUser.trim();
+  if (change.sourceHost?.trim()) out.sourceHost = change.sourceHost.trim();
+  if (change.copyGrants !== undefined) out.copyGrants = change.copyGrants;
   if (change.ifExists !== undefined) out.ifExists = change.ifExists;
   if (change.ifNotExists !== undefined) out.ifNotExists = change.ifNotExists;
   return out;
@@ -91,7 +104,7 @@ function sanitizeChangeSpec(change: DbAdminChangeSpec): DbAdminChangeSpec {
 
 export function DbUserAdminPane({
   api,
-  connections,
+  connections = EMPTY_CONNECTIONS,
   defaultConnectionId,
   onLog,
 }: DbUserAdminPaneProps) {
@@ -123,6 +136,16 @@ export function DbUserAdminPane({
   const [selectedRoleGrants, setSelectedRoleGrants] = useState<string[]>([]);
   const [withGrantOption, setWithGrantOption] = useState(false);
 
+  // Metadata-driven selectors & column-level privilege matrix
+  const [metaDatabases, setMetaDatabases] = useState<string[]>([]);
+  const [metaSchemas, setMetaSchemas] = useState<string[]>([]);
+  const [metaTables, setMetaTables] = useState<string[]>([]);
+  const [metaColumns, setMetaColumns] = useState<DbColumnDef[]>([]);
+  const [loadingMetaDbs, setLoadingMetaDbs] = useState(false);
+  const [loadingMetaTables, setLoadingMetaTables] = useState(false);
+  const [loadingMetaCols, setLoadingMetaCols] = useState(false);
+  const [columnPrivMatrix, setColumnPrivMatrix] = useState<Record<string, string[]>>({});
+
   // Redis ACL editor state
   const [redisEnabled, setRedisEnabled] = useState(true);
   const [redisKeyPatterns, setRedisKeyPatterns] = useState('~*');
@@ -138,6 +161,13 @@ export function DbUserAdminPane({
   const [draftSuperuser, setDraftSuperuser] = useState(false);
   const [draftCanLogin, setDraftCanLogin] = useState(true);
   const [draftCanCreateDb, setDraftCanCreateDb] = useState(false);
+
+  // Clone User modal state
+  const [cloneSource, setCloneSource] = useState<DbUserInfo>();
+  const [cloneTargetUser, setCloneTargetUser] = useState('');
+  const [cloneTargetHost, setCloneTargetHost] = useState('%');
+  const [clonePassword, setClonePassword] = useState('');
+  const [cloneCopyGrants, setCloneCopyGrants] = useState(true);
 
   // Mandatory Preview-Before-Apply confirmation modal
   const [pendingPreview, setPendingPreview] = useState<{
@@ -164,6 +194,16 @@ export function DbUserAdminPane({
     selectedConn?.engine === 'tidb' ||
     selectedConn?.engine === 'oceanbase_mysql';
   const hasSchemas = selectedConn ? getEngineMeta(selectedConn.engine).hasSchemas : false;
+
+  // Keep selected connection valid when connections prop changes
+  useEffect(() => {
+    if (connectionId && connections.some((c) => c.id === connectionId)) return;
+    if (defaultConnectionId && connections.some((c) => c.id === defaultConnectionId)) {
+      setConnectionId(defaultConnectionId);
+      return;
+    }
+    setConnectionId(connections[0]?.id ?? '');
+  }, [connectionId, connections, defaultConnectionId]);
 
   const loadPrincipals = useCallback(async () => {
     if (!connectionId || isUnsupportedAdminEngine) {
@@ -210,6 +250,144 @@ export function DbUserAdminPane({
     void loadPrincipals();
   }, [loadPrincipals]);
 
+  // Load real database list via db.meta.listObjects(kind: 'database')
+  useEffect(() => {
+    if (!connectionId || isUnsupportedAdminEngine || isRedis) {
+      setMetaDatabases([]);
+      setMetaSchemas([]);
+      setMetaTables([]);
+      setMetaColumns([]);
+      setColumnPrivMatrix({});
+      return;
+    }
+    let cancelled = false;
+    setLoadingMetaDbs(true);
+    api.call('db.meta.listObjects', { connectionId, kind: 'database' })
+      .then((res) => {
+        if (cancelled) return;
+        const items = Array.isArray(res?.items) ? res.items : [];
+        const names = Array.from(new Set(items.map((item) => item.name).filter(Boolean)));
+        setMetaDatabases(names);
+      })
+      .catch(() => {
+        if (!cancelled) setMetaDatabases([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMetaDbs(false);
+      });
+    return () => { cancelled = true; };
+  }, [api, connectionId, isRedis, isUnsupportedAdminEngine]);
+
+  // Load schema list when engine supports schemas
+  useEffect(() => {
+    if (!connectionId || isUnsupportedAdminEngine || isRedis || !hasSchemas) {
+      setMetaSchemas([]);
+      return;
+    }
+    const dbArg = targetDb.trim();
+    if (dbArg === '*') {
+      setMetaSchemas([]);
+      return;
+    }
+    const effectiveDb = dbArg || selectedConn?.databaseName || undefined;
+    let cancelled = false;
+    api.call('db.meta.listObjects', {
+      connectionId,
+      ...(effectiveDb ? { database: effectiveDb } : {}),
+      kind: 'schema',
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const items = Array.isArray(res?.items) ? res.items : [];
+        setMetaSchemas(Array.from(new Set(items.map((item) => item.name).filter(Boolean))));
+      })
+      .catch(() => {
+        if (!cancelled) setMetaSchemas([]);
+      });
+    return () => { cancelled = true; };
+  }, [api, connectionId, hasSchemas, isRedis, isUnsupportedAdminEngine, selectedConn?.databaseName, targetDb]);
+
+  // Load table / collection / routine list via db.meta.listObjects
+  useEffect(() => {
+    if (
+      !connectionId ||
+      isUnsupportedAdminEngine ||
+      isRedis ||
+      (scope !== 'table' && scope !== 'column' && scope !== 'routine' && scope !== 'collection')
+    ) {
+      setMetaTables([]);
+      return;
+    }
+    const dbArg = targetDb.trim();
+    if (dbArg === '*') {
+      setMetaTables([]);
+      return;
+    }
+    const effectiveDb = dbArg || selectedConn?.databaseName || undefined;
+    const effectiveSchema = targetSchema.trim() && targetSchema.trim() !== '*' ? targetSchema.trim() : undefined;
+    const objectKind = scope === 'collection' ? 'collection' : scope === 'routine' ? 'procedure' : 'table';
+    let cancelled = false;
+    setLoadingMetaTables(true);
+    api.call('db.meta.listObjects', {
+      connectionId,
+      ...(effectiveDb ? { database: effectiveDb } : {}),
+      ...(effectiveSchema ? { schema: effectiveSchema } : {}),
+      kind: objectKind,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const items = Array.isArray(res?.items) ? res.items : [];
+        setMetaTables(Array.from(new Set(items.map((item) => item.name).filter(Boolean))));
+      })
+      .catch(() => {
+        if (!cancelled) setMetaTables([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMetaTables(false);
+      });
+    return () => { cancelled = true; };
+  }, [api, connectionId, isRedis, isUnsupportedAdminEngine, scope, selectedConn?.databaseName, targetDb, targetSchema]);
+
+  // Load column definitions via db.meta.inspectObject when scope === 'column' and table selected
+  useEffect(() => {
+    const cleanObj = targetObject.trim();
+    if (
+      !connectionId ||
+      isUnsupportedAdminEngine ||
+      isRedis ||
+      scope !== 'column' ||
+      !cleanObj ||
+      cleanObj === '*'
+    ) {
+      setMetaColumns([]);
+      return;
+    }
+    const dbArg = targetDb.trim();
+    const effectiveDb = dbArg && dbArg !== '*' ? dbArg : selectedConn?.databaseName || undefined;
+    const effectiveSchema = targetSchema.trim() && targetSchema.trim() !== '*' ? targetSchema.trim() : undefined;
+    let cancelled = false;
+    setLoadingMetaCols(true);
+    api.call('db.meta.inspectObject', {
+      connectionId,
+      ...(effectiveDb ? { database: effectiveDb } : {}),
+      ...(effectiveSchema ? { schema: effectiveSchema } : {}),
+      kind: 'table',
+      name: cleanObj,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const cols = Array.isArray(res?.columns) ? res.columns : [];
+        setMetaColumns(cols);
+      })
+      .catch(() => {
+        if (!cancelled) setMetaColumns([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMetaCols(false);
+      });
+    return () => { cancelled = true; };
+  }, [api, connectionId, isRedis, isUnsupportedAdminEngine, scope, selectedConn?.databaseName, targetDb, targetObject, targetSchema]);
+
   const loadGrants = useCallback(async (sel: PrincipalSelection | undefined) => {
     if (!connectionId || !sel || isUnsupportedAdminEngine) {
       setInspectResult(undefined);
@@ -248,6 +426,77 @@ export function DbUserAdminPane({
   useEffect(() => {
     void loadGrants(selected);
   }, [loadGrants, selected]);
+
+  // Column-level privilege matrix helpers
+  function toggleColumnCell(colName: string, priv: string) {
+    setColumnPrivMatrix((prev) => {
+      const current = prev[colName] ?? [];
+      const has = current.includes(priv);
+      const next = has ? current.filter((p) => p !== priv) : [...current, priv];
+      if (next.length === 0) {
+        const copy = { ...prev };
+        delete copy[colName];
+        return copy;
+      }
+      return { ...prev, [colName]: next };
+    });
+  }
+
+  function toggleColumnRowAll(colName: string) {
+    setColumnPrivMatrix((prev) => {
+      const current = prev[colName] ?? [];
+      const allSelected = COLUMN_PRIVILEGES.every((p) => current.includes(p));
+      if (allSelected) {
+        const copy = { ...prev };
+        delete copy[colName];
+        return copy;
+      }
+      return { ...prev, [colName]: [...COLUMN_PRIVILEGES] };
+    });
+  }
+
+  function togglePrivilegeColumnAll(priv: string) {
+    if (metaColumns.length === 0) return;
+    setColumnPrivMatrix((prev) => {
+      const allHave = metaColumns.every((c) => (prev[c.name] ?? []).includes(priv));
+      const next: Record<string, string[]> = { ...prev };
+      for (const col of metaColumns) {
+        const current = next[col.name] ?? [];
+        if (allHave) {
+          const filtered = current.filter((p) => p !== priv);
+          if (filtered.length === 0) delete next[col.name];
+          else next[col.name] = filtered;
+        } else if (!current.includes(priv)) {
+          next[col.name] = [...current, priv];
+        }
+      }
+      return next;
+    });
+  }
+
+  function selectAllColumnMatrix() {
+    const next: Record<string, string[]> = {};
+    for (const col of metaColumns) {
+      next[col.name] = [...COLUMN_PRIVILEGES];
+    }
+    setColumnPrivMatrix(next);
+  }
+
+  function clearColumnMatrix() {
+    setColumnPrivMatrix({});
+  }
+
+  const aggregatedColumnMatrix = useMemo(() => {
+    const cols = metaColumns
+      .map((c) => c.name)
+      .filter((colName) => (columnPrivMatrix[colName]?.length ?? 0) > 0);
+    const privSet = new Set<string>();
+    for (const colName of cols) {
+      for (const p of columnPrivMatrix[colName] ?? []) privSet.add(p);
+    }
+    const privs = COLUMN_PRIVILEGES.filter((p) => privSet.has(p));
+    return { columns: cols, privileges: privs };
+  }, [columnPrivMatrix, metaColumns]);
 
   // Mandatory Preview-Before-Apply flow (password NEVER sent to previewGrantDDL and NEVER inside change)
   async function requestPreview(rawChange: DbAdminChangeSpec, rawPassword?: string) {
@@ -293,12 +542,15 @@ export function DbUserAdminPane({
         ...(pendingPreview.password ? { password: pendingPreview.password } : {}),
         confirmed: true,
       });
+      const actionLabel = getAdminActionLabel(pendingPreview.change.action);
       setPendingPreview(undefined);
       setCreateMode(undefined);
+      setCloneSource(undefined);
       setDraftPassword('');
+      setClonePassword('');
       setRedisPassword('');
       setNotice(res.summary || `已应用 ${res.applied} 条权限变更语句（耗时 ${res.elapsedMs} ms）。`);
-      onLog?.('success', selectedConn?.name ?? '用户管理', res.summary || `已执行 ${DB_ADMIN_ACTION_LABELS[pendingPreview.change.action]}`);
+      onLog?.('success', selectedConn?.name ?? '用户管理', res.summary || `已执行 ${actionLabel}`);
       await loadPrincipals();
       if (selected) await loadGrants(selected);
     } catch (cause) {
@@ -308,11 +560,59 @@ export function DbUserAdminPane({
     }
   }
 
+  function openCloneModal(user: DbUserInfo) {
+    if (selectedConn?.readOnly) return;
+    setCloneSource(user);
+    setCloneTargetUser(`${user.name}_copy`);
+    setCloneTargetHost(user.host || '%');
+    setClonePassword('');
+    setCloneCopyGrants(true);
+    setError('');
+  }
+
+  function handleCloneSubmit() {
+    if (!cloneSource) return;
+    const nextUser = cloneTargetUser.trim();
+    if (!nextUser) {
+      setError('请输入新用户名。');
+      return;
+    }
+    const nextHost = isMysqlFamily ? (cloneTargetHost.trim() || '%') : '';
+    const srcHost = isMysqlFamily ? (cloneSource.host?.trim() || '%') : '';
+    if (nextUser === cloneSource.name && (!isMysqlFamily || nextHost === srcHost)) {
+      setError('目标用户与源用户相同，请修改新用户名或主机。');
+      return;
+    }
+    const change: DbAdminChangeSpec = {
+      action: 'clone_user',
+      principalName: nextUser,
+      ...(isMysqlFamily && nextHost ? { host: nextHost } : {}),
+      principalKind: 'user',
+      sourceUser: cloneSource.name,
+      ...(cloneSource.host?.trim() ? { sourceHost: cloneSource.host.trim() } : {}),
+      copyGrants: cloneCopyGrants,
+      hasPassword: Boolean(clonePassword),
+    };
+    void requestPreview(change, clonePassword || undefined);
+  }
+
   function handleMatrixPreview() {
     if (!selected) return;
-    const cols = targetColumns.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
-    if (selectedPrivs.length === 0 && selectedRoleGrants.length === 0) {
+    const useColMatrix =
+      scope === 'column' &&
+      metaColumns.length > 0 &&
+      aggregatedColumnMatrix.columns.length > 0 &&
+      aggregatedColumnMatrix.privileges.length > 0;
+    const cols = useColMatrix
+      ? aggregatedColumnMatrix.columns
+      : targetColumns.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+    const privs = useColMatrix ? aggregatedColumnMatrix.privileges : selectedPrivs;
+    if (privs.length === 0 && selectedRoleGrants.length === 0) {
       setError('请至少勾选一项权限或角色。');
+      return;
+    }
+    if (scope === 'column' && cols.length === 0) {
+      setError('列级授权请至少勾选一列或在列级范围中填写列名。');
       return;
     }
     const change: DbAdminChangeSpec = {
@@ -325,7 +625,7 @@ export function DbUserAdminPane({
       ...(targetSchema.trim() ? { schema: targetSchema.trim() } : {}),
       ...(targetObject.trim() ? { objectName: targetObject.trim() } : {}),
       ...(cols.length > 0 ? { columns: cols } : {}),
-      ...(selectedPrivs.length > 0 ? { privileges: selectedPrivs } : {}),
+      ...(privs.length > 0 ? { privileges: privs } : {}),
       ...(selectedRoleGrants.length > 0 ? { roles: selectedRoleGrants } : {}),
       ...(matrixMode === 'grant' && withGrantOption ? { withGrantOption: true } : {}),
     };
@@ -482,8 +782,15 @@ export function DbUserAdminPane({
               setInspectResult(undefined);
               setPendingPreview(undefined);
               setCreateMode(undefined);
+              setCloneSource(undefined);
               setDraftPassword('');
+              setClonePassword('');
               setRedisPassword('');
+              setTargetDb('');
+              setTargetSchema('');
+              setTargetObject('');
+              setTargetColumns('');
+              setColumnPrivMatrix({});
               setNotice('');
               setError('');
             }}
@@ -570,18 +877,34 @@ export function DbUserAdminPane({
                     const active = selected?.kind === 'user' && selected.name === u.name && selected.host === u.host;
                     return (
                       <li key={`${u.name}@${u.host ?? ''}`}>
-                        <button
-                          type="button"
-                          className={`db-tree-row${active ? ' is-selected' : ''}`}
-                          onClick={() => setSelected({ kind: 'user', name: u.name, host: u.host })}
-                        >
-                          <Users size={13} aria-hidden="true" />
-                          <span className="db-tree-label">
-                            {u.name}{u.host ? `@${u.host}` : ''}
-                          </span>
-                          {u.superuser && <Badge tone="warn">超管</Badge>}
-                          {u.locked && <Badge tone="error">锁定</Badge>}
-                        </button>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                          <button
+                            type="button"
+                            className={`db-tree-row${active ? ' is-selected' : ''}`}
+                            style={{ flex: 1, minWidth: 0 }}
+                            onClick={() => setSelected({ kind: 'user', name: u.name, host: u.host })}
+                          >
+                            <Users size={13} aria-hidden="true" />
+                            <span className="db-tree-label">
+                              {u.name}{u.host ? `@${u.host}` : ''}
+                            </span>
+                            {u.superuser && <Badge tone="warn">超管</Badge>}
+                            {u.locked && <Badge tone="error">锁定</Badge>}
+                          </button>
+                          {!isRedis && (
+                            <button
+                              type="button"
+                              className="db-tb-btn"
+                              aria-label={`克隆用户 (${u.name}${u.host ? ` / ${u.host}` : ''})`}
+                              title={`克隆用户 ${u.name}`}
+                              disabled={selectedConn?.readOnly || previewBusy}
+                              onClick={() => openCloneModal(u)}
+                              style={{ flexShrink: 0, padding: '2px 6px', fontSize: '0.72rem' }}
+                            >
+                              <Copy size={11} aria-hidden="true" />克隆用户
+                            </button>
+                          )}
+                        </div>
                       </li>
                     );
                   })}
@@ -911,65 +1234,253 @@ export function DbUserAdminPane({
                   <div className="db-p3-form-grid">
                     <label className="db-field">
                       <span>权限作用域</span>
-                      <select aria-label="权限作用域" value={scope} onChange={(e) => setScope(e.currentTarget.value as DbPrivilegeScope)}>
+                      <select
+                        aria-label="权限作用域"
+                        value={scope}
+                        onChange={(e) => {
+                          setScope(e.currentTarget.value as DbPrivilegeScope);
+                          setColumnPrivMatrix({});
+                        }}
+                      >
                         {scopeOptions.map((sc) => (
                           <option key={sc} value={sc}>{DB_PRIVILEGE_SCOPE_LABELS[sc]}</option>
                         ))}
                       </select>
                     </label>
                     {scope !== 'global' && (
-                      <label className="db-field">
-                        <span>数据库名</span>
-                        <input aria-label="权限目标数据库" placeholder="* 或具体库名" value={targetDb} onChange={(e) => setTargetDb(e.currentTarget.value)} />
-                      </label>
+                      <div className="db-field" style={{ display: 'grid', gap: '4px' }}>
+                        <span>数据库名 {loadingMetaDbs ? '（加载库列表…）' : metaDatabases.length > 0 ? `（可选 ${metaDatabases.length} 个库）` : ''}</span>
+                        <select
+                          aria-label="选择目标数据库"
+                          value={targetDb === '*' || metaDatabases.includes(targetDb) ? targetDb : ''}
+                          onChange={(e) => {
+                            const nextDb = e.currentTarget.value;
+                            setTargetDb(nextDb);
+                            setTargetObject('');
+                            setColumnPrivMatrix({});
+                          }}
+                        >
+                          <option value="">— 从元数据选择或下方手填 —</option>
+                          <option value="*">*（全部数据库）</option>
+                          {metaDatabases.map((dbName) => (
+                            <option key={dbName} value={dbName}>{dbName}</option>
+                          ))}
+                        </select>
+                        <input
+                          aria-label="权限目标数据库"
+                          placeholder="* 或手动输入库名"
+                          value={targetDb}
+                          onChange={(e) => {
+                            setTargetDb(e.currentTarget.value);
+                            setColumnPrivMatrix({});
+                          }}
+                        />
+                      </div>
                     )}
                     {hasSchemas && (scope === 'schema' || scope === 'table' || scope === 'column' || scope === 'routine') && (
-                      <label className="db-field">
+                      <div className="db-field" style={{ display: 'grid', gap: '4px' }}>
                         <span>Schema</span>
-                        <input aria-label="权限目标模式" placeholder="如 public" value={targetSchema} onChange={(e) => setTargetSchema(e.currentTarget.value)} />
-                      </label>
+                        {metaSchemas.length > 0 && (
+                          <select
+                            aria-label="选择目标模式"
+                            value={targetSchema === '*' || metaSchemas.includes(targetSchema) ? targetSchema : ''}
+                            onChange={(e) => {
+                              setTargetSchema(e.currentTarget.value);
+                              setTargetObject('');
+                              setColumnPrivMatrix({});
+                            }}
+                          >
+                            <option value="">— 选择 Schema 或手填 —</option>
+                            <option value="*">*（全部模式）</option>
+                            {metaSchemas.map((sName) => (
+                              <option key={sName} value={sName}>{sName}</option>
+                            ))}
+                          </select>
+                        )}
+                        <input
+                          aria-label="权限目标模式"
+                          placeholder="如 public"
+                          value={targetSchema}
+                          onChange={(e) => setTargetSchema(e.currentTarget.value)}
+                        />
+                      </div>
                     )}
                     {(scope === 'table' || scope === 'column' || scope === 'routine' || scope === 'collection') && (
-                      <label className="db-field">
-                        <span>对象名（表/视图/集合/例程）</span>
-                        <input aria-label="权限目标对象" placeholder="* 或对象名" value={targetObject} onChange={(e) => setTargetObject(e.currentTarget.value)} />
-                      </label>
+                      <div className="db-field" style={{ display: 'grid', gap: '4px' }}>
+                        <span>对象名（表/视图/集合/例程）{loadingMetaTables ? '（加载中…）' : metaTables.length > 0 ? `（${metaTables.length} 项）` : ''}</span>
+                        <select
+                          aria-label="选择目标对象"
+                          value={targetObject === '*' || metaTables.includes(targetObject) ? targetObject : ''}
+                          onChange={(e) => {
+                            setTargetObject(e.currentTarget.value);
+                            setColumnPrivMatrix({});
+                          }}
+                        >
+                          <option value="">— 从元数据选择或下方手填 —</option>
+                          <option value="*">*（全部对象）</option>
+                          {metaTables.map((objName) => (
+                            <option key={objName} value={objName}>{objName}</option>
+                          ))}
+                        </select>
+                        <input
+                          aria-label="权限目标对象"
+                          placeholder="* 或手动输入对象名"
+                          value={targetObject}
+                          onChange={(e) => {
+                            setTargetObject(e.currentTarget.value);
+                            setColumnPrivMatrix({});
+                          }}
+                        />
+                      </div>
                     )}
                     {scope === 'column' && (
                       <label className="db-field">
-                        <span>列级范围（逗号分隔）</span>
-                        <input aria-label="权限目标列" placeholder="如 id, name" value={targetColumns} onChange={(e) => setTargetColumns(e.currentTarget.value)} />
+                        <span>列级范围（手动兜底，逗号分隔）</span>
+                        <input aria-label="权限目标列" placeholder="如 id, name（勾选下方矩阵时自动聚合）" value={targetColumns} onChange={(e) => setTargetColumns(e.currentTarget.value)} />
                       </label>
                     )}
                   </div>
 
-                  <div className="db-p3-subblock">
-                    <div className="db-p3-card-head">
-                      <span>权限勾选矩阵</span>
-                      <div className="db-toolbar-group">
-                        <button type="button" className="db-tb-btn" onClick={() => setSelectedPrivs([...availablePrivileges])}>全选</button>
-                        <button type="button" className="db-tb-btn" onClick={() => setSelectedPrivs([])}>清空</button>
+                  {/* Column-Level Privilege Checkbox Matrix */}
+                  {scope === 'column' && targetObject.trim() !== '' && targetObject.trim() !== '*' && (
+                    <div
+                      className="db-priv-matrix"
+                      aria-label="列级权限勾选矩阵容器"
+                      style={{
+                        display: 'grid',
+                        gap: '8px',
+                        padding: '10px',
+                        border: '1px solid var(--divider)',
+                        borderRadius: '8px',
+                        background: 'var(--field)',
+                      }}
+                    >
+                      <div className="db-p3-card-head">
+                        <div className="db-toolbar-group">
+                          <strong>列级权限勾选矩阵 · <code>{targetObject.trim()}</code></strong>
+                          {loadingMetaCols && <Spinner />}
+                          {aggregatedColumnMatrix.columns.length > 0 && (
+                            <Badge tone="info">
+                              已选 {aggregatedColumnMatrix.columns.length} 列 × {aggregatedColumnMatrix.privileges.length} 项权限
+                            </Badge>
+                          )}
+                        </div>
+                        {metaColumns.length > 0 && (
+                          <div className="db-toolbar-group">
+                            <button type="button" className="db-tb-btn" onClick={selectAllColumnMatrix}>矩阵全选</button>
+                            <button type="button" className="db-tb-btn" onClick={clearColumnMatrix}>清空矩阵</button>
+                          </div>
+                        )}
+                      </div>
+
+                      {loadingMetaCols && metaColumns.length === 0 ? (
+                        <p className="db-muted-pad"><Spinner /> 正在加载表列元数据…</p>
+                      ) : metaColumns.length === 0 ? (
+                        <p className="db-muted-chip">未获取到该表的列元数据，可在上方「列级范围」手动输入逗号分隔的列名。</p>
+                      ) : (
+                        <>
+                          <div className="db-p3-table-wrap">
+                            <table className="db-mini-table" aria-label="列级权限矩阵">
+                              <thead>
+                                <tr>
+                                  <th>列名 / 类型</th>
+                                  {COLUMN_PRIVILEGES.map((priv) => {
+                                    const allHave = metaColumns.length > 0 && metaColumns.every((c) => (columnPrivMatrix[c.name] ?? []).includes(priv));
+                                    return (
+                                      <th key={priv}>
+                                        <label className="rd-check" style={{ justifyContent: 'center' }}>
+                                          <input
+                                            type="checkbox"
+                                            aria-label={`按权限全选 ${priv}`}
+                                            checked={allHave}
+                                            onChange={() => togglePrivilegeColumnAll(priv)}
+                                          />
+                                          <span>{priv}</span>
+                                        </label>
+                                      </th>
+                                    );
+                                  })}
+                                  <th>按列操作</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {metaColumns.map((col) => {
+                                  const rowPrivs = columnPrivMatrix[col.name] ?? [];
+                                  const rowAll = COLUMN_PRIVILEGES.every((p) => rowPrivs.includes(p));
+                                  return (
+                                    <tr key={col.name}>
+                                      <td>
+                                        <div className="db-toolbar-group">
+                                          <code>{col.name}</code>
+                                          <small style={{ color: 'var(--muted)', fontFamily: 'var(--mono)' }}>{col.type}</small>
+                                          {col.primaryKey && <Badge tone="warn">PK</Badge>}
+                                        </div>
+                                      </td>
+                                      {COLUMN_PRIVILEGES.map((priv) => (
+                                        <td key={priv} style={{ textAlign: 'center' }}>
+                                          <input
+                                            type="checkbox"
+                                            aria-label={`${col.name} ${priv}`}
+                                            checked={rowPrivs.includes(priv)}
+                                            onChange={() => toggleColumnCell(col.name, priv)}
+                                          />
+                                        </td>
+                                      ))}
+                                      <td>
+                                        <button
+                                          type="button"
+                                          className="db-tb-btn"
+                                          aria-label={`按列全选 ${col.name}`}
+                                          onClick={() => toggleColumnRowAll(col.name)}
+                                        >
+                                          {rowAll ? '取消全选' : '全选该列'}
+                                        </button>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                          {aggregatedColumnMatrix.columns.length > 0 && (
+                            <div style={{ fontSize: '0.75rem', color: 'var(--muted)' }}>
+                              将聚合生成列级变更：列 <code>{aggregatedColumnMatrix.columns.join(', ')}</code> × 权限 <code>{aggregatedColumnMatrix.privileges.join(', ')}</code>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {!(scope === 'column' && metaColumns.length > 0) && (
+                    <div className="db-p3-subblock">
+                      <div className="db-p3-card-head">
+                        <span>权限勾选矩阵</span>
+                        <div className="db-toolbar-group">
+                          <button type="button" className="db-tb-btn" onClick={() => setSelectedPrivs([...availablePrivileges])}>全选</button>
+                          <button type="button" className="db-tb-btn" onClick={() => setSelectedPrivs([])}>清空</button>
+                        </div>
+                      </div>
+                      <div className="db-p3-table-chips">
+                        {availablePrivileges.map((priv) => {
+                          const on = selectedPrivs.includes(priv);
+                          return (
+                            <label key={priv} className={`db-p3-chip${on ? ' is-selected' : ''}`}>
+                              <input
+                                type="checkbox"
+                                checked={on}
+                                onChange={(e) => {
+                                  const checked = e.currentTarget.checked;
+                                  setSelectedPrivs((prev) => (checked ? [...prev, priv] : prev.filter((p) => p !== priv)));
+                                }}
+                              />
+                              <span>{priv}</span>
+                            </label>
+                          );
+                        })}
                       </div>
                     </div>
-                    <div className="db-p3-table-chips">
-                      {availablePrivileges.map((priv) => {
-                        const on = selectedPrivs.includes(priv);
-                        return (
-                          <label key={priv} className={`db-p3-chip${on ? ' is-selected' : ''}`}>
-                            <input
-                              type="checkbox"
-                              checked={on}
-                              onChange={(e) => {
-                                const checked = e.currentTarget.checked;
-                                setSelectedPrivs((prev) => (checked ? [...prev, priv] : prev.filter((p) => p !== priv)));
-                              }}
-                            />
-                            <span>{priv}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
+                  )}
 
                   {roles.length > 0 && (
                     <div className="db-p3-subblock">
@@ -1094,10 +1605,89 @@ export function DbUserAdminPane({
         </Modal>
       )}
 
+      {/* Clone User Modal */}
+      {cloneSource && (
+        <Modal
+          title={`克隆用户 · ${cloneSource.name}${cloneSource.host ? `@${cloneSource.host}` : ''}`}
+          description="基于现有用户快速创建新账户并可选复制全部已授权限；新密码仅在确认执行时通过安全顶层参数传递，绝不落盘或打印到日志。"
+          onDismiss={() => { setCloneSource(undefined); setClonePassword(''); }}
+          busy={previewBusy}
+          className="db-clone-user-modal"
+        >
+          <div className="rd-dialog-body">
+            <Notice tone="info">
+              <span>源用户：<code>{cloneSource.name}{cloneSource.host ? `@${cloneSource.host}` : ''}</code></span>
+            </Notice>
+            <div className="rd-form">
+              <label>
+                新用户名
+                <input
+                  data-focus-initial
+                  aria-label="克隆目标用户名"
+                  placeholder="例如：app_user_v2"
+                  value={cloneTargetUser}
+                  onChange={(e) => setCloneTargetUser(e.currentTarget.value)}
+                />
+              </label>
+              {isMysqlFamily && (
+                <label>
+                  目标允许主机 (Host)
+                  <input
+                    aria-label="克隆目标主机"
+                    placeholder="%"
+                    value={cloneTargetHost}
+                    onChange={(e) => setCloneTargetHost(e.currentTarget.value)}
+                  />
+                </label>
+              )}
+              <label>
+                新用户密码（可选，预览自动脱敏为 ***）
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  aria-label="克隆目标密码"
+                  placeholder="密码绝不落盘或写入日志"
+                  value={clonePassword}
+                  onChange={(e) => setClonePassword(e.currentTarget.value)}
+                />
+              </label>
+              <label className="rd-check">
+                <input
+                  type="checkbox"
+                  aria-label="同时克隆全部权限"
+                  checked={cloneCopyGrants}
+                  onChange={(e) => setCloneCopyGrants(e.currentTarget.checked)}
+                />
+                同时克隆全部权限（包含库/表/列及角色授予）
+              </label>
+            </div>
+            {error && <Notice tone="error">{error}</Notice>}
+          </div>
+          <footer className="rd-dialog-footer">
+            <button
+              type="button"
+              className="rd-button"
+              disabled={previewBusy}
+              onClick={() => { setCloneSource(undefined); setClonePassword(''); }}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="rd-button primary"
+              disabled={previewBusy}
+              onClick={handleCloneSubmit}
+            >
+              {previewBusy ? <Spinner /> : <Eye size={14} aria-hidden="true" />}下一步：预览克隆 DDL
+            </button>
+          </footer>
+        </Modal>
+      )}
+
       {/* Mandatory Sanitized DDL Preview & Confirm Apply Modal */}
       {pendingPreview && (
         <Modal
-          title={`确认权限变更 · ${DB_ADMIN_ACTION_LABELS[pendingPreview.change.action]}`}
+          title={`确认权限变更 · ${getAdminActionLabel(pendingPreview.change.action)}`}
           description="以下为脱敏后的待执行语句预览（密码已替换为 ***），核对无误后点击确认执行。"
           onDismiss={() => setPendingPreview(undefined)}
           busy={applyBusy}

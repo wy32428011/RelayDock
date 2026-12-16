@@ -2,13 +2,17 @@ package jobs
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -137,9 +141,29 @@ func (m *Manager) executeBackup(ctx context.Context, rj *runningJob, job state.D
 	if format == "sqlite_file" && cfg.Engine == "sqlite" {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		// Use SQLite VACUUM INTO for hot consistent snapshot
-		if _, _, vErr := conn.Exec(ctx, "VACUUM INTO "+conn.Dialect().FormatLiteral(tmpPath)); vErr != nil {
-			return nil, rpc.Error("DB_EXPORT_FAILED", "SQLite 物理快照备份失败："+sqlutil.RedactSQL(vErr.Error()))
+		// Run SQLite VACUUM INTO for a hot consistent snapshot without mutating the source file.
+		// Note: executeBackup opens `conn` with forceReadOnly=true (which sets query_only=ON and blocks Exec),
+		// so we open a dedicated handle to execute read-only-source VACUUM INTO directly.
+		quotedTmp := conn.Dialect().FormatLiteral(tmpPath)
+		vacuumOK := false
+		for _, roFlag := range []bool{true, false} {
+			if srcDB, oErr := sql.Open("sqlite", sqliteLocalFileDSN(cfg.FilePath, roFlag)); oErr == nil {
+				if _, vErr := srcDB.ExecContext(ctx, "VACUUM INTO "+quotedTmp); vErr == nil {
+					vacuumOK = true
+				}
+				_ = srcDB.Close()
+			}
+			if vacuumOK {
+				break
+			}
+			_ = os.Remove(tmpPath)
+		}
+		if !vacuumOK {
+			return nil, rpc.Error("DB_EXPORT_FAILED", "SQLite 物理快照备份失败：无法执行 VACUUM INTO 导出一致性快照")
+		}
+		_ = os.Chmod(tmpPath, 0600)
+		if vErr := verifySQLiteFileIntegrity(ctx, tmpPath); vErr != nil {
+			return nil, rpc.Error("DB_EXPORT_FAILED", "SQLite 物理快照完整性校验失败："+vErr.Error())
 		}
 		h, sz, hErr := hashLocalFile(tmpPath)
 		if hErr != nil {
@@ -164,7 +188,14 @@ func (m *Manager) executeBackup(ctx context.Context, rj *runningJob, job state.D
 
 		lastProgress := time.Now()
 		var dumpErr error
-		tablesCount, totalRows, dumpErr = driver.DumpSQLWithOptions(ctx, conn, spec.DatabaseName, spec.SchemaName, objects, driver.DumpOptions{IncludeData: includeData}, outWriter, func(table string, rows, written int64) {
+		tablesCount, totalRows, dumpErr = driver.DumpSQLWithOptions(ctx, conn, spec.DatabaseName, spec.SchemaName, objects, driver.DumpOptions{
+			IncludeData:      includeData,
+			IncludeViews:     opts.IncludeViews,
+			IncludeRoutines:  opts.IncludeRoutines,
+			IncludeTriggers:  opts.IncludeTriggers,
+			IncludeEvents:    opts.IncludeEvents,
+			IncludeSequences: opts.IncludeSequences,
+		}, outWriter, func(table string, rows, written int64) {
 			if time.Since(lastProgress) >= 250*time.Millisecond {
 				lastProgress = time.Now()
 				if updated, ok := m.transition(job.ID, state.DbJobStateRunning, "backing_up", fmt.Sprintf("正在备份表 %s（累计 %d 行）", table, rows), 55); ok {
@@ -218,8 +249,7 @@ func (m *Manager) executeBackup(ctx context.Context, rj *runningJob, job state.D
 		m.appendLog(job.ID, "warn", "备份文件已写入但元数据入库失败："+saveErr.Error())
 	}
 
-	m.appendLog(job.ID, "info", fmt.Sprintf("备份完成：%d 张表，%d 行，%d 字节，SHA-256=%s", tablesCount, totalRows, totalBytes, digest[:16]+"..."))
-	return map[string]any{
+	summary := map[string]any{
 		"backupId":   rec.ID,
 		"outputName": filepath.Base(destPath),
 		"format":     format,
@@ -227,13 +257,38 @@ func (m *Manager) executeBackup(ctx context.Context, rj *runningJob, job state.D
 		"rows":       totalRows,
 		"bytes":      totalBytes,
 		"sha256":     digest,
-	}, nil
+	}
+
+	// Automatically enforce retention policy if configured on BackupJobOptions.
+	if saveErr == nil && (opts.RetentionMaxCount != nil || opts.RetentionMaxDays != nil) {
+		pruneRes, pErr := PruneBackups(ctx, m.store, m.dataDir, BackupPruneParams{
+			ConnectionID: spec.SourceConnectionID,
+			DatabaseName: spec.DatabaseName,
+			KeepCount:    opts.RetentionMaxCount,
+			KeepDays:     opts.RetentionMaxDays,
+			DryRun:       false,
+			DeleteFiles:  true,
+		}, false)
+		if pErr != nil {
+			m.appendLog(job.ID, "warn", "备份保留策略自动清理遇到警告："+pErr.Error())
+		} else if pruneRes.PrunedCount > 0 {
+			summary["prunedCount"] = pruneRes.PrunedCount
+			summary["prunedIds"] = pruneRes.PrunedIDs
+			summary["freedBytes"] = pruneRes.FreedBytes
+			m.appendLog(job.ID, "info", fmt.Sprintf("已按保留策略自动清理 %d 份过期备份（释放 %d 字节）", pruneRes.PrunedCount, pruneRes.FreedBytes))
+		}
+	}
+
+	m.appendLog(job.ID, "info", fmt.Sprintf("备份完成：%d 张表，%d 行，%d 字节，SHA-256=%s", tablesCount, totalRows, totalBytes, digest[:16]+"..."))
+	return summary, nil
 }
 
 func (m *Manager) resolveBackupDestPath(spec JobSpec, connID, ext string) (string, error) {
 	dbPart := sanitizeFilePart(nonEmptyOr(spec.DatabaseName, "database"))
-	ts := time.Now().UTC().Format("20060102-150405")
-	fileName := fmt.Sprintf("%s-%s%s", dbPart, ts, ext)
+	ts := time.Now().UTC().Format("20060102-150405.000")
+	var suffixBytes [4]byte
+	_, _ = rand.Read(suffixBytes[:])
+	fileName := fmt.Sprintf("%s-%s-%s%s", dbPart, ts, hex.EncodeToString(suffixBytes[:]), ext)
 
 	if strings.TrimSpace(spec.OutputToken) != "" {
 		dest := strings.TrimSpace(spec.OutputToken)
@@ -263,9 +318,14 @@ func (m *Manager) executeRestore(ctx context.Context, rj *runningJob, job state.
 
 	dropExisting := spec.RestoreOptions != nil && spec.RestoreOptions.DropExisting
 
-	sourcePath, err := m.resolveRestoreSourcePath(ctx, spec)
+	sourcePath, backupFormat, err := m.resolveRestoreSourceInfo(ctx, spec)
 	if err != nil {
 		return nil, 0, err
+	}
+
+	isSQLitePhysical, magicErr := isSQLitePhysicalBackup(sourcePath, backupFormat)
+	if magicErr != nil {
+		return nil, 0, magicErr
 	}
 
 	var filterObjs []string
@@ -276,8 +336,16 @@ func (m *Manager) executeRestore(ctx context.Context, rj *runningJob, job state.
 	}
 
 	if mode == "extract_sql" {
+		if isSQLitePhysical {
+			return nil, 0, rpc.Error("BAD_PARAMS", "SQLite 物理快照备份（.db）不支持 extract_sql 文本提取，请直接执行还原或先打开该 SQLite 文件进行逻辑转储")
+		}
 		summary, exErr := m.executeExtractSQL(ctx, job, spec, sourcePath, filterObjs, dropExisting)
 		return summary, 0, exErr
+	}
+
+	if isSQLitePhysical {
+		summary, sErr := m.executeRestoreSQLiteFile(ctx, job, spec, sourcePath)
+		return summary, 0, sErr
 	}
 
 	if _, ok := m.transition(job.ID, state.DbJobStatePreflight, "preflight", "正在打开备份文件并建立目标连接...", 5); !ok {
@@ -561,20 +629,215 @@ func (m *Manager) executeExtractSQL(ctx context.Context, job state.DbJob, spec J
 }
 
 func (m *Manager) resolveRestoreSourcePath(ctx context.Context, spec JobSpec) (string, error) {
+	path, _, err := m.resolveRestoreSourceInfo(ctx, spec)
+	return path, err
+}
+
+func (m *Manager) resolveRestoreSourceInfo(ctx context.Context, spec JobSpec) (string, string, error) {
 	if strings.TrimSpace(spec.SourceToken) != "" {
-		return strings.TrimSpace(spec.SourceToken), nil
+		format := ""
+		if spec.BackupOptions != nil {
+			format = strings.TrimSpace(spec.BackupOptions.Format)
+		}
+		return strings.TrimSpace(spec.SourceToken), format, nil
 	}
 	if spec.RestoreOptions != nil && strings.TrimSpace(spec.RestoreOptions.BackupID) != "" {
 		rec, err := m.store.GetDbBackup(ctx, spec.RestoreOptions.BackupID)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		if strings.HasPrefix(rec.StoragePath, "remote://") {
-			return "", rpc.Error("BAD_PARAMS", "所选备份位于远端主机，请使用 executionLocation: 'remote_host' 还原")
+			return "", "", rpc.Error("BAD_PARAMS", "所选备份位于远端主机，请使用 executionLocation: 'remote_host' 还原")
 		}
-		return rec.StoragePath, nil
+		return rec.StoragePath, rec.Format, nil
 	}
-	return "", rpc.Error("BAD_PARAMS", "还原任务需要提供本地备份文件（sourceToken）或备份记录 ID（restoreOptions.backupId）")
+	return "", "", rpc.Error("BAD_PARAMS", "还原任务需要提供本地备份文件（sourceToken）或备份记录 ID（restoreOptions.backupId）")
+}
+
+var sqlite3MagicHeader = []byte("SQLite format 3\x00")
+
+func isSQLitePhysicalBackup(filePath, formatHint string) (bool, error) {
+	if strings.EqualFold(strings.TrimSpace(formatHint), "sqlite_file") {
+		return true, nil
+	}
+	f, root, _, err := ioengine.OpenLocalFileRoot(filePath)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		_ = f.Close()
+		_ = root.Close()
+	}()
+	var hdr [16]byte
+	n, _ := io.ReadFull(f, hdr[:])
+	if n == len(sqlite3MagicHeader) && bytes.Equal(hdr[:], sqlite3MagicHeader) {
+		return true, nil
+	}
+	return false, nil
+}
+
+func sqliteLocalFileDSN(path string, readOnly bool) string {
+	slash := filepath.ToSlash(path)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	mode := "rwc"
+	if readOnly {
+		mode = "ro"
+	}
+	q := url.Values{
+		"mode":    {mode},
+		"_pragma": {"busy_timeout(5000)", "trusted_schema(0)"},
+	}
+	return (&url.URL{Scheme: "file", Path: slash, RawQuery: q.Encode()}).String()
+}
+
+func verifySQLiteFileIntegrity(ctx context.Context, dbPath string) error {
+	db, err := sql.Open("sqlite", sqliteLocalFileDSN(dbPath, true))
+	if err != nil {
+		return rpc.Error("DB_QUERY_FAILED", "无法打开 SQLite 物理备份文件进行完整性校验")
+	}
+	defer db.Close()
+	var res string
+	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&res); err != nil {
+		return rpc.Error("DB_QUERY_FAILED", "SQLite 物理备份文件完整性检查失败："+sqlutil.RedactSQL(err.Error()))
+	}
+	if !strings.EqualFold(strings.TrimSpace(res), "ok") {
+		return rpc.Error("DB_QUERY_FAILED", "SQLite 物理备份文件完整性异常："+res)
+	}
+	return nil
+}
+
+func (m *Manager) executeRestoreSQLiteFile(ctx context.Context, job state.DbJob, spec JobSpec, sourcePath string) (map[string]any, error) {
+	if _, ok := m.transition(job.ID, state.DbJobStatePreflight, "preflight", "正在校验 SQLite 物理备份完整性并准备目标路径...", 10); !ok {
+		return nil, errors.New("无法更新任务状态")
+	}
+
+	connID := m.writeTargetConnID(spec)
+	cfg, err := m.resolve(ctx, connID, spec.DatabaseName, spec.SchemaName, false)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Dialer != nil && cfg.Dialer.Close != nil {
+		defer cfg.Dialer.Close()
+	}
+	if cfg.ReadOnly {
+		return nil, rpc.Error("DB_READ_ONLY", "目标数据库连接处于只读模式，禁止执行还原任务")
+	}
+	if !strings.EqualFold(cfg.Engine, "sqlite") {
+		return nil, rpc.Error("BAD_PARAMS", "SQLite 物理备份文件（sqlite_file / .db）仅允许还原至 SQLite 目标连接")
+	}
+
+	var targetPath string
+	if cfg.ManagedRemoteSnapshot {
+		targetPath, err = driver.ValidateManagedRemoteSQLitePath(cfg.FilePath, m.dataDir, cfg.ConnectionID)
+	} else {
+		targetPath, err = driver.ValidateSQLitePath(cfg.FilePath, m.dataDir)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Verify source SQLite file header + PRAGMA integrity_check before touching target.
+	if err := verifySQLiteFileIntegrity(ctx, sourcePath); err != nil {
+		return nil, err
+	}
+
+	if _, ok := m.transition(job.ID, state.DbJobStateRunning, "restoring", "正在安全写入并验证 SQLite 物理数据库...", 45); !ok {
+		return nil, errors.New("无法更新任务状态")
+	}
+	m.appendLog(job.ID, "info", fmt.Sprintf("开始物理还原 SQLite 备份 %s -> %s", filepath.Base(sourcePath), filepath.Base(targetPath)))
+
+	targetDir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(targetDir, 0700); err != nil {
+		return nil, rpc.Error("INTERNAL", "无法创建目标 SQLite 所在目录")
+	}
+	tmp, err := os.CreateTemp(targetDir, ".rd-sqlite-restore-*.db.tmp")
+	if err != nil {
+		return nil, rpc.Error("INTERNAL", "无法创建 SQLite 还原临时文件")
+	}
+	tmpPath := tmp.Name()
+	_ = tmp.Close()
+	_ = os.Remove(tmpPath)
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	// Prefer VACUUM INTO for a compacted, consistent single-file image; fall back to streaming file copy if VACUUM INTO is disallowed.
+	vacuumed := false
+	if srcDB, oErr := sql.Open("sqlite", sqliteLocalFileDSN(sourcePath, true)); oErr == nil {
+		quotedTmp := "'" + strings.ReplaceAll(tmpPath, "'", "''") + "'"
+		if _, vErr := srcDB.ExecContext(ctx, "VACUUM INTO "+quotedTmp); vErr == nil {
+			vacuumed = true
+		}
+		_ = srcDB.Close()
+	}
+	if !vacuumed {
+		sf, root, _, oErr := ioengine.OpenLocalFileRoot(sourcePath)
+		if oErr != nil {
+			return nil, oErr
+		}
+		dst, cErr := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if cErr != nil {
+			_ = sf.Close()
+			_ = root.Close()
+			return nil, rpc.Error("INTERNAL", "无法写入 SQLite 还原临时文件")
+		}
+		_, cpErr := io.Copy(dst, sf)
+		syncErr := dst.Sync()
+		closeErr := dst.Close()
+		_ = sf.Close()
+		_ = root.Close()
+		if cpErr != nil || syncErr != nil || closeErr != nil {
+			return nil, rpc.Error("INTERNAL", "复制 SQLite 物理备份文件失败")
+		}
+	}
+	_ = os.Chmod(tmpPath, 0600)
+
+	// Re-verify integrity of the staged destination file before atomic replacement.
+	if err := verifySQLiteFileIntegrity(ctx, tmpPath); err != nil {
+		return nil, err
+	}
+	digest, totalBytes, err := hashLocalFile(tmpPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, ok := m.transition(job.ID, state.DbJobStateVerifying, "verifying", "完整性校验通过，正在释放连接句柄并原子替换目标 SQLite 文件...", 85); !ok {
+		return nil, errors.New("无法更新任务状态")
+	}
+
+	// Close all active PinnedSessions and evict MetaPool entries for this connection BEFORE
+	// deleting WAL/SHM sidecars or renaming the database file (prevents stale inodes on Linux
+	// and file-in-use rename errors on Windows).
+	if m.closeConn != nil && connID != "" {
+		m.closeConn(connID)
+		m.appendLog(job.ID, "info", "已关闭目标 SQLite 连接的活跃会话并释放连接池句柄")
+	}
+
+	// Clean stale WAL/SHM/journal sidecars before atomic rename so SQLite opens the fresh image cleanly.
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		_ = os.Remove(targetPath + suffix)
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return nil, rpc.Error("INTERNAL", "原子替换目标 SQLite 数据库文件失败")
+	}
+	keep = true
+
+	m.appendLog(job.ID, "info", fmt.Sprintf("SQLite 物理还原完成：%s（%d 字节，PRAGMA integrity_check = ok）", filepath.Base(targetPath), totalBytes))
+	return map[string]any{
+		"mode":       "sqlite_file",
+		"format":     "sqlite_file",
+		"sourceName": filepath.Base(sourcePath),
+		"targetName": filepath.Base(targetPath),
+		"bytes":      totalBytes,
+		"sha256":     digest,
+		"integrity":  "ok",
+		"vacuumed":   vacuumed,
+	}, nil
 }
 
 func openBackupSQLReader(filePath string) (io.Reader, func(), int64, error) {

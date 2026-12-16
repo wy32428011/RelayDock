@@ -84,6 +84,9 @@ type ChangeSpec struct {
 	Privileges      []string `json:"privileges,omitempty"`
 	WithGrantOption bool     `json:"withGrantOption,omitempty"`
 	RedisACLRules   []string `json:"redisAclRules,omitempty"`
+	SourceUser      string   `json:"sourceUser,omitempty"`
+	SourceHost      string   `json:"sourceHost,omitempty"`
+	CopyGrants      *bool    `json:"copyGrants,omitempty"`
 	IfExists        bool     `json:"ifExists,omitempty"`
 	IfNotExists     bool     `json:"ifNotExists,omitempty"`
 }

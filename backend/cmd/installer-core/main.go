@@ -85,6 +85,9 @@ func run() error {
 	defer dbSvc.Close()
 	go func() { <-ctx.Done(); _ = os.Stdin.Close() }()
 	return srv.Serve(ctx, os.Stdin, func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+		if !dbms.IsAllowedWhileLocked(method) && st.IsAppLocked() {
+			return nil, dbms.ErrAppLocked()
+		}
 		switch {
 		case method == "hello":
 			return map[string]any{
@@ -101,6 +104,20 @@ func run() error {
 					"db.diff", "db.datagen", "db.monitor", "db.admin", "db.search",
 					"db.model", "db.bi", "db.automation",
 					"db.workspace", "db.workspace.sync", "db.workspace.ncx", "db.es", "db.driver.catalog",
+					"db.query.lint", "db.query.profile", "db.console", "db.monitor.slowQueries", "db.connection.presets",
+					"db.routine.execute", "db.meta.partitions", "db.meta.tableOptions", "db.meta.oracleEnterprise",
+					"db.mongo.advanced", "db.mongo.backup", "db.mongo.diff",
+					"db.redis.advancedTypes", "db.redis.memoryAnalyze", "db.redis.snapshot", "db.redis.keySync",
+					"db.httpTunnel", "db.proxy",
+					"db.import.bulkFastPath", "db.import.fixedWidth", "db.import.multiSheet", "db.import.errorFile",
+					"db.io.nosql", "db.diff.bidirectional", "db.diff.dataRows", "db.transfer.fullObjects",
+					"db.backup.prune", "db.doc.generate",
+					"db.model.validate", "db.model.convert", "db.model.layers",
+					"db.bi.pushdown", "db.bi.calculatedFields", "db.bi.multiPage",
+					"db.monitor.setVariable", "db.monitor.alertRules",
+					"db.admin.cloneUser", "db.admin.deepGrants",
+					"db.workspace.exportNcx", "db.workspace.ncxBlowfish",
+					"security.lock",
 					"db.engine.sqlite", "db.engine.mysql", "db.engine.mariadb", "db.engine.postgresql",
 					"db.engine.redis", "db.engine.mssql", "db.engine.oracle", "db.engine.mongodb",
 					"db.engine.tidb", "db.engine.oceanbase_mysql", "db.engine.oceanbase_oracle",
@@ -108,6 +125,8 @@ func run() error {
 					"db.engine.dm", "db.engine.elasticsearch",
 				},
 			}, nil
+		case strings.HasPrefix(method, "security.lock."):
+			return dbSvc.HandleSecurityLock(ctx, method, raw)
 		case method == "catalog.list" || strings.HasPrefix(method, "resource."):
 			return as.Handle(ctx, method, raw)
 		case strings.HasPrefix(method, "operation."):

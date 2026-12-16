@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
-  AlertTriangle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronDown, ChevronRight,
-  Code2, Copy, Download, FileBox, GitBranch, Key, Layers, Lock, Play, Plus, RefreshCw,
-  Save, Search, ShieldCheck, Table2, Trash2, TreePine, Upload,
+  AlertTriangle, Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowRightLeft, ArrowUp, ChevronDown, ChevronRight,
+  Code2, Copy, Download, FileBox, GitBranch, GitCompare, Key, Layers, Lock, Play, Plus, RefreshCw,
+  RotateCcw, Save, Search, ShieldCheck, Table2, Trash2, TreePine, Upload,
 } from 'lucide-react';
 import type {
   Bridge,
   DbConnection,
+  DbMongoCollectionKind,
+  DbMongoDiffResult,
   DbMongoGridFsFile,
   DbMongoIndexInfo,
   DbMongoMutateOp,
+  DbMongoTimeSeriesGranularity,
+  DbMongoTransferResult,
   DbMongoValidationAction,
   DbMongoValidationLevel,
   DbSessionSummary,
@@ -20,7 +24,7 @@ import { writeClipboardText } from '../../lib/clipboard';
 import { Badge, EmptyState, Modal, Notice, Spinner } from '../../ui';
 import { isDangerousConfirmationError, isMongoEmptyFilter, sanitizeDefaultFileName, splitFileNameExt } from './utils';
 
-type MongoSubTab = 'documents' | 'aggregate' | 'indexes' | 'gridfs';
+export type MongoSubTab = 'documents' | 'aggregate' | 'indexes' | 'gridfs' | 'diff_transfer';
 type MongoDocView = 'tree' | 'json' | 'table';
 
 const AGG_STAGE_TEMPLATES: ReadonlyArray<{ operator: string; label: string; template: string }> = [
@@ -119,10 +123,13 @@ function JsonTreeNode({ label, value, depth = 0 }: { label: string; value: unkno
 export interface DbMongoPaneProps {
   api: Bridge;
   connection: DbConnection;
+  connections?: DbConnection[];
   session?: DbSessionSummary;
   database: string;
   collection?: string;
   initialSubTab?: MongoSubTab;
+  createCollectionNonce?: number;
+  onCollectionCreated?: (name: string, kind: DbMongoCollectionKind) => void;
   onEnsureSession: () => Promise<DbSessionSummary>;
   onLog?: (level: 'info' | 'warn' | 'error' | 'success', source: string, text: string) => void;
 }
@@ -130,10 +137,13 @@ export interface DbMongoPaneProps {
 export function DbMongoPane({
   api,
   connection,
+  connections,
   session,
   database,
   collection: initialCollection = '',
   initialSubTab = 'documents',
+  createCollectionNonce,
+  onCollectionCreated,
   onEnsureSession,
   onLog,
 }: DbMongoPaneProps) {
@@ -203,31 +213,110 @@ export function DbMongoPane({
   const [loadingGrid, setLoadingGrid] = useState(false);
   const [deleteGridTarget, setDeleteGridTarget] = useState<DbMongoGridFsFile>();
 
+  // Wave R2: Create Collection modal state
+  const [createCollOpen, setCreateCollOpen] = useState(false);
+  const [createCollName, setCreateCollName] = useState('');
+  const [createCollKind, setCreateCollKind] = useState<DbMongoCollectionKind>('standard');
+  const [cappedSizeBytes, setCappedSizeBytes] = useState('10485760');
+  const [cappedMaxDocs, setCappedMaxDocs] = useState('');
+  const [tsTimeField, setTsTimeField] = useState('timestamp');
+  const [tsMetaField, setTsMetaField] = useState('');
+  const [tsGranularity, setTsGranularity] = useState<DbMongoTimeSeriesGranularity>('seconds');
+  const [tsExpireAfterSeconds, setTsExpireAfterSeconds] = useState('');
+  const [viewOn, setViewOn] = useState('');
+  const [viewPipelineJson, setViewPipelineJson] = useState('[\n  { "$match": {} }\n]');
+  const [createUseValidator, setCreateUseValidator] = useState(false);
+  const [createValidatorJson, setCreateValidatorJson] = useState('{\n  "$jsonSchema": {\n    "bsonType": "object",\n    "required": []\n  }\n}');
+  const [createValLevel, setCreateValLevel] = useState<DbMongoValidationLevel>('moderate');
+  const [createValAction, setCreateValAction] = useState<DbMongoValidationAction>('error');
+  const lastCreateNonceRef = useRef<number | undefined>(undefined);
+
+  // Wave R2: Collection Diff & Transfer state
+  const mongoConnections = useMemo(() => {
+    const list = (connections ?? []).filter((c) => c.engine === 'mongodb');
+    return list.some((c) => c.id === connection.id) ? list : [connection, ...list];
+  }, [connection, connections]);
+  const defaultTargetConn = useMemo(
+    () => mongoConnections.find((c) => c.id !== connection.id) ?? connection,
+    [connection, mongoConnections],
+  );
+  const [targetConnId, setTargetConnId] = useState(defaultTargetConn.id);
+  const [targetDb, setTargetDb] = useState(defaultTargetConn.databaseName || database);
+  const [targetColl, setTargetColl] = useState(initialCollection || '');
+  const [compareIndexes, setCompareIndexes] = useState(true);
+  const [compareValidation, setCompareValidation] = useState(true);
+  const [compareDocuments, setCompareDocuments] = useState(true);
+  const [diffMaxDocs, setDiffMaxDocs] = useState('200');
+  const [diffResult, setDiffResult] = useState<DbMongoDiffResult>();
+  const [diffStatusFilter, setDiffStatusFilter] = useState<'all' | 'insert' | 'update' | 'delete'>('all');
+  const [diffBusy, setDiffBusy] = useState(false);
+  const [transferMode, setTransferMode] = useState<'insert' | 'upsert'>('upsert');
+  const [transferCopyIndexes, setTransferCopyIndexes] = useState(true);
+  const [transferCopyValidation, setTransferCopyValidation] = useState(true);
+  const [transferDropTarget, setTransferDropTarget] = useState(false);
+  const [transferFilterJson, setTransferFilterJson] = useState('');
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [transferResult, setTransferResult] = useState<DbMongoTransferResult>();
+  const [transferConfirmOpen, setTransferConfirmOpen] = useState(false);
+
+  // Wave R2: EJSON Backup & Restore state
+  const [ejsonBackupOpen, setEjsonBackupOpen] = useState(false);
+  const [ejsonBackupScope, setEjsonBackupScope] = useState<'all' | 'current'>('all');
+  const [ejsonBackupIncludeIndexes, setEjsonBackupIncludeIndexes] = useState(true);
+  const [ejsonBackupIncludeValidation, setEjsonBackupIncludeValidation] = useState(true);
+  const [ejsonBackupCompress, setEjsonBackupCompress] = useState(true);
+  const [ejsonRestoreOpen, setEjsonRestoreOpen] = useState(false);
+  const [ejsonRestoreToken, setEjsonRestoreToken] = useState('');
+  const [ejsonRestoreFileName, setEjsonRestoreFileName] = useState('');
+  const [ejsonRestoreDropExisting, setEjsonRestoreDropExisting] = useState(false);
+  const [ejsonRestoreDropConfirmed, setEjsonRestoreDropConfirmed] = useState(false);
+  const [ejsonRestoreIndexes, setEjsonRestoreIndexes] = useState(true);
+  const [ejsonRestoreValidation, setEjsonRestoreValidation] = useState(true);
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
 
   const readOnly = Boolean(connection.readOnly || session?.readOnly);
 
+  const refreshCollections = useCallback(async () => {
+    try {
+      const res = await api.call('db.meta.listObjects', {
+        connectionId: connection.id,
+        ...(session?.sessionId ? { sessionId: session.sessionId } : {}),
+        database,
+        kind: 'collection',
+        limit: 500,
+      });
+      const names = (res.items ?? []).map((i) => i.name);
+      setCollections(names);
+      setCollection((prev) => (prev || names[0] || ''));
+    } catch {
+      /* best-effort collection listing */
+    }
+  }, [api, connection.id, database, session?.sessionId]);
+
   // Load collections list
   useEffect(() => {
-    let live = true;
-    api.call('db.meta.listObjects', {
-      connectionId: connection.id,
-      ...(session?.sessionId ? { sessionId: session.sessionId } : {}),
-      database,
-      kind: 'collection',
-      limit: 500,
-    })
-      .then((res) => {
-        if (!live) return;
-        const names = (res.items ?? []).map((i) => i.name);
-        setCollections(names);
-        if (!collection && names.length > 0) setCollection(names[0]);
-      })
-      .catch(() => {});
-    return () => { live = false; };
-  }, [api, connection.id, database, session?.sessionId]);
+    void refreshCollections();
+  }, [refreshCollections]);
+
+  // Keep targetColl synced when collection initializes and targetColl is empty
+  useEffect(() => {
+    if (collection && !targetColl) {
+      setTargetColl(collection);
+    }
+  }, [collection, targetColl]);
+
+  // Open Create Collection modal when triggered externally from Explorer
+  useEffect(() => {
+    if (createCollectionNonce && createCollectionNonce !== lastCreateNonceRef.current) {
+      lastCreateNonceRef.current = createCollectionNonce;
+      if (!readOnly) {
+        setCreateCollOpen(true);
+      }
+    }
+  }, [createCollectionNonce, readOnly]);
 
   const runFind = useCallback(async (opts?: { nextSkip?: number; nextLimit?: number; explain?: boolean }) => {
     if (!collection.trim()) return;
@@ -581,6 +670,318 @@ export function DbMongoPane({
     }
   }
 
+  async function handleCreateCollection(e: FormEvent) {
+    e.preventDefault();
+    if (readOnly || busy) return;
+    const trimmedName = createCollName.trim();
+    if (!trimmedName) {
+      setError('请填写集合名称。');
+      return;
+    }
+    let sizeBytesNum: number | undefined;
+    let maxDocsNum: number | undefined;
+    let expireNum: number | undefined;
+
+    if (createCollKind === 'capped') {
+      const parsedSize = Number(cappedSizeBytes);
+      if (!Number.isFinite(parsedSize) || parsedSize <= 0) {
+        setError('固定集合大小（字节）必须为大于 0 的数字。');
+        return;
+      }
+      sizeBytesNum = Math.floor(parsedSize);
+      if (cappedMaxDocs.trim()) {
+        const parsedMax = Number(cappedMaxDocs);
+        if (!Number.isFinite(parsedMax) || parsedMax <= 0) {
+          setError('最大文档数必须为大于 0 的整数。');
+          return;
+        }
+        maxDocsNum = Math.floor(parsedMax);
+      }
+    } else if (createCollKind === 'timeseries') {
+      if (!tsTimeField.trim()) {
+        setError('时间序列集合必须填写时间字段名（timeField）。');
+        return;
+      }
+      if (tsExpireAfterSeconds.trim()) {
+        const parsedExp = Number(tsExpireAfterSeconds);
+        if (!Number.isFinite(parsedExp) || parsedExp < 0) {
+          setError('过期秒数（expireAfterSeconds）须为非负整数。');
+          return;
+        }
+        expireNum = Math.floor(parsedExp);
+      }
+    } else if (createCollKind === 'view') {
+      if (!viewOn.trim()) {
+        setError('创建视图必须指定源集合（viewOn）。');
+        return;
+      }
+      try {
+        const parsed = JSON.parse(viewPipelineJson.trim() || '[]');
+        if (!Array.isArray(parsed)) {
+          setError('视图聚合管道（pipelineJson）必须为 JSON 数组。');
+          return;
+        }
+      } catch {
+        setError('视图聚合管道 JSON 语法有误，请检查后重试。');
+        return;
+      }
+    }
+
+    if (createCollKind !== 'view' && createUseValidator && createValidatorJson.trim()) {
+      try {
+        JSON.parse(createValidatorJson);
+      } catch {
+        setError('JSON Schema 校验规则语法有误，请检查后重试。');
+        return;
+      }
+    }
+
+    setBusy(true);
+    setError('');
+    setFeedback('');
+    try {
+      const activeSession = session ?? await onEnsureSession();
+      const res = await api.call('db.mongo.createCollection', {
+        sessionId: activeSession.sessionId,
+        database,
+        name: trimmedName,
+        kind: createCollKind,
+        ...(createCollKind === 'capped' ? {
+          cappedSizeBytes: sizeBytesNum,
+          ...(maxDocsNum !== undefined ? { cappedMaxDocs: maxDocsNum } : {}),
+        } : {}),
+        ...(createCollKind === 'timeseries' ? {
+          timeField: tsTimeField.trim(),
+          ...(tsMetaField.trim() ? { metaField: tsMetaField.trim() } : {}),
+          granularity: tsGranularity,
+          ...(expireNum !== undefined ? { expireAfterSeconds: expireNum } : {}),
+        } : {}),
+        ...(createCollKind === 'view' ? {
+          viewOn: viewOn.trim(),
+          pipelineJson: viewPipelineJson.trim() || '[]',
+        } : {}),
+        ...(createCollKind !== 'view' && createUseValidator && createValidatorJson.trim() ? {
+          validatorJson: createValidatorJson.trim(),
+          validationLevel: createValLevel,
+          validationAction: createValAction,
+        } : {}),
+      });
+      setCreateCollOpen(false);
+      setCreateCollName('');
+      setCollections((prev) => (prev.includes(res.name) ? prev : [...prev, res.name]));
+      setCollection(res.name);
+      const summary = `已创建集合 ${res.name}（类型：${res.kind}，耗时 ${res.elapsedMs} ms）。`;
+      setFeedback(summary);
+      onLog?.('success', `${database}`, summary);
+      onCollectionCreated?.(res.name, res.kind);
+      void refreshCollections();
+    } catch (cause) {
+      setError(faultText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const targetConn = useMemo(
+    () => mongoConnections.find((c) => c.id === targetConnId),
+    [mongoConnections, targetConnId],
+  );
+  const targetReadOnly = Boolean(targetConn?.readOnly);
+
+  async function handleRunDiff() {
+    if (!collection.trim()) {
+      setError('请先选择源集合。');
+      return;
+    }
+    if (!targetConnId || !targetDb.trim() || !targetColl.trim()) {
+      setError('请完整选择目标 MongoDB 连接、目标库与目标集合。');
+      return;
+    }
+    const parsedMax = Number(diffMaxDocs);
+    const maxDocs = Number.isFinite(parsedMax) ? Math.min(1000, Math.max(1, Math.floor(parsedMax))) : 200;
+    setDiffBusy(true);
+    setError('');
+    setFeedback('');
+    try {
+      const res = await api.call('db.mongo.diff', {
+        sourceConnectionId: connection.id,
+        sourceDatabase: database,
+        sourceCollection: collection.trim(),
+        targetConnectionId: targetConnId,
+        targetDatabase: targetDb.trim(),
+        targetCollection: targetColl.trim(),
+        compareIndexes,
+        compareValidation,
+        compareDocuments,
+        maxDocs,
+      });
+      setDiffResult(res);
+      setDiffStatusFilter('all');
+      const summary = `集合对比完成：新增 ${res.docStats.inserted}，修改 ${res.docStats.updated}，删除 ${res.docStats.deleted}，一致 ${res.docStats.identical}（${res.elapsedMs} ms）。`;
+      setFeedback(summary);
+      onLog?.('info', `${database}.${collection}`, summary);
+    } catch (cause) {
+      setError(faultText(cause));
+    } finally {
+      setDiffBusy(false);
+    }
+  }
+
+  async function handleRunTransfer(confirmed = false) {
+    if (!collection.trim()) {
+      setError('请先选择源集合。');
+      return;
+    }
+    if (!targetConnId || !targetDb.trim() || !targetColl.trim()) {
+      setError('请完整选择目标 MongoDB 连接、目标库与目标集合。');
+      return;
+    }
+    if (targetReadOnly) {
+      setError('目标 MongoDB 连接处于只读模式，禁止执行迁移写入。');
+      return;
+    }
+    if (transferFilterJson.trim()) {
+      try {
+        JSON.parse(transferFilterJson);
+      } catch {
+        setError('迁移筛选条件 JSON 语法有误，请检查后重试。');
+        return;
+      }
+    }
+    if (transferDropTarget && !confirmed) {
+      setTransferConfirmOpen(true);
+      return;
+    }
+    setTransferBusy(true);
+    setError('');
+    setFeedback('');
+    try {
+      const res = await api.call('db.mongo.transfer', {
+        sourceConnectionId: connection.id,
+        sourceDatabase: database,
+        sourceCollection: collection.trim(),
+        targetConnectionId: targetConnId,
+        targetDatabase: targetDb.trim(),
+        targetCollection: targetColl.trim(),
+        mode: transferMode,
+        copyIndexes: transferCopyIndexes,
+        copyValidation: transferCopyValidation,
+        dropTarget: transferDropTarget,
+        ...(transferFilterJson.trim() ? { filterJson: transferFilterJson.trim() } : {}),
+        ...(confirmed ? { confirmed: true } : {}),
+      });
+      setTransferConfirmOpen(false);
+      setTransferResult(res);
+      const summary = `集合迁移完成：写入 ${res.copiedDocs} 条文档，复制 ${res.copiedIndexes} 个索引${res.validationCopied ? '，已同步校验规则' : ''}（${res.elapsedMs} ms）。`;
+      setFeedback(summary);
+      onLog?.('success', `${database}.${collection}`, summary);
+    } catch (cause) {
+      const code = extractFaultCode(cause);
+      if (!confirmed && isDangerousConfirmationError(code)) {
+        setTransferConfirmOpen(true);
+      } else {
+        setError(faultText(cause));
+      }
+    } finally {
+      setTransferBusy(false);
+    }
+  }
+
+  async function handleEjsonBackup(e: FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    setFeedback('');
+    try {
+      const picked = await api.call('dialog.pick', {
+        purpose: 'dbBackupSave',
+        defaultName: sanitizeDefaultFileName(database, ejsonBackupCompress ? '.ejson.gz' : '.ejson', 'mongo_backup'),
+      });
+      if (!picked) return;
+      const activeSession = session ?? await onEnsureSession();
+      const targetCollections = ejsonBackupScope === 'current' && collection.trim() ? [collection.trim()] : undefined;
+      const res = await api.call('db.mongo.backup', {
+        sessionId: activeSession.sessionId,
+        database,
+        ...(targetCollections ? { collections: targetCollections } : {}),
+        outputToken: picked.token,
+        includeIndexes: ejsonBackupIncludeIndexes,
+        includeValidation: ejsonBackupIncludeValidation,
+        compress: ejsonBackupCompress,
+      });
+      setEjsonBackupOpen(false);
+      const summary = `EJSON 备份完成（${picked.name}）：${res.collections} 个集合，${res.documents} 条文档，写入 ${bytesLabel(res.bytesWritten)}（${res.elapsedMs} ms）。`;
+      setFeedback(summary);
+      onLog?.('success', `${database}`, summary);
+    } catch (cause) {
+      setError(faultText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePickEjsonRestoreFile() {
+    if (busy) return;
+    setError('');
+    try {
+      const picked = await api.call('dialog.pick', { purpose: 'dbRestoreFile' });
+      if (picked) {
+        setEjsonRestoreToken(picked.token);
+        setEjsonRestoreFileName(picked.name);
+      }
+    } catch (cause) {
+      setError(faultText(cause));
+    }
+  }
+
+  async function handleEjsonRestore(e: FormEvent) {
+    e.preventDefault();
+    if (readOnly || busy) return;
+    if (!ejsonRestoreToken) {
+      setError('请先选择待还原的 EJSON 快照文件。');
+      return;
+    }
+    if (ejsonRestoreDropExisting && !ejsonRestoreDropConfirmed) {
+      setError('请勾选危险覆盖确认后再执行清空还原。');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setFeedback('');
+    try {
+      const activeSession = session ?? await onEnsureSession();
+      const res = await api.call('db.mongo.restore', {
+        sessionId: activeSession.sessionId,
+        database,
+        fileToken: ejsonRestoreToken,
+        dropExisting: ejsonRestoreDropExisting,
+        restoreIndexes: ejsonRestoreIndexes,
+        restoreValidation: ejsonRestoreValidation,
+        confirmed: true,
+      });
+      setEjsonRestoreOpen(false);
+      setEjsonRestoreToken('');
+      setEjsonRestoreFileName('');
+      setEjsonRestoreDropConfirmed(false);
+      const summary = `EJSON 还原完成：恢复 ${res.collections} 个集合、${res.documents} 条文档、${res.indexes} 个索引（${res.elapsedMs} ms）。`;
+      setFeedback(summary);
+      onLog?.('success', `${database}`, summary);
+      await refreshCollections();
+      if (subTab === 'documents' && collection) void runFind();
+    } catch (cause) {
+      setError(faultText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const visibleDiffItems = useMemo(() => {
+    const items = diffResult?.docItems ?? [];
+    if (diffStatusFilter === 'all') return items;
+    return items.filter((item) => item.status === diffStatusFilter);
+  }, [diffResult, diffStatusFilter]);
+
   const flattenedTable = useMemo(() => {
     const rows = documents.map((doc) => flattenDocument(doc));
     const colSet = new Set<string>();
@@ -615,6 +1016,18 @@ export function DbMongoPane({
               />
             )
           )}
+          <button
+            type="button"
+            className="db-tb-btn"
+            disabled={readOnly || busy}
+            onClick={() => {
+              setCreateCollName('');
+              setViewOn(collection || collections[0] || '');
+              setCreateCollOpen(true);
+            }}
+          >
+            <Plus size={13} aria-hidden="true" /><span>新建集合</span>
+          </button>
           <span className="db-tb-sep" />
           <div className="db-toolbar-group" role="tablist" aria-label="MongoDB 工作台子页签">
             {([
@@ -622,6 +1035,7 @@ export function DbMongoPane({
               ['aggregate', '聚合管道', Layers],
               ['indexes', '索引与校验', Key],
               ['gridfs', 'GridFS', FileBox],
+              ['diff_transfer', '对比与迁移', GitCompare],
             ] as const).map(([id, label, Icon]) => (
               <button
                 key={id}
@@ -637,6 +1051,20 @@ export function DbMongoPane({
           </div>
         </div>
         <div className="db-toolbar-group">
+          <button type="button" className="db-tb-btn" disabled={busy} onClick={() => setEjsonBackupOpen(true)}>
+            <Archive size={13} aria-hidden="true" /><span>EJSON 备份</span>
+          </button>
+          <button
+            type="button"
+            className="db-tb-btn"
+            disabled={readOnly || busy}
+            onClick={() => {
+              setEjsonRestoreDropConfirmed(false);
+              setEjsonRestoreOpen(true);
+            }}
+          >
+            <RotateCcw size={13} aria-hidden="true" /><span>EJSON 还原</span>
+          </button>
           {readOnly && <Badge tone="warn"><Lock size={12} aria-hidden="true" />只读</Badge>}
           {totalEstimate !== undefined && subTab === 'documents' && <span className="db-muted-chip">估算 {totalEstimate} 条</span>}
         </div>
@@ -1044,6 +1472,289 @@ export function DbMongoPane({
         </div>
       )}
 
+      {/* 5. Collection Diff & Transfer Tab (Wave R2) */}
+      {subTab === 'diff_transfer' && (
+        <div className="db-mongo-section db-pad db-subform" aria-label="MongoDB 集合对比与迁移">
+          <section className="db-qb-section">
+            <header className="db-qb-section-head">
+              <strong><GitCompare size={13} aria-hidden="true" /> 源与目标集合配置</strong>
+              <span className="db-muted-chip">源：{connection.name} / {database}.{collection || '(未选择)'}</span>
+            </header>
+            <div className="rd-fields">
+              <label>
+                目标 MongoDB 连接
+                <select
+                  aria-label="目标 MongoDB 连接"
+                  value={targetConnId}
+                  onChange={(e) => {
+                    const nextId = e.currentTarget.value;
+                    setTargetConnId(nextId);
+                    const nextConn = mongoConnections.find((c) => c.id === nextId);
+                    if (nextConn?.databaseName) setTargetDb(nextConn.databaseName);
+                  }}
+                >
+                  {mongoConnections.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}{c.readOnly ? ' (只读)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                目标数据库
+                <input
+                  aria-label="目标数据库"
+                  value={targetDb}
+                  placeholder={database}
+                  onChange={(e) => setTargetDb(e.currentTarget.value)}
+                />
+              </label>
+              <label>
+                目标集合
+                <input
+                  aria-label="目标集合"
+                  value={targetColl}
+                  placeholder={collection || '输入目标集合名'}
+                  onChange={(e) => setTargetColl(e.currentTarget.value)}
+                />
+              </label>
+              <label>
+                最大比对文档数 (1–1000)
+                <input
+                  aria-label="最大比对文档数"
+                  type="number"
+                  min={1}
+                  max={1000}
+                  value={diffMaxDocs}
+                  onChange={(e) => setDiffMaxDocs(e.currentTarget.value)}
+                />
+              </label>
+            </div>
+            <div className="db-toolbar-group">
+              <label className="rd-check">
+                <input type="checkbox" checked={compareIndexes} onChange={(e) => setCompareIndexes(e.currentTarget.checked)} />
+                对比索引
+              </label>
+              <label className="rd-check">
+                <input type="checkbox" checked={compareValidation} onChange={(e) => setCompareValidation(e.currentTarget.checked)} />
+                对比校验规则
+              </label>
+              <label className="rd-check">
+                <input type="checkbox" checked={compareDocuments} onChange={(e) => setCompareDocuments(e.currentTarget.checked)} />
+                按 _id 对比文档
+              </label>
+              <button
+                type="button"
+                className="db-tb-btn is-primary"
+                disabled={diffBusy || !collection.trim() || !targetDb.trim() || !targetColl.trim()}
+                onClick={() => void handleRunDiff()}
+              >
+                {diffBusy ? <Spinner /> : <GitCompare size={13} aria-hidden="true" />}对比差异
+              </button>
+            </div>
+          </section>
+
+          {diffResult && (
+            <section className="db-qb-section" aria-label="集合差异比对结果">
+              <header className="db-qb-section-head">
+                <strong>差异比对结果（{diffResult.elapsedMs} ms）</strong>
+                <div className="db-toolbar-group">
+                  <Badge tone="good">新增 {diffResult.docStats.inserted}</Badge>
+                  <Badge tone="warn">修改 {diffResult.docStats.updated}</Badge>
+                  <Badge tone="error">删除 {diffResult.docStats.deleted}</Badge>
+                  <Badge tone="neutral">一致 {diffResult.docStats.identical}</Badge>
+                  <span className="db-muted-chip">
+                    扫描：源 {diffResult.docStats.scannedSource} / 目标 {diffResult.docStats.scannedTarget}
+                  </span>
+                </div>
+              </header>
+
+              <div className="db-mongo-diff-overview">
+                <article className="db-mongo-diff-card">
+                  <header className="db-mongo-diff-card-head">
+                    <strong>仅源库存在的索引 ({diffResult.indexOnlyInSource.length})</strong>
+                  </header>
+                  {diffResult.indexOnlyInSource.length === 0 ? (
+                    <p className="db-muted-pad">无仅源库索引差异</p>
+                  ) : (
+                    <ul className="db-mongo-diff-list">
+                      {diffResult.indexOnlyInSource.map((idx) => (
+                        <li key={idx.name}>
+                          <code>{idx.name}</code>
+                          <span>{idx.keysJson}</span>
+                          {idx.unique && <Badge tone="info">UNIQUE</Badge>}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </article>
+
+                <article className="db-mongo-diff-card">
+                  <header className="db-mongo-diff-card-head">
+                    <strong>仅目标库存在的索引 ({diffResult.indexOnlyInTarget.length})</strong>
+                  </header>
+                  {diffResult.indexOnlyInTarget.length === 0 ? (
+                    <p className="db-muted-pad">无仅目标库索引差异</p>
+                  ) : (
+                    <ul className="db-mongo-diff-list">
+                      {diffResult.indexOnlyInTarget.map((idx) => (
+                        <li key={idx.name}>
+                          <code>{idx.name}</code>
+                          <span>{idx.keysJson}</span>
+                          {idx.unique && <Badge tone="info">UNIQUE</Badge>}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </article>
+              </div>
+
+              {diffResult.validationDiff && (
+                <article className="db-mongo-diff-card">
+                  <header className="db-mongo-diff-card-head">
+                    <strong>校验规则 ($jsonSchema) 比对</strong>
+                    <Badge tone={diffResult.validationDiff.different ? 'warn' : 'good'}>
+                      {diffResult.validationDiff.different ? '校验规则存在变更' : '校验规则一致'}
+                    </Badge>
+                  </header>
+                  {diffResult.validationDiff.different && (
+                    <div className="db-mongo-diff-json-grid">
+                      <div>
+                        <small>源集合 ({diffResult.validationDiff.source?.validationLevel || 'off'} / {diffResult.validationDiff.source?.validationAction || 'error'})</small>
+                        <pre className="db-ddl-pre">{diffResult.validationDiff.source?.validatorJson || '{}'}</pre>
+                      </div>
+                      <div>
+                        <small>目标集合 ({diffResult.validationDiff.target?.validationLevel || 'off'} / {diffResult.validationDiff.target?.validationAction || 'error'})</small>
+                        <pre className="db-ddl-pre">{diffResult.validationDiff.target?.validatorJson || '{}'}</pre>
+                      </div>
+                    </div>
+                  )}
+                </article>
+              )}
+
+              <div className="db-res-grid-bar">
+                <div className="db-toolbar-group" role="group" aria-label="按变更类型筛选文档差异">
+                  {([
+                    ['all', `全部 (${diffResult.docItems.length})`],
+                    ['insert', `新增 (${diffResult.docStats.inserted})`],
+                    ['update', `修改 (${diffResult.docStats.updated})`],
+                    ['delete', `删除 (${diffResult.docStats.deleted})`],
+                  ] as const).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`db-tb-btn${diffStatusFilter === key ? ' is-active' : ''}`}
+                      onClick={() => setDiffStatusFilter(key)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {visibleDiffItems.length === 0 ? (
+                <p className="db-muted-pad">当前筛选条件下无文档差异明细。</p>
+              ) : (
+                <div className="db-mongo-diff-items">
+                  {visibleDiffItems.map((item) => (
+                    <article key={`${item.status}:${item.id}`} className={`db-mongo-diff-card is-${item.status}`}>
+                      <header className="db-mongo-diff-card-head">
+                        <div className="db-toolbar-group">
+                          <Badge tone={item.status === 'insert' ? 'good' : item.status === 'update' ? 'warn' : 'error'}>
+                            {item.status === 'insert' ? '新增' : item.status === 'update' ? '修改' : '删除'}
+                          </Badge>
+                          <code>_id: {item.id}</code>
+                        </div>
+                        {item.changedFields && item.changedFields.length > 0 && (
+                          <div className="db-mongo-diff-fields" aria-label="变更字段">
+                            <span>变更字段：</span>
+                            {item.changedFields.map((f) => <code key={f} className="db-p3-stat-pill">{f}</code>)}
+                          </div>
+                        )}
+                      </header>
+                      <div className="db-mongo-diff-json-grid">
+                        <div>
+                          <small>源文档</small>
+                          <pre className="db-ddl-pre">{item.sourceJson || '(无)'}</pre>
+                        </div>
+                        <div>
+                          <small>目标文档</small>
+                          <pre className="db-ddl-pre">{item.targetJson || '(无)'}</pre>
+                        </div>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          <section className="db-qb-section" aria-label="MongoDB 集合迁移执行">
+            <header className="db-qb-section-head">
+              <strong><ArrowRightLeft size={13} aria-hidden="true" /> 执行集合迁移</strong>
+              {targetReadOnly && <Badge tone="warn">目标连接只读</Badge>}
+            </header>
+            <div className="rd-fields">
+              <label>
+                写入模式
+                <select
+                  aria-label="迁移写入模式"
+                  value={transferMode}
+                  onChange={(e) => setTransferMode(e.currentTarget.value as 'insert' | 'upsert')}
+                >
+                  <option value="upsert">按 _id 覆盖更新 (upsert)</option>
+                  <option value="insert">仅插入新文档 (insert)</option>
+                </select>
+              </label>
+              <label>
+                源筛选条件 Filter JSON（可选）
+                <input
+                  aria-label="迁移筛选条件 JSON"
+                  placeholder='{ "status": "active" }'
+                  value={transferFilterJson}
+                  onChange={(e) => setTransferFilterJson(e.currentTarget.value)}
+                />
+              </label>
+            </div>
+            <div className="db-toolbar-group">
+              <label className="rd-check">
+                <input type="checkbox" checked={transferCopyIndexes} onChange={(e) => setTransferCopyIndexes(e.currentTarget.checked)} />
+                复制索引
+              </label>
+              <label className="rd-check">
+                <input type="checkbox" checked={transferCopyValidation} onChange={(e) => setTransferCopyValidation(e.currentTarget.checked)} />
+                复制校验规则
+              </label>
+              <label className="rd-check">
+                <input type="checkbox" checked={transferDropTarget} onChange={(e) => setTransferDropTarget(e.currentTarget.checked)} />
+                迁移前清空目标集合 (dropTarget)
+              </label>
+            </div>
+            {transferDropTarget && (
+              <Notice tone="warn">
+                <AlertTriangle size={14} aria-hidden="true" />
+                已勾选「清空目标集合」，执行前将弹出二次危险确认，目标集合现有数据将被彻底删除！
+              </Notice>
+            )}
+            <div className="db-toolbar-group">
+              <button
+                type="button"
+                className={`db-tb-btn ${transferDropTarget ? 'is-danger' : 'is-primary'}`}
+                disabled={transferBusy || targetReadOnly || !collection.trim() || !targetDb.trim() || !targetColl.trim()}
+                onClick={() => void handleRunTransfer(false)}
+              >
+                {transferBusy ? <Spinner /> : <ArrowRightLeft size={13} aria-hidden="true" />}执行迁移
+              </button>
+              {transferResult && (
+                <span className="db-muted-chip">
+                  上次迁移：文档 {transferResult.copiedDocs} 条 · 索引 {transferResult.copiedIndexes} 个 · {transferResult.elapsedMs} ms
+                </span>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
       {/* Insert / Edit / Batch Update Modal */}
       {mutateModal && (
         <Modal
@@ -1139,6 +1850,340 @@ export function DbMongoPane({
           <footer className="rd-dialog-footer">
             <button type="button" className="rd-button" disabled={busy} onClick={() => setDeleteGridTarget(undefined)}>取消</button>
             <button type="button" className="rd-button danger" disabled={busy} onClick={() => void handleGridFsDelete(deleteGridTarget)}>确认删除</button>
+          </footer>
+        </Modal>
+      )}
+
+      {/* Wave R2: Create Collection Modal */}
+      {createCollOpen && (
+        <Modal
+          title={`新建 MongoDB 集合 · ${database}`}
+          description="支持普通集合、固定集合（Capped）、时间序列集合（Time Series）与只读聚合视图（View）。"
+          onDismiss={() => setCreateCollOpen(false)}
+          busy={busy}
+        >
+          <div className="rd-dialog-body">
+            <form id="db-mongo-create-coll-form" className="rd-form" onSubmit={(e) => void handleCreateCollection(e)}>
+              <div className="rd-fields">
+                <label>
+                  集合名称
+                  <input
+                    data-focus-initial
+                    aria-label="新建集合名称"
+                    required
+                    value={createCollName}
+                    placeholder="如 audit_logs 或 metrics_ts"
+                    onChange={(e) => setCreateCollName(e.currentTarget.value)}
+                  />
+                </label>
+                <label>
+                  集合类型
+                  <select
+                    aria-label="新建集合类型"
+                    value={createCollKind}
+                    onChange={(e) => setCreateCollKind(e.currentTarget.value as DbMongoCollectionKind)}
+                  >
+                    <option value="standard">普通集合 (standard)</option>
+                    <option value="capped">固定集合 (capped)</option>
+                    <option value="timeseries">时间序列集合 (timeseries)</option>
+                    <option value="view">视图 (view)</option>
+                  </select>
+                </label>
+              </div>
+
+              {createCollKind === 'capped' && (
+                <div className="rd-fields">
+                  <label>
+                    最大空间（字节）
+                    <input
+                      aria-label="固定集合大小字节"
+                      type="number"
+                      min={1}
+                      required
+                      value={cappedSizeBytes}
+                      onChange={(e) => setCappedSizeBytes(e.currentTarget.value)}
+                    />
+                  </label>
+                  <label>
+                    最大文档数（可选）
+                    <input
+                      aria-label="固定集合最大文档数"
+                      type="number"
+                      min={1}
+                      placeholder="不限"
+                      value={cappedMaxDocs}
+                      onChange={(e) => setCappedMaxDocs(e.currentTarget.value)}
+                    />
+                  </label>
+                </div>
+              )}
+
+              {createCollKind === 'timeseries' && (
+                <div className="rd-fields">
+                  <label>
+                    时间字段 (timeField)
+                    <input
+                      aria-label="时间序列 timeField"
+                      required
+                      value={tsTimeField}
+                      placeholder="timestamp"
+                      onChange={(e) => setTsTimeField(e.currentTarget.value)}
+                    />
+                  </label>
+                  <label>
+                    元数据字段 (metaField，可选)
+                    <input
+                      aria-label="时间序列 metaField"
+                      value={tsMetaField}
+                      placeholder="sensorId"
+                      onChange={(e) => setTsMetaField(e.currentTarget.value)}
+                    />
+                  </label>
+                  <label>
+                    时间粒度 (granularity)
+                    <select
+                      aria-label="时间序列粒度"
+                      value={tsGranularity}
+                      onChange={(e) => setTsGranularity(e.currentTarget.value as DbMongoTimeSeriesGranularity)}
+                    >
+                      <option value="seconds">秒级 (seconds)</option>
+                      <option value="minutes">分级 (minutes)</option>
+                      <option value="hours">小时级 (hours)</option>
+                    </select>
+                  </label>
+                  <label>
+                    文档过期秒数 (expireAfterSeconds，可选)
+                    <input
+                      aria-label="时间序列过期秒数"
+                      type="number"
+                      min={0}
+                      placeholder="留空则不过期"
+                      value={tsExpireAfterSeconds}
+                      onChange={(e) => setTsExpireAfterSeconds(e.currentTarget.value)}
+                    />
+                  </label>
+                </div>
+              )}
+
+              {createCollKind === 'view' && (
+                <>
+                  <label>
+                    源集合 (viewOn)
+                    <input
+                      aria-label="视图源集合 viewOn"
+                      required
+                      value={viewOn}
+                      placeholder={collections[0] || 'orders'}
+                      onChange={(e) => setViewOn(e.currentTarget.value)}
+                    />
+                  </label>
+                  <label>
+                    聚合管道 JSON (pipelineJson)
+                    <textarea
+                      aria-label="视图聚合管道 JSON"
+                      rows={5}
+                      className="db-cell-textarea"
+                      value={viewPipelineJson}
+                      onChange={(e) => setViewPipelineJson(e.currentTarget.value)}
+                    />
+                  </label>
+                </>
+              )}
+
+              {createCollKind !== 'view' && (
+                <>
+                  <label className="rd-check">
+                    <input
+                      type="checkbox"
+                      checked={createUseValidator}
+                      onChange={(e) => setCreateUseValidator(e.currentTarget.checked)}
+                    />
+                    同时配置 JSON Schema 文档校验规则
+                  </label>
+                  {createUseValidator && (
+                    <>
+                      <div className="rd-fields">
+                        <label>
+                          校验级别
+                          <select
+                            aria-label="新建集合校验级别"
+                            value={createValLevel}
+                            onChange={(e) => setCreateValLevel(e.currentTarget.value as DbMongoValidationLevel)}
+                          >
+                            <option value="moderate">温和 (moderate)</option>
+                            <option value="strict">严格 (strict)</option>
+                            <option value="off">关闭 (off)</option>
+                          </select>
+                        </label>
+                        <label>
+                          违规动作
+                          <select
+                            aria-label="新建集合违规动作"
+                            value={createValAction}
+                            onChange={(e) => setCreateValAction(e.currentTarget.value as DbMongoValidationAction)}
+                          >
+                            <option value="error">拒绝写入 (error)</option>
+                            <option value="warn">仅记录告警 (warn)</option>
+                          </select>
+                        </label>
+                      </div>
+                      <label>
+                        校验规则 JSON ($jsonSchema)
+                        <textarea
+                          aria-label="新建集合校验规则 JSON"
+                          rows={5}
+                          className="db-cell-textarea"
+                          value={createValidatorJson}
+                          onChange={(e) => setCreateValidatorJson(e.currentTarget.value)}
+                        />
+                      </label>
+                    </>
+                  )}
+                </>
+              )}
+            </form>
+          </div>
+          <footer className="rd-dialog-footer">
+            <button type="button" className="rd-button" disabled={busy} onClick={() => setCreateCollOpen(false)}>取消</button>
+            <button type="submit" form="db-mongo-create-coll-form" className="rd-button primary" disabled={busy || !createCollName.trim()}>
+              {busy ? <Spinner /> : <Plus size={14} aria-hidden="true" />}确认创建集合
+            </button>
+          </footer>
+        </Modal>
+      )}
+
+      {/* Wave R2: Transfer DropTarget Double Confirm Modal */}
+      {transferConfirmOpen && (
+        <Modal
+          title="高危集合迁移二次确认"
+          description="本次迁移将先清空目标集合数据或触发目标库高危操作护栏，请核对目标后确认执行。"
+          onDismiss={() => setTransferConfirmOpen(false)}
+          busy={transferBusy}
+        >
+          <div className="rd-dialog-body">
+            <Notice tone="warn">
+              <AlertTriangle size={15} aria-hidden="true" />
+              源集合：<code>{database}.{collection}</code> → 目标：<code>{targetConn?.name || targetConnId} / {targetDb}.{targetColl}</code>
+              {transferDropTarget ? '（将清空目标集合原有全部文档！）' : ''}
+            </Notice>
+          </div>
+          <footer className="rd-dialog-footer">
+            <button type="button" className="rd-button" data-focus-initial disabled={transferBusy} onClick={() => setTransferConfirmOpen(false)}>取消</button>
+            <button type="button" className="rd-button danger" disabled={transferBusy} onClick={() => void handleRunTransfer(true)}>
+              {transferBusy ? <Spinner /> : <AlertTriangle size={14} aria-hidden="true" />}确认执行迁移
+            </button>
+          </footer>
+        </Modal>
+      )}
+
+      {/* Wave R2: EJSON Backup Modal */}
+      {ejsonBackupOpen && (
+        <Modal
+          title={`EJSON 快照备份 · ${database}`}
+          description="使用纯 Go Extended JSON 流式格式导出集合文档、索引与校验规则，零外部二进制依赖。"
+          onDismiss={() => setEjsonBackupOpen(false)}
+          busy={busy}
+        >
+          <div className="rd-dialog-body">
+            <form id="db-mongo-ejson-backup-form" className="rd-form" onSubmit={(e) => void handleEjsonBackup(e)}>
+              <label>
+                备份范围
+                <select
+                  aria-label="EJSON 备份范围"
+                  value={ejsonBackupScope}
+                  onChange={(e) => setEjsonBackupScope(e.currentTarget.value as 'all' | 'current')}
+                >
+                  <option value="all">当前库全部集合（{collections.length || '全部'}）</option>
+                  {collection.trim() && <option value="current">仅当前集合 ({collection})</option>}
+                </select>
+              </label>
+              <label className="rd-check">
+                <input type="checkbox" checked={ejsonBackupIncludeIndexes} onChange={(e) => setEjsonBackupIncludeIndexes(e.currentTarget.checked)} />
+                包含集合索引定义
+              </label>
+              <label className="rd-check">
+                <input type="checkbox" checked={ejsonBackupIncludeValidation} onChange={(e) => setEjsonBackupIncludeValidation(e.currentTarget.checked)} />
+                包含 Schema 校验规则
+              </label>
+              <label className="rd-check">
+                <input type="checkbox" checked={ejsonBackupCompress} onChange={(e) => setEjsonBackupCompress(e.currentTarget.checked)} />
+                启用 Gzip 压缩（生成 <code>.ejson.gz</code>）
+              </label>
+            </form>
+          </div>
+          <footer className="rd-dialog-footer">
+            <button type="button" className="rd-button" disabled={busy} onClick={() => setEjsonBackupOpen(false)}>取消</button>
+            <button type="submit" form="db-mongo-ejson-backup-form" className="rd-button primary" disabled={busy}>
+              {busy ? <Spinner /> : <Archive size={14} aria-hidden="true" />}选择路径并备份
+            </button>
+          </footer>
+        </Modal>
+      )}
+
+      {/* Wave R2: EJSON Restore Modal */}
+      {ejsonRestoreOpen && (
+        <Modal
+          title={`EJSON 快照还原 · ${database}`}
+          description="从本地 .ejson 或 .ejson.gz 快照文件流式恢复集合文档、索引与校验规则。"
+          onDismiss={() => setEjsonRestoreOpen(false)}
+          busy={busy}
+        >
+          <div className="rd-dialog-body">
+            <form id="db-mongo-ejson-restore-form" className="rd-form" onSubmit={(e) => void handleEjsonRestore(e)}>
+              <div className="key-picker">
+                <button type="button" className="rd-button" disabled={busy} onClick={() => void handlePickEjsonRestoreFile()}>
+                  <Upload size={14} aria-hidden="true" />选择 EJSON 快照文件
+                </button>
+                <span>{ejsonRestoreFileName || '尚未选择文件'}</span>
+              </div>
+              <label className="rd-check">
+                <input type="checkbox" checked={ejsonRestoreIndexes} onChange={(e) => setEjsonRestoreIndexes(e.currentTarget.checked)} />
+                同时还原集合索引
+              </label>
+              <label className="rd-check">
+                <input type="checkbox" checked={ejsonRestoreValidation} onChange={(e) => setEjsonRestoreValidation(e.currentTarget.checked)} />
+                同时还原 Schema 校验规则
+              </label>
+              <label className="rd-check">
+                <input
+                  type="checkbox"
+                  checked={ejsonRestoreDropExisting}
+                  onChange={(e) => {
+                    setEjsonRestoreDropExisting(e.currentTarget.checked);
+                    if (!e.currentTarget.checked) setEjsonRestoreDropConfirmed(false);
+                  }}
+                />
+                还原前清空/覆盖已有同名集合 (dropExisting)
+              </label>
+              {ejsonRestoreDropExisting && (
+                <>
+                  <Notice tone="warn">
+                    <AlertTriangle size={14} aria-hidden="true" />
+                    危险操作：勾选清空覆盖后，目标库 <code>{database}</code> 中的同名集合将被先删除再重建，原数据不可恢复！
+                  </Notice>
+                  <label className="rd-check">
+                    <input
+                      type="checkbox"
+                      aria-label="确认覆盖已有同名集合"
+                      checked={ejsonRestoreDropConfirmed}
+                      onChange={(e) => setEjsonRestoreDropConfirmed(e.currentTarget.checked)}
+                    />
+                    我已确认上述风险，允许覆盖目标库同名集合
+                  </label>
+                </>
+              )}
+            </form>
+          </div>
+          <footer className="rd-dialog-footer">
+            <button type="button" className="rd-button" disabled={busy} onClick={() => setEjsonRestoreOpen(false)}>取消</button>
+            <button
+              type="submit"
+              form="db-mongo-ejson-restore-form"
+              className={`rd-button ${ejsonRestoreDropExisting ? 'danger' : 'primary'}`}
+              disabled={busy || !ejsonRestoreToken || (ejsonRestoreDropExisting && !ejsonRestoreDropConfirmed)}
+            >
+              {busy ? <Spinner /> : <RotateCcw size={14} aria-hidden="true" />}开始 EJSON 还原
+            </button>
           </footer>
         </Modal>
       )}

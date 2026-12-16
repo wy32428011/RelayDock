@@ -3,14 +3,11 @@ package dbms
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 
 	"remoteinstaller.local/core/internal/dbms/driver"
 	"remoteinstaller.local/core/internal/dbms/ioengine"
+	"remoteinstaller.local/core/internal/dbms/jobs"
 	"remoteinstaller.local/core/internal/rpc"
 	"remoteinstaller.local/core/internal/state"
 )
@@ -123,7 +120,7 @@ func (s *Service) handleBackup(ctx context.Context, method string, raw json.RawM
 			if err != nil {
 				return nil, err
 			}
-			if err := deleteManagedBackupFile(rec.StoragePath, s.dataDir); err != nil {
+			if err := jobs.DeleteManagedBackupFile(rec.StoragePath, s.dataDir); err != nil {
 				return nil, err
 			}
 		}
@@ -133,95 +130,16 @@ func (s *Service) handleBackup(ctx context.Context, method string, raw json.RawM
 		}
 		return map[string]bool{"deleted": deleted}, nil
 
+	case "db.backup.prune":
+		var p jobs.BackupPruneParams
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return jobs.PruneBackups(ctx, s.store, s.dataDir, p, true)
+
 	default:
 		return nil, rpc.Error("UNKNOWN_METHOD", "不受支持的备份记录操作")
 	}
-}
-
-// deleteManagedBackupFile deletes a backup file ONLY if its symlink-resolved real path
-// resides strictly inside <dataDir>/db-backups/ (defending against path traversal and symlink escapes).
-func deleteManagedBackupFile(storagePath, dataDir string) error {
-	storagePath = strings.TrimSpace(storagePath)
-	dataDir = strings.TrimSpace(dataDir)
-	if storagePath == "" || dataDir == "" || strings.HasPrefix(storagePath, "remote://") || !filepath.IsAbs(storagePath) {
-		return rpc.Error("BAD_PARAMS", "仅允许删除托管目录（db-backups）内的本地备份文件")
-	}
-	managedBase := filepath.Join(dataDir, "db-backups")
-	absManaged, err := filepath.Abs(managedBase)
-	if err != nil {
-		return rpc.Error("BAD_PARAMS", "无法解析托管备份目录路径")
-	}
-	resolvedManaged, err := evalSymlinksAllowMissing(absManaged)
-	if err != nil {
-		return rpc.Error("BAD_PARAMS", "无法校验托管备份目录边界")
-	}
-
-	absTarget, err := filepath.Abs(storagePath)
-	if err != nil {
-		return rpc.Error("BAD_PARAMS", "备份文件路径无效")
-	}
-
-	// Reject deleting through a symlink directly
-	if linfo, lErr := os.Lstat(absTarget); lErr == nil {
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			return rpc.Error("BAD_PARAMS", "禁止通过符号链接删除备份文件")
-		}
-		if !linfo.Mode().IsRegular() {
-			return rpc.Error("BAD_PARAMS", "目标备份路径不是常规文件")
-		}
-	} else if !errors.Is(lErr, os.ErrNotExist) {
-		return rpc.Error("BAD_PARAMS", "无法检查备份文件状态")
-	}
-
-	resolvedTarget, err := evalSymlinksAllowMissing(absTarget)
-	if err != nil {
-		return rpc.Error("BAD_PARAMS", "无法解析备份文件真实路径")
-	}
-	if !isStrictSubpath(resolvedTarget, resolvedManaged) {
-		return rpc.Error("BAD_PARAMS", "出于安全隔离，仅允许删除 RelayDock 托管备份目录（db-backups）内的备份文件")
-	}
-
-	if err := os.Remove(resolvedTarget); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return rpc.Error("INTERNAL", "删除本地托管备份文件失败")
-	}
-	return nil
-}
-
-func evalSymlinksAllowMissing(absPath string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(absPath)
-	if err == nil {
-		return filepath.Clean(resolved), nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	parent := filepath.Dir(absPath)
-	leaf := filepath.Base(absPath)
-	if parent == absPath {
-		return filepath.Clean(absPath), nil
-	}
-	resolvedParent, pErr := evalSymlinksAllowMissing(parent)
-	if pErr != nil {
-		return "", pErr
-	}
-	return filepath.Clean(filepath.Join(resolvedParent, leaf)), nil
-}
-
-func isStrictSubpath(target, baseDir string) bool {
-	t := filepath.Clean(target)
-	b := filepath.Clean(baseDir)
-	if runtime.GOOS == "windows" {
-		t = strings.ToLower(t)
-		b = strings.ToLower(b)
-	}
-	if t == b {
-		return false
-	}
-	rel, err := filepath.Rel(b, t)
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // --- db.mongo.* ---
@@ -401,9 +319,151 @@ func (s *Service) handleMongo(ctx context.Context, method string, raw json.RawMe
 		}
 		return map[string]bool{"deleted": deleted}, nil
 
+	case "db.mongo.createCollection":
+		var p struct {
+			SessionID string `json:"sessionId"`
+			driver.MongoCreateCollectionSpec
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		sess, err := s.sessions.Get(p.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		if sess.Conn.Document() == nil {
+			return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "该会话不是 MongoDB 连接")
+		}
+		res, err := sess.Conn.Document().CreateCollection(ctx, p.MongoCreateCollectionSpec, sess.Conn.ReadOnly())
+		if err != nil {
+			return nil, err
+		}
+		s.invalidateCompletion(sess.ConnectionID)
+		return res, nil
+
+	case "db.mongo.diff":
+		var p struct {
+			SourceConnectionID string `json:"sourceConnectionId"`
+			TargetConnectionID string `json:"targetConnectionId"`
+			driver.MongoDiffOptions
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		srcDoc, _, err := s.resolveMongoExecutorByConn(ctx, p.SourceConnectionID, p.SourceDatabase)
+		if err != nil {
+			return nil, err
+		}
+		dstDoc, _, err := s.resolveMongoExecutorByConn(ctx, p.TargetConnectionID, p.TargetDatabase)
+		if err != nil {
+			return nil, err
+		}
+		return srcDoc.DiffCollection(ctx, dstDoc, p.MongoDiffOptions)
+
+	case "db.mongo.transfer":
+		var p struct {
+			SourceConnectionID string `json:"sourceConnectionId"`
+			TargetConnectionID string `json:"targetConnectionId"`
+			driver.MongoTransferOptions
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		srcDoc, _, err := s.resolveMongoExecutorByConn(ctx, p.SourceConnectionID, p.SourceDatabase)
+		if err != nil {
+			return nil, err
+		}
+		dstDoc, dstConn, err := s.resolveMongoExecutorByConn(ctx, p.TargetConnectionID, p.TargetDatabase)
+		if err != nil {
+			return nil, err
+		}
+		if dstConn.ReadOnly {
+			return nil, rpc.Error("DB_READ_ONLY", "目标 MongoDB 连接处于只读模式，已拦截集合迁移")
+		}
+		if (p.DropTarget || (dstConn.EnvTag == "prod" && dstConn.SafeMode)) && !p.Confirmed {
+			return nil, rpc.Error("DB_CONFIRM_REQUIRED", "执行目标集合覆盖或生产环境集合迁移前必须显式确认（confirmed: true）")
+		}
+		return srcDoc.TransferCollection(ctx, dstDoc, p.MongoTransferOptions, dstConn.ReadOnly)
+
+	case "db.mongo.backup":
+		var p struct {
+			SessionID string `json:"sessionId"`
+			driver.MongoBackupSpec
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		sess, err := s.sessions.Get(p.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		if sess.Conn.Document() == nil {
+			return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "该会话不是 MongoDB 连接")
+		}
+		return sess.Conn.Document().BackupDatabase(ctx, p.MongoBackupSpec)
+
+	case "db.mongo.restore":
+		var p struct {
+			SessionID string `json:"sessionId"`
+			driver.MongoRestoreSpec
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		sess, err := s.sessions.Get(p.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		if sess.Conn.Document() == nil {
+			return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "该会话不是 MongoDB 连接")
+		}
+		if sess.Conn.ReadOnly() {
+			return nil, rpc.Error("DB_READ_ONLY", "当前 MongoDB 会话处于只读模式，已拦截备份恢复操作")
+		}
+		if (p.DropExisting || (sess.EnvTag == "prod" && sess.SafeMode)) && !p.Confirmed {
+			return nil, rpc.Error("DB_CONFIRM_REQUIRED", "恢复 MongoDB 备份前必须显式确认（confirmed: true）")
+		}
+		res, err := sess.Conn.Document().RestoreDatabase(ctx, p.MongoRestoreSpec, sess.Conn.ReadOnly())
+		if err != nil {
+			return nil, err
+		}
+		s.invalidateCompletion(sess.ConnectionID)
+		return res, nil
+
 	default:
 		return nil, rpc.Error("UNKNOWN_METHOD", "不受支持的 MongoDB 操作")
 	}
+}
+
+func (s *Service) resolveMongoExecutorByConn(ctx context.Context, connID, database string) (driver.DocumentExecutor, state.DbConnection, error) {
+	conn, err := s.store.GetDbConnection(ctx, connID)
+	if err != nil {
+		return nil, state.DbConnection{}, err
+	}
+	if !strings.EqualFold(conn.Engine, "mongodb") {
+		return nil, conn, rpc.Error("DB_ENGINE_UNSUPPORTED", "所选连接不是 MongoDB 连接")
+	}
+	if pool, ok := s.sessions.Pools.Peek(conn.ID, conn.UpdatedAt); ok {
+		if pool.Document() == nil {
+			return nil, conn, rpc.Error("DB_ENGINE_UNSUPPORTED", "该连接不支持 MongoDB 文档操作")
+		}
+		return pool.Document(), conn, nil
+	}
+	cfg, err := s.resolveConfigFromModel(ctx, conn, nil, database, "", false)
+	if err != nil {
+		return nil, conn, err
+	}
+	pool, err := s.sessions.Pools.Get(ctx, cfg, conn.UpdatedAt)
+	if err != nil {
+		if cfg.Dialer != nil && cfg.Dialer.Close != nil {
+			cfg.Dialer.Close()
+		}
+		return nil, conn, err
+	}
+	if pool.Document() == nil {
+		return nil, conn, rpc.Error("DB_ENGINE_UNSUPPORTED", "该连接不支持 MongoDB 文档操作")
+	}
+	return pool.Document(), conn, nil
 }
 
 // --- db.sqlite.* ---

@@ -104,6 +104,12 @@ func (i *sqliteIntrospector) MaintainObject(ctx context.Context, database, _, ob
 		returnsRows = true
 	case "repair":
 		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "SQLite 不支持 REPAIR 操作，请使用 VACUUM / REINDEX 或通过 SQL 导出重建数据库")
+	case "refresh_mview", "refresh_mview_concurrent":
+		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "SQLite 不支持物化视图刷新操作")
+	case "enable_trigger", "disable_trigger":
+		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "SQLite 原生不支持单独启用或禁用触发器，请通过删除或重建触发器实现")
+	case "enable_event", "disable_event":
+		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "SQLite 不支持数据库定时事件（EVENT）")
 	default:
 		return MaintainObjectResult{}, rpc.Error("BAD_PARAMS", "不支持的对象维护操作类型："+act)
 	}
@@ -303,9 +309,31 @@ func (i *mysqlIntrospector) MaintainObject(ctx context.Context, database, _, obj
 	act := strings.ToLower(strings.TrimSpace(action))
 	dbName := i.resolveDB(database)
 	if strings.TrimSpace(objectName) == "" {
-		return MaintainObjectResult{}, rpc.Error("BAD_PARAMS", "MySQL/MariaDB 对象维护操作需要指定表名")
+		return MaintainObjectResult{}, rpc.Error("BAD_PARAMS", "MySQL/MariaDB 对象维护操作需要指定对象名称")
 	}
 	target := i.dialect.QuoteTable(dbName, "", objectName)
+
+	switch act {
+	case "enable_event", "disable_event":
+		verb := "ENABLE"
+		if act == "disable_event" {
+			verb = "DISABLE"
+		}
+		stmt := fmt.Sprintf("ALTER EVENT %s %s", target, verb)
+		if _, err := i.q.ExecContext(ctx, stmt); err != nil {
+			return MaintainObjectResult{}, classifyMySQLErr(err)
+		}
+		return MaintainObjectResult{
+			OK:        true,
+			Action:    act,
+			Summary:   fmt.Sprintf("%s 执行完成", stmt),
+			ElapsedMs: time.Since(start).Milliseconds(),
+		}, nil
+	case "enable_trigger", "disable_trigger":
+		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "MySQL/MariaDB 原生不支持单独启用或禁用触发器，请通过删除或重建触发器实现")
+	case "refresh_mview", "refresh_mview_concurrent":
+		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "MySQL/MariaDB 原生不支持物化视图刷新操作")
+	}
 
 	var stmt string
 	switch act {
@@ -514,6 +542,40 @@ func (i *pgIntrospector) MaintainObject(ctx context.Context, _, schema, objectKi
 		} else {
 			stmt = "REINDEX SCHEMA " + i.dialect.QuoteIdent(sc)
 		}
+	case "refresh_mview":
+		if target == "" {
+			return MaintainObjectResult{}, rpc.Error("BAD_PARAMS", "刷新物化视图需要指定视图名称")
+		}
+		stmt = "REFRESH MATERIALIZED VIEW " + target
+	case "refresh_mview_concurrent":
+		if target == "" {
+			return MaintainObjectResult{}, rpc.Error("BAD_PARAMS", "并发刷新物化视图需要指定视图名称")
+		}
+		stmt = "REFRESH MATERIALIZED VIEW CONCURRENTLY " + target
+	case "enable_trigger", "disable_trigger":
+		trigName := strings.TrimSpace(objectName)
+		if trigName == "" {
+			return MaintainObjectResult{}, rpc.Error("BAD_PARAMS", "启停触发器需要指定触发器名称")
+		}
+		var tblName string
+		if tbl, trg, ok := strings.Cut(trigName, "."); ok && tbl != "" && trg != "" {
+			tblName = tbl
+			trigName = trg
+		} else {
+			if qErr := i.q.QueryRow(ctx, `SELECT c.relname FROM pg_trigger t
+				JOIN pg_class c ON c.oid = t.tgrelid
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE NOT t.tgisinternal AND n.nspname = $1 AND t.tgname = $2 LIMIT 1`, sc, trigName).Scan(&tblName); qErr != nil {
+				return MaintainObjectResult{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("未在 PostgreSQL Schema %s 中找到触发器 %s", sc, trigName))
+			}
+		}
+		verb := "ENABLE"
+		if act == "disable_trigger" {
+			verb = "DISABLE"
+		}
+		stmt = fmt.Sprintf("ALTER TABLE %s %s TRIGGER %s", i.dialect.QuoteTable("", sc, tblName), verb, i.dialect.QuoteIdent(trigName))
+	case "enable_event", "disable_event":
+		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "PostgreSQL 不支持数据库定时事件（EVENT）")
 	case "check", "repair":
 		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "PostgreSQL 原生不支持 CHECK/REPAIR TABLE，请使用 VACUUM / ANALYZE / REINDEX")
 	default:

@@ -166,10 +166,41 @@ func (s *Service) PreviewGrantDDL(ctx context.Context, params PreviewGrantDDLPar
 	if err != nil {
 		return PreviewGrantDDLResult{}, err
 	}
-	plan, err := BuildPlan(connModel.Engine, params.Change, "")
-	if err != nil {
-		return PreviewGrantDDLResult{}, err
+
+	var plan CompiledAdminPlan
+	if params.Change.Action == "clone_user" {
+		if strings.EqualFold(connModel.Engine, "sqlite") {
+			return PreviewGrantDDLResult{}, rpc.Error("DB_ADMIN_UNSUPPORTED", "SQLite 为单文件嵌入式数据库，不支持用户、角色与权限管理")
+		}
+		var sourceInspect *InspectGrantsResult
+		var inspectWarn string
+		copyGrants := params.Change.CopyGrants == nil || *params.Change.CopyGrants
+		if copyGrants && strings.TrimSpace(params.Change.SourceUser) != "" {
+			if inspected, iErr := s.InspectGrants(ctx, InspectGrantsParams{
+				ConnectionID:  params.ConnectionID,
+				PrincipalName: params.Change.SourceUser,
+				Host:          params.Change.SourceHost,
+				PrincipalKind: "user",
+			}); iErr == nil {
+				sourceInspect = &inspected
+			} else {
+				inspectWarn = fmt.Sprintf("读取源用户 %s 的现有权限失败（%s），当前预览仅包含创建用户语句", params.Change.SourceUser, iErr.Error())
+			}
+		}
+		plan, err = BuildCloneUserPlan(connModel.Engine, params.Change, sourceInspect, "")
+		if err != nil {
+			return PreviewGrantDDLResult{}, err
+		}
+		if inspectWarn != "" {
+			plan.Warnings = append(plan.Warnings, inspectWarn)
+		}
+	} else {
+		plan, err = BuildPlan(connModel.Engine, params.Change, "")
+		if err != nil {
+			return PreviewGrantDDLResult{}, err
+		}
 	}
+
 	stmts := plan.PreviewStatements
 	if stmts == nil {
 		stmts = []string{}
@@ -210,9 +241,34 @@ func (s *Service) ApplyGrantDDL(ctx context.Context, params ApplyGrantDDLParams)
 		return ApplyGrantDDLResult{}, rpc.Error("DB_READ_ONLY", "当前数据库连接处于只读模式，已拦截权限管理变更")
 	}
 
-	plan, err := BuildPlan(connModel.Engine, params.Change, string(pwBytes))
-	if err != nil {
-		return ApplyGrantDDLResult{}, err
+	var plan CompiledAdminPlan
+	if params.Change.Action == "clone_user" {
+		var sourceInspect *InspectGrantsResult
+		copyGrants := params.Change.CopyGrants == nil || *params.Change.CopyGrants
+		if copyGrants {
+			if strings.TrimSpace(params.Change.SourceUser) == "" {
+				return ApplyGrantDDLResult{}, rpc.Error("BAD_PARAMS", "克隆用户需要指定源用户名 sourceUser")
+			}
+			inspected, iErr := s.InspectGrants(ctx, InspectGrantsParams{
+				ConnectionID:  params.ConnectionID,
+				PrincipalName: params.Change.SourceUser,
+				Host:          params.Change.SourceHost,
+				PrincipalKind: "user",
+			})
+			if iErr != nil {
+				return ApplyGrantDDLResult{}, iErr
+			}
+			sourceInspect = &inspected
+		}
+		plan, err = BuildCloneUserPlan(connModel.Engine, params.Change, sourceInspect, string(pwBytes))
+		if err != nil {
+			return ApplyGrantDDLResult{}, err
+		}
+	} else {
+		plan, err = BuildPlan(connModel.Engine, params.Change, string(pwBytes))
+		if err != nil {
+			return ApplyGrantDDLResult{}, err
+		}
 	}
 	defer func() {
 		clear(plan.SQLStatements)
@@ -520,10 +576,123 @@ func inspectPostgresGrants(ctx context.Context, conn driver.PinnedConn, params I
 	for _, k := range order {
 		grants = append(grants, *grouped[k])
 	}
-	var principal any = UserInfo{Name: params.PrincipalName, Kind: "user"}
-	if params.PrincipalKind == "role" {
-		principal = RoleInfo{Name: params.PrincipalName, Kind: "role"}
+
+	// Column-level ACL grants.
+	if colRows, cErr := queryRows(ctx, conn, `SELECT table_catalog, table_schema, table_name, column_name, privilege_type, is_grantable
+		FROM information_schema.column_privileges WHERE grantee = $1 ORDER BY table_schema, table_name, privilege_type, column_name LIMIT 500`, params.PrincipalName); cErr == nil {
+		type colKey struct{ db, sch, tbl, priv string }
+		colGrouped := map[colKey]*PrivilegeGrant{}
+		var colOrder []colKey
+		for _, r := range colRows {
+			if len(r) < 6 {
+				continue
+			}
+			k := colKey{db: fmtCell(r[0]), sch: fmtCell(r[1]), tbl: fmtCell(r[2]), priv: fmtCell(r[4])}
+			g, ok := colGrouped[k]
+			if !ok {
+				g = &PrivilegeGrant{
+					Scope:      "column",
+					Database:   k.db,
+					Schema:     k.sch,
+					ObjectKind: "table",
+					ObjectName: k.tbl,
+					Privileges: []string{k.priv},
+				}
+				colGrouped[k] = g
+				colOrder = append(colOrder, k)
+			}
+			g.Columns = append(g.Columns, fmtCell(r[3]))
+			if strings.EqualFold(fmtCell(r[5]), "YES") {
+				g.WithGrantOption = true
+			}
+		}
+		for _, k := range colOrder {
+			grants = append(grants, *colGrouped[k])
+		}
 	}
+
+	// Function / procedure routine grants.
+	if fnRows, fErr := queryRows(ctx, conn, `SELECT routine_catalog, routine_schema, routine_name, privilege_type, is_grantable
+		FROM information_schema.role_routine_grants WHERE grantee = $1 ORDER BY routine_schema, routine_name, privilege_type LIMIT 300`, params.PrincipalName); fErr == nil {
+		type fnKey struct{ db, sch, name string }
+		fnGrouped := map[fnKey]*PrivilegeGrant{}
+		var fnOrder []fnKey
+		for _, r := range fnRows {
+			if len(r) < 5 {
+				continue
+			}
+			k := fnKey{db: fmtCell(r[0]), sch: fmtCell(r[1]), name: fmtCell(r[2])}
+			g, ok := fnGrouped[k]
+			if !ok {
+				g = &PrivilegeGrant{Scope: "routine", Database: k.db, Schema: k.sch, ObjectKind: "function", ObjectName: k.name}
+				fnGrouped[k] = g
+				fnOrder = append(fnOrder, k)
+			}
+			g.Privileges = append(g.Privileges, fmtCell(r[3]))
+			if strings.EqualFold(fmtCell(r[4]), "YES") {
+				g.WithGrantOption = true
+			}
+		}
+		for _, k := range fnOrder {
+			grants = append(grants, *fnGrouped[k])
+		}
+	}
+
+	// Sequence usage / ACL grants.
+	if seqRows, sErr := queryRows(ctx, conn, `SELECT object_catalog, object_schema, object_name, privilege_type, is_grantable
+		FROM information_schema.role_usage_grants WHERE grantee = $1 AND object_type = 'SEQUENCE' ORDER BY object_schema, object_name LIMIT 300`, params.PrincipalName); sErr == nil {
+		for _, r := range seqRows {
+			if len(r) < 5 {
+				continue
+			}
+			grants = append(grants, PrivilegeGrant{
+				Scope:           "table",
+				Database:        fmtCell(r[0]),
+				Schema:          fmtCell(r[1]),
+				ObjectKind:      "sequence",
+				ObjectName:      fmtCell(r[2]),
+				Privileges:      []string{fmtCell(r[3])},
+				WithGrantOption: strings.EqualFold(fmtCell(r[4]), "YES"),
+			})
+		}
+	}
+
+	// Role memberships & attributes from pg_roles / pg_auth_members.
+	var memberRoles []string
+	if rRows, rErr := queryRows(ctx, conn, `SELECT r.rolname
+		FROM pg_auth_members m
+		JOIN pg_roles r ON m.roleid = r.oid
+		JOIN pg_roles u ON m.member = u.oid
+		WHERE u.rolname = $1 ORDER BY r.rolname`, params.PrincipalName); rErr == nil {
+		for _, r := range rRows {
+			if len(r) > 0 && strings.TrimSpace(fmtCell(r[0])) != "" {
+				memberRoles = append(memberRoles, fmtCell(r[0]))
+			}
+		}
+	}
+
+	var principal any
+	if params.PrincipalKind == "role" {
+		ri := RoleInfo{Name: params.PrincipalName, Kind: "role", MemberOf: memberRoles}
+		if aRows, aErr := queryRows(ctx, conn, `SELECT rolsuper, rolinherit, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = $1`, params.PrincipalName); aErr == nil && len(aRows) > 0 && len(aRows[0]) >= 4 {
+			ri.Superuser = toBool(aRows[0][0])
+			inh := toBool(aRows[0][1])
+			ri.Inherit = &inh
+			ri.CanCreateDB = toBool(aRows[0][2])
+			ri.CanCreateRole = toBool(aRows[0][3])
+		}
+		principal = ri
+	} else {
+		ui := UserInfo{Name: params.PrincipalName, Kind: "user", Roles: memberRoles}
+		if aRows, aErr := queryRows(ctx, conn, `SELECT rolsuper, rolcanlogin, COALESCE(rolvaliduntil::text,'') FROM pg_roles WHERE rolname = $1`, params.PrincipalName); aErr == nil && len(aRows) > 0 && len(aRows[0]) >= 3 {
+			ui.Superuser = toBool(aRows[0][0])
+			canLogin := toBool(aRows[0][1])
+			ui.CanLogin = &canLogin
+			ui.ValidUntil = fmtCell(aRows[0][2])
+		}
+		principal = ui
+	}
+
 	return InspectGrantsResult{
 		Principal:           principal,
 		Grants:              grants,
@@ -575,35 +744,98 @@ func listMSSQLRoles(ctx context.Context, conn driver.PinnedConn) ([]RoleInfo, er
 }
 
 func inspectMSSQLGrants(ctx context.Context, conn driver.PinnedConn, params InspectGrantsParams) (InspectGrantsResult, error) {
-	rows, err := queryRows(ctx, conn, `SELECT dp.permission_name, COALESCE(OBJECT_NAME(dp.major_id),''), dp.state_desc
+	rows, err := queryRows(ctx, conn, `SELECT
+		dp.permission_name,
+		dp.class_desc,
+		COALESCE(SCHEMA_NAME(obj.schema_id), CASE WHEN dp.class_desc = 'SCHEMA' THEN SCHEMA_NAME(dp.major_id) ELSE '' END, ''),
+		COALESCE(OBJECT_NAME(dp.major_id), ''),
+		COALESCE(COL_NAME(dp.major_id, dp.minor_id), ''),
+		dp.state_desc
 		FROM sys.database_permissions dp
 		JOIN sys.database_principals pr ON dp.grantee_principal_id = pr.principal_id
-		WHERE pr.name = @p1`, params.PrincipalName)
+		LEFT JOIN sys.objects obj ON dp.class_desc = 'OBJECT_OR_COLUMN' AND dp.major_id = obj.object_id
+		WHERE pr.name = @p1 AND dp.state_desc IN ('GRANT', 'GRANT_WITH_GRANT_OPTION')
+		ORDER BY dp.class_desc, OBJECT_NAME(dp.major_id), dp.permission_name`, params.PrincipalName)
+
 	var grants []PrivilegeGrant
 	if err == nil {
 		for _, r := range rows {
-			if len(r) < 3 {
+			if len(r) < 6 {
 				continue
 			}
-			obj := fmtCell(r[1])
+			perm := fmtCell(r[0])
+			classDesc := strings.ToUpper(fmtCell(r[1]))
+			sch := fmtCell(r[2])
+			obj := fmtCell(r[3])
+			col := fmtCell(r[4])
+			stateDesc := strings.ToUpper(fmtCell(r[5]))
+
 			scope := "database"
-			if obj != "" {
+			var cols []string
+			switch {
+			case col != "":
+				scope = "column"
+				cols = []string{col}
+			case classDesc == "SCHEMA" && sch != "":
+				scope = "schema"
+				obj = ""
+			case obj != "":
 				scope = "table"
 			}
 			grants = append(grants, PrivilegeGrant{
-				Scope:      scope,
-				ObjectName: obj,
-				Privileges: []string{fmtCell(r[0])},
+				Scope:           scope,
+				Schema:          sch,
+				ObjectName:      obj,
+				Columns:         cols,
+				Privileges:      []string{perm},
+				WithGrantOption: stateDesc == "GRANT_WITH_GRANT_OPTION",
 			})
 		}
+	} else {
+		// Fallback to minimal sys.database_permissions query on limited editions.
+		if fbRows, fbErr := queryRows(ctx, conn, `SELECT dp.permission_name, COALESCE(OBJECT_NAME(dp.major_id),''), dp.state_desc
+			FROM sys.database_permissions dp
+			JOIN sys.database_principals pr ON dp.grantee_principal_id = pr.principal_id
+			WHERE pr.name = @p1`, params.PrincipalName); fbErr == nil {
+			for _, r := range fbRows {
+				if len(r) < 3 {
+					continue
+				}
+				obj := fmtCell(r[1])
+				scope := "database"
+				if obj != "" {
+					scope = "table"
+				}
+				grants = append(grants, PrivilegeGrant{
+					Scope:           scope,
+					ObjectName:      obj,
+					Privileges:      []string{fmtCell(r[0])},
+					WithGrantOption: strings.EqualFold(fmtCell(r[2]), "GRANT_WITH_GRANT_OPTION"),
+				})
+			}
+		}
 	}
+
+	var roles []string
+	if roleRows, rErr := queryRows(ctx, conn, `SELECT r.name
+		FROM sys.database_role_members m
+		JOIN sys.database_principals r ON m.role_principal_id = r.principal_id
+		JOIN sys.database_principals u ON m.member_principal_id = u.principal_id
+		WHERE u.name = @p1 ORDER BY r.name`, params.PrincipalName); rErr == nil {
+		for _, r := range roleRows {
+			if len(r) > 0 && strings.TrimSpace(fmtCell(r[0])) != "" {
+				roles = append(roles, fmtCell(r[0]))
+			}
+		}
+	}
+
 	if grants == nil {
 		grants = []PrivilegeGrant{}
 	}
 	return InspectGrantsResult{
-		Principal:           UserInfo{Name: params.PrincipalName, Kind: "user"},
+		Principal:           UserInfo{Name: params.PrincipalName, Kind: "user", Roles: roles},
 		Grants:              grants,
-		AvailablePrivileges: []string{"SELECT", "INSERT", "UPDATE", "DELETE", "EXECUTE", "ALTER", "CONTROL", "VIEW DEFINITION"},
+		AvailablePrivileges: []string{"SELECT", "INSERT", "UPDATE", "DELETE", "EXECUTE", "ALTER", "CONTROL", "VIEW DEFINITION", "REFERENCES"},
 	}, nil
 }
 
@@ -647,27 +879,105 @@ func listOracleRoles(ctx context.Context, conn driver.PinnedConn) ([]RoleInfo, e
 }
 
 func inspectOracleGrants(ctx context.Context, conn driver.PinnedConn, params InspectGrantsParams) (InspectGrantsResult, error) {
-	rows, err := queryRows(ctx, conn, `SELECT PRIVILEGE, ADMIN_OPTION FROM DBA_SYS_PRIVS WHERE GRANTEE = :1`, strings.ToUpper(params.PrincipalName))
+	grantee := strings.ToUpper(strings.TrimSpace(params.PrincipalName))
 	var grants []PrivilegeGrant
+	var rawCmds []string
+
+	// 1. System privileges (DBA_SYS_PRIVS -> fallback USER_SYS_PRIVS)
+	sysRows, err := queryRows(ctx, conn, `SELECT PRIVILEGE, ADMIN_OPTION FROM DBA_SYS_PRIVS WHERE GRANTEE = :1 ORDER BY PRIVILEGE`, grantee)
+	if err != nil {
+		sysRows, err = queryRows(ctx, conn, `SELECT PRIVILEGE, ADMIN_OPTION FROM USER_SYS_PRIVS WHERE USERNAME = :1 ORDER BY PRIVILEGE`, grantee)
+	}
 	if err == nil {
-		for _, r := range rows {
+		for _, r := range sysRows {
 			if len(r) < 2 {
 				continue
 			}
+			priv := fmtCell(r[0])
+			adminOpt := strings.EqualFold(fmtCell(r[1]), "YES")
+			stmt := fmt.Sprintf("GRANT %s TO %q", priv, grantee)
+			if adminOpt {
+				stmt += " WITH ADMIN OPTION"
+			}
 			grants = append(grants, PrivilegeGrant{
 				Scope:           "global",
-				Privileges:      []string{fmtCell(r[0])},
-				WithGrantOption: strings.EqualFold(fmtCell(r[1]), "YES"),
+				Privileges:      []string{priv},
+				WithGrantOption: adminOpt,
+				RawStatement:    stmt,
 			})
+			rawCmds = append(rawCmds, stmt)
 		}
 	}
+
+	// 2. Object / table privileges (DBA_TAB_PRIVS -> fallback ALL_TAB_PRIVS)
+	tabRows, tErr := queryRows(ctx, conn, `SELECT OWNER, TABLE_NAME, PRIVILEGE, GRANTABLE FROM DBA_TAB_PRIVS WHERE GRANTEE = :1 ORDER BY OWNER, TABLE_NAME, PRIVILEGE`, grantee)
+	if tErr != nil {
+		tabRows, tErr = queryRows(ctx, conn, `SELECT TABLE_SCHEMA, TABLE_NAME, PRIVILEGE, GRANTABLE FROM ALL_TAB_PRIVS WHERE GRANTEE = :1 ORDER BY TABLE_SCHEMA, TABLE_NAME, PRIVILEGE`, grantee)
+	}
+	if tErr == nil {
+		type tabKey struct{ owner, tbl string }
+		grouped := map[tabKey]*PrivilegeGrant{}
+		var order []tabKey
+		for _, r := range tabRows {
+			if len(r) < 4 {
+				continue
+			}
+			k := tabKey{owner: fmtCell(r[0]), tbl: fmtCell(r[1])}
+			g, ok := grouped[k]
+			if !ok {
+				g = &PrivilegeGrant{Scope: "table", Schema: k.owner, ObjectKind: "table", ObjectName: k.tbl}
+				grouped[k] = g
+				order = append(order, k)
+			}
+			g.Privileges = append(g.Privileges, fmtCell(r[2]))
+			if strings.EqualFold(fmtCell(r[3]), "YES") {
+				g.WithGrantOption = true
+			}
+		}
+		for _, k := range order {
+			g := grouped[k]
+			stmt := fmt.Sprintf("GRANT %s ON %q.%q TO %q", strings.Join(g.Privileges, ", "), g.Schema, g.ObjectName, grantee)
+			if g.WithGrantOption {
+				stmt += " WITH GRANT OPTION"
+			}
+			g.RawStatement = stmt
+			grants = append(grants, *g)
+			rawCmds = append(rawCmds, stmt)
+		}
+	}
+
+	// 3. Role memberships (DBA_ROLE_PRIVS -> fallback USER_ROLE_PRIVS)
+	var roles []string
+	roleRows, rErr := queryRows(ctx, conn, `SELECT GRANTED_ROLE, ADMIN_OPTION FROM DBA_ROLE_PRIVS WHERE GRANTEE = :1 ORDER BY GRANTED_ROLE`, grantee)
+	if rErr != nil {
+		roleRows, rErr = queryRows(ctx, conn, `SELECT GRANTED_ROLE, ADMIN_OPTION FROM USER_ROLE_PRIVS WHERE USERNAME = :1 ORDER BY GRANTED_ROLE`, grantee)
+	}
+	if rErr == nil {
+		for _, r := range roleRows {
+			if len(r) < 1 {
+				continue
+			}
+			roleName := fmtCell(r[0])
+			if roleName == "" {
+				continue
+			}
+			roles = append(roles, roleName)
+			stmt := fmt.Sprintf("GRANT %q TO %q", roleName, grantee)
+			if len(r) >= 2 && strings.EqualFold(fmtCell(r[1]), "YES") {
+				stmt += " WITH ADMIN OPTION"
+			}
+			rawCmds = append(rawCmds, stmt)
+		}
+	}
+
 	if grants == nil {
 		grants = []PrivilegeGrant{}
 	}
 	return InspectGrantsResult{
-		Principal:           UserInfo{Name: params.PrincipalName, Kind: "user"},
+		Principal:           UserInfo{Name: params.PrincipalName, Kind: "user", Roles: roles},
 		Grants:              grants,
-		AvailablePrivileges: []string{"CREATE SESSION", "CREATE TABLE", "CREATE VIEW", "SELECT", "INSERT", "UPDATE", "DELETE", "EXECUTE", "DBA"},
+		AvailablePrivileges: []string{"CREATE SESSION", "CREATE TABLE", "CREATE VIEW", "CREATE PROCEDURE", "CREATE SEQUENCE", "SELECT", "INSERT", "UPDATE", "DELETE", "EXECUTE", "ALTER", "DBA"},
+		RawCommands:         rawCmds,
 	}, nil
 }
 

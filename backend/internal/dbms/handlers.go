@@ -3,6 +3,7 @@ package dbms
 import (
 	"context"
 	"encoding/json"
+	"path"
 	"strings"
 	"time"
 
@@ -54,6 +55,98 @@ func (s *Service) resolveMetaTarget(ctx context.Context, connID, sessionID, data
 	return pool.Introspector(), pool.Dialect(), conn.ReadOnly, conn.Engine, nil
 }
 
+func isSystemDatabase(engine, dbName string) bool {
+	n := strings.ToLower(strings.TrimSpace(dbName))
+	if n == "" {
+		return false
+	}
+	switch driver.BaseSQLFamily(engine) {
+	case "mysql", "mariadb":
+		switch n {
+		case "information_schema", "mysql", "performance_schema", "sys", "metrics_schema", "oceanbase":
+			return true
+		}
+	case "postgresql":
+		switch n {
+		case "pg_catalog", "information_schema", "template0", "template1", "pg_toast",
+			"sys_catalog", "dbe_perf", "snapshot", "blockchain", "cstore", "db4ai", "pkg_service", "sqladvisor":
+			return true
+		}
+	case "mssql":
+		switch n {
+		case "master", "model", "msdb", "tempdb", "resource":
+			return true
+		}
+	case "oracle", "dm":
+		switch n {
+		case "sys", "system", "sysaux", "outln", "xdb", "ctxsys", "mdsys", "ordsys",
+			"anonymous", "dbsnmp", "wmsys", "appqossys", "audsys", "gsmadmin_internal",
+			"ojvmsys", "sysbackup", "sysdg", "syskm", "sysrac", "sys$umf":
+			return true
+		}
+	case "clickhouse":
+		switch n {
+		case "system", "information_schema":
+			return true
+		}
+	case "mongodb":
+		switch n {
+		case "admin", "local", "config":
+			return true
+		}
+	case "sqlite":
+		if n == "temp" {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesDBPatternList(name string, patterns []string) bool {
+	ln := strings.ToLower(strings.TrimSpace(name))
+	for _, pat := range patterns {
+		lp := strings.ToLower(strings.TrimSpace(pat))
+		if lp == "" {
+			continue
+		}
+		if lp == ln {
+			return true
+		}
+		if strings.ContainsAny(lp, "*?[") {
+			if ok, err := path.Match(lp, ln); err == nil && ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasDatabaseFilters(conn state.DbConnection) bool {
+	meta := driver.ParseConnectionMetaOptions(conn.OptionsJSON)
+	return meta.HideSystemDatabases || len(meta.DatabaseWhitelist) > 0 || len(meta.DatabaseBlacklist) > 0
+}
+
+func filterDatabaseObjects(conn state.DbConnection, items []driver.ObjectSummary) []driver.ObjectSummary {
+	meta := driver.ParseConnectionMetaOptions(conn.OptionsJSON)
+	if !meta.HideSystemDatabases && len(meta.DatabaseWhitelist) == 0 && len(meta.DatabaseBlacklist) == 0 {
+		return items
+	}
+	out := make([]driver.ObjectSummary, 0, len(items))
+	for _, it := range items {
+		if len(meta.DatabaseWhitelist) > 0 && !matchesDBPatternList(it.Name, meta.DatabaseWhitelist) {
+			continue
+		}
+		if len(meta.DatabaseBlacklist) > 0 && matchesDBPatternList(it.Name, meta.DatabaseBlacklist) {
+			continue
+		}
+		if meta.HideSystemDatabases && isSystemDatabase(conn.Engine, it.Name) {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
 func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	switch method {
 	case "db.meta.listObjects":
@@ -74,6 +167,41 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 		if err != nil {
 			return nil, err
 		}
+
+		// When listing databases and connection defines whitelist/blacklist/hideSystemDatabases,
+		// fetch full list before filtering and re-paginate accurately.
+		if strings.EqualFold(strings.TrimSpace(p.Kind), "database") {
+			connID := p.ConnectionID
+			if connID == "" && p.SessionID != "" {
+				if sess, sErr := s.sessions.Get(p.SessionID); sErr == nil {
+					connID = sess.ConnectionID
+				}
+			}
+			if connID != "" {
+				if connModel, cErr := s.store.GetDbConnection(ctx, connID); cErr == nil && hasDatabaseFilters(connModel) {
+					allItems, _, _, lErr := intro.ListObjects(ctx, p.Database, p.Schema, p.Kind, p.Filter, 10000, 0)
+					if lErr != nil {
+						return nil, lErr
+					}
+					filtered := filterDatabaseObjects(connModel, allItems)
+					total := len(filtered)
+					off := max(p.Offset, 0)
+					if off > total {
+						off = total
+					}
+					end := total
+					if p.Limit > 0 && off+p.Limit < end {
+						end = off + p.Limit
+					}
+					page := filtered[off:end]
+					if page == nil {
+						page = []driver.ObjectSummary{}
+					}
+					return map[string]any{"items": page, "total": total, "hasMore": end < total}, nil
+				}
+			}
+		}
+
 		items, total, hasMore, err := intro.ListObjects(ctx, p.Database, p.Schema, p.Kind, p.Filter, p.Limit, p.Offset)
 		if err != nil {
 			return nil, err
@@ -678,9 +806,93 @@ func (s *Service) handleRedis(ctx context.Context, method string, raw json.RawMe
 		}
 		return map[string]int64{"receivers": receivers}, nil
 
+	case "db.redis.memoryAnalyze":
+		var p struct {
+			SessionID string `json:"sessionId"`
+			driver.RedisMemoryAnalyzeSpec
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		sess, err := s.sessions.Get(p.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		if sess.Conn.KV() == nil {
+			return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "该会话不是 Redis 连接")
+		}
+		return sess.Conn.KV().MemoryAnalyze(ctx, p.RedisMemoryAnalyzeSpec)
+
+	case "db.redis.snapshot":
+		var p struct {
+			SessionID string `json:"sessionId"`
+			driver.RedisSnapshotSpec
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		sess, err := s.sessions.Get(p.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		if sess.Conn.KV() == nil {
+			return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "该会话不是 Redis 连接")
+		}
+		return sess.Conn.KV().Snapshot(ctx, p.RedisSnapshotSpec, sess.Conn.ReadOnly())
+
+	case "db.redis.keySync":
+		var p struct {
+			SourceConnectionID string `json:"sourceConnectionId"`
+			TargetConnectionID string `json:"targetConnectionId"`
+			driver.RedisKeySyncOptions
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		srcKV, _, err := s.resolveRedisExecutorByConn(ctx, p.SourceConnectionID)
+		if err != nil {
+			return nil, err
+		}
+		dstKV, dstConn, err := s.resolveRedisExecutorByConn(ctx, p.TargetConnectionID)
+		if err != nil {
+			return nil, err
+		}
+		return srcKV.KeySync(ctx, dstKV, p.RedisKeySyncOptions, dstConn.ReadOnly)
+
 	default:
 		return nil, rpc.Error("UNKNOWN_METHOD", "不受支持的 Redis 操作")
 	}
+}
+
+func (s *Service) resolveRedisExecutorByConn(ctx context.Context, connID string) (driver.KVExecutor, state.DbConnection, error) {
+	conn, err := s.store.GetDbConnection(ctx, connID)
+	if err != nil {
+		return nil, state.DbConnection{}, err
+	}
+	if !strings.EqualFold(conn.Engine, "redis") {
+		return nil, conn, rpc.Error("DB_ENGINE_UNSUPPORTED", "所选连接不是 Redis 连接")
+	}
+	if pool, ok := s.sessions.Pools.Peek(conn.ID, conn.UpdatedAt); ok {
+		if pool.KV() == nil {
+			return nil, conn, rpc.Error("DB_ENGINE_UNSUPPORTED", "该连接不支持 Redis 操作")
+		}
+		return pool.KV(), conn, nil
+	}
+	cfg, err := s.resolveConfigFromModel(ctx, conn, nil, "", "", false)
+	if err != nil {
+		return nil, conn, err
+	}
+	pool, err := s.sessions.Pools.Get(ctx, cfg, conn.UpdatedAt)
+	if err != nil {
+		if cfg.Dialer != nil && cfg.Dialer.Close != nil {
+			cfg.Dialer.Close()
+		}
+		return nil, conn, err
+	}
+	if pool.KV() == nil {
+		return nil, conn, rpc.Error("DB_ENGINE_UNSUPPORTED", "该连接不支持 Redis 操作")
+	}
+	return pool.KV(), conn, nil
 }
 
 // --- db.job.* handlers ---

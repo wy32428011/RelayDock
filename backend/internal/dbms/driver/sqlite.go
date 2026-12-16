@@ -294,6 +294,9 @@ func openSQLiteDB(ctx context.Context, cfg ResolvedConfig, maxOpen int) (*sql.DB
 }
 
 func (d *sqliteDriver) OpenPool(ctx context.Context, cfg ResolvedConfig) (Pool, error) {
+	if cfg.Dialer != nil && cfg.Dialer.HTTPTunnel != nil {
+		return openHTTPTunnelPool(ctx, cfg, "sqlite", sqliteDialect{}, sqliteCapabilities)
+	}
 	db, version, err := openSQLiteDB(ctx, cfg, 4)
 	if err != nil {
 		return nil, err
@@ -308,6 +311,9 @@ func (d *sqliteDriver) OpenPool(ctx context.Context, cfg ResolvedConfig) (Pool, 
 }
 
 func (d *sqliteDriver) OpenPinned(ctx context.Context, cfg ResolvedConfig) (PinnedConn, error) {
+	if cfg.Dialer != nil && cfg.Dialer.HTTPTunnel != nil {
+		return openHTTPTunnelPinned(ctx, cfg, "sqlite", sqliteDialect{}, sqliteCapabilities)
+	}
 	db, version, err := openSQLiteDB(ctx, cfg, 1)
 	if err != nil {
 		return nil, err
@@ -751,6 +757,42 @@ func (i *sqliteIntrospector) InspectObject(ctx context.Context, database, _, kin
 	if dbName == "" {
 		dbName = "main"
 	}
+	if strings.EqualFold(strings.TrimSpace(kind), "trigger") {
+		var tblName, tSQL string
+		err := i.q.QueryRowContext(ctx, fmt.Sprintf(`SELECT tbl_name, COALESCE(sql, '') FROM %s WHERE name = ? AND type = 'trigger'`, i.masterTable(dbName)), name).Scan(&tblName, &tSQL)
+		if errors.Is(err, sql.ErrNoRows) {
+			return TableInspect{}, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("SQLite 中不存在触发器 %s", name))
+		}
+		if err != nil {
+			return TableInspect{}, classifySQLiteErr(err)
+		}
+		timing, event := parseTriggerTimingEvent(tSQL)
+		body, whenCond := NormalizeTriggerBody("sqlite", tSQL)
+		en := true
+		return TableInspect{
+			Database:      dbName,
+			Name:          name,
+			Kind:          "trigger",
+			StorageEngine: "SQLite",
+			Columns:       []ColumnDef{},
+			PrimaryKey:    []string{},
+			Indexes:       []IndexDef{},
+			ForeignKeys:   []ForeignKeyDef{},
+			Checks:        []CheckConstraintDef{},
+			Triggers: []TriggerDef{{
+				Name:          name,
+				TableName:     tblName,
+				Timing:        timing,
+				Event:         event,
+				Statement:     body,
+				WhenCondition: whenCond,
+				Enabled:       &en,
+			}},
+			DDL:        tSQL,
+			Definition: tSQL,
+		}, nil
+	}
+
 	var objType, ddl string
 	err := i.q.QueryRowContext(ctx, fmt.Sprintf(`SELECT type, COALESCE(sql, '') FROM %s WHERE name = ? AND type IN ('table','view')`, i.masterTable(dbName)), name).Scan(&objType, &ddl)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -760,11 +802,18 @@ func (i *sqliteIntrospector) InspectObject(ctx context.Context, database, _, kin
 		return TableInspect{}, classifySQLiteErr(err)
 	}
 
+	withoutRowID, strict := false, false
+	if objType == "table" {
+		withoutRowID, strict = ParseSQLiteTableOptions(ddl)
+	}
+
 	inspect := TableInspect{
 		Database:      dbName,
 		Name:          name,
 		Kind:          objType,
 		StorageEngine: "SQLite",
+		WithoutRowID:  withoutRowID,
+		Strict:        strict,
 		Columns:       []ColumnDef{},
 		PrimaryKey:    []string{},
 		Indexes:       []IndexDef{},

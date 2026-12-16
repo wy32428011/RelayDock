@@ -1,5 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { MAX_FRAME, VERSION, type CoreEvent, type CoreMethods, type ElectronMethods } from '../../../../packages/protocol/index';
+import {
+  MAX_FRAME,
+  VERSION,
+  mainProcessEventTopics,
+  type CoreEvent,
+  type CoreMethods,
+  type ElectronMethods,
+} from '../../../../packages/protocol/index';
 import { coreFault, DesktopFault } from './faults';
 import type { CorePaths } from './paths';
 import { encodeRequest, FrameReader, isRecord, type CoreFrame } from './protocol';
@@ -8,6 +15,7 @@ export type CoreStatus = ElectronMethods['core.status'][1];
 const handshakeTimeout = 15000;
 const defaultTimeout = 120000;
 const transferTimeout = 30 * 60 * 1000;
+const blockedCoreEventTopics = new Set<string>(mainProcessEventTopics);
 const transferMethods = new Set<keyof CoreMethods>([
   'files.upload',
   'files.download',
@@ -21,15 +29,27 @@ const transferMethods = new Set<keyof CoreMethods>([
   'migration.preview',
   'migration.apply',
   'db.query.readCell',
+  'db.routine.execute',
+  'db.backup.prune',
   'db.mongo.gridfs.upload',
   'db.mongo.gridfs.download',
+  'db.mongo.diff',
+  'db.mongo.transfer',
+  'db.mongo.backup',
+  'db.mongo.restore',
+  'db.redis.memoryAnalyze',
+  'db.redis.snapshot',
+  'db.redis.keySync',
   'db.sqlite.remoteSync',
   'db.model.exportDictionary',
   'db.model.reverseEngineer',
+  'db.model.convert',
+  'db.doc.generate',
   'db.bi.exportReport',
   'db.automation.remoteDeployApply',
   'db.workspace.exportEncrypted',
   'db.workspace.importApply',
+  'db.workspace.exportNcx',
   'db.workspace.syncRun',
 ]);
 
@@ -187,6 +207,7 @@ export class CoreProcess {
 
   private receive(frame: CoreFrame): void {
     if (frame.type === 'event') {
+      if (blockedCoreEventTopics.has(frame.topic)) throw new DesktopFault('BAD_FRAME');
       if (this.status.ready) this.emit(frame);
       return;
     }

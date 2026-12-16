@@ -34,6 +34,8 @@ const directory = (purpose: Purpose) => directoryPurposeSet.has(purpose);
 const tokenFault = () => new BridgeError('DIALOG_TOKEN_INVALID', '文件授权已失效或不适用于此操作，请重新选择。');
 const fileChanged = () => new BridgeError('LOCAL_PATH_CHANGED', '所选文件或目录已变化，请重新选择。');
 
+export const PRINT_PDF_PURPOSES: readonly Purpose[] = ['dbDiagramExport', 'dbModelExport'];
+
 const dbJobSourcePurposes: Readonly<Partial<Record<DbJobKind, readonly Purpose[]>>> = {
   import: ['dbDataImport'],
   run_sql_file: ['dbSqlOpen'],
@@ -300,6 +302,25 @@ export class FileGrants {
       changed = true;
     }
 
+    const importOpts = isRecord(params.importOptions) ? params.importOptions : undefined;
+    const topErrorToken = params.errorOutputToken;
+    const nestedErrorToken = importOpts?.errorOutputToken;
+    if (topErrorToken !== undefined || nestedErrorToken !== undefined) {
+      if (topErrorToken !== undefined && nestedErrorToken !== undefined && topErrorToken !== nestedErrorToken) {
+        throw tokenFault();
+      }
+      const rawErrorToken = topErrorToken ?? nestedErrorToken;
+      const errorOutput = await this.take(rawErrorToken, scope, ['dbDataExport', 'export'], false);
+      if (topErrorToken !== undefined) {
+        next.errorOutputToken = errorOutput.file;
+      }
+      if (importOpts && nestedErrorToken !== undefined) {
+        next.importOptions = { ...importOpts, errorOutputToken: errorOutput.file };
+      }
+      toConsume.add(rawErrorToken as string);
+      changed = true;
+    }
+
     if (consume) {
       for (const token of toConsume) this.grants.delete(token);
     }
@@ -397,6 +418,28 @@ export class FileGrants {
         const destination = await this.take(params.outputToken, scope, ['dbBlobExport', 'dbDataExport'], true);
         return { ...params, outputToken: destination.file };
       }
+      case 'db.mongo.backup': {
+        const destination = await this.take(params.outputToken, scope, ['dbBackupSave', 'dbDataExport', 'export'], true);
+        return { ...params, outputToken: destination.file };
+      }
+      case 'db.mongo.restore': {
+        const source = await this.take(params.fileToken, scope, ['dbRestoreFile', 'dbDataImport'], true);
+        return { ...params, fileToken: source.file };
+      }
+      case 'db.redis.snapshot': {
+        if (params.action === 'export_resp') {
+          if (params.fileToken !== undefined) throw tokenFault();
+          const destination = await this.take(params.outputToken, scope, ['dbBackupSave', 'dbDataExport', 'export'], true);
+          return { ...params, outputToken: destination.file };
+        }
+        if (params.action === 'import_resp') {
+          if (params.outputToken !== undefined) throw tokenFault();
+          const source = await this.take(params.fileToken, scope, ['dbRestoreFile', 'dbDataImport'], true);
+          return { ...params, fileToken: source.file };
+        }
+        if (params.outputToken !== undefined || params.fileToken !== undefined) throw tokenFault();
+        break;
+      }
       case 'db.job.validate': {
         return this.translateDbJob(params, scope, false);
       }
@@ -425,6 +468,18 @@ export class FileGrants {
           true,
         );
         return { ...params, outputToken: destination.file };
+      }
+      case 'db.doc.generate': {
+        if (params.format !== 'pdf' || params.outputToken !== undefined) {
+          const destination = await this.take(
+            params.outputToken,
+            scope,
+            ['dbModelExport', 'dbDataExport', 'export'],
+            true,
+          );
+          return { ...params, outputToken: destination.file };
+        }
+        break;
       }
       case 'db.bi.datasource.query': {
         if (params.fileToken !== undefined) {
@@ -460,6 +515,15 @@ export class FileGrants {
       case 'db.workspace.importNcxApply': {
         const source = await this.take(params.fileToken, scope, ['dbConnImport'], true);
         return { ...params, fileToken: source.file };
+      }
+      case 'db.workspace.exportNcx': {
+        const destination = await this.take(
+          params.outputToken,
+          scope,
+          ['dbConnExport', 'dbWorkspaceExport', 'export'],
+          true,
+        );
+        return { ...params, outputToken: destination.file };
       }
       case 'db.workspace.syncConfig.save': {
         if (params.dirToken !== undefined) {

@@ -3,14 +3,26 @@
 package netx
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/des"
+	"crypto/pbkdf2"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/crypto/scrypt"
 
 	"remoteinstaller.local/core/internal/rpc"
 )
@@ -223,9 +235,263 @@ func decodeClientKeyPEM(keyPEM []byte, passphrase string) ([]byte, error) {
 		return pem.EncodeToMemory(&pem.Block{Type: block.Type, Bytes: der}), nil
 	}
 	if strings.Contains(block.Type, "ENCRYPTED PRIVATE KEY") {
-		return nil, rpc.Error("DB_TLS_FAILED", "暂不支持 PKCS#8 加密私钥，请转换为传统 PEM 或无口令受保护私钥后重试")
+		if passphrase == "" {
+			return nil, rpc.Error("KEY_PASSPHRASE_REQUIRED", "客户端私钥已加密，请输入私钥口令")
+		}
+		plainDER, err := decryptPKCS8PrivateKey(block.Bytes, passphrase)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(plainDER)
+		return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: plainDER}), nil
 	}
 	out := make([]byte, len(keyPEM))
 	copy(out, keyPEM)
+	return out, nil
+}
+
+// Pure-Go RFC 5958 / RFC 8018 PKCS#8 PBES2 EncryptedPrivateKeyInfo decryption.
+var (
+	oidPBES2       = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 5, 13}
+	oidPBKDF2      = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 5, 12}
+	oidScrypt      = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 11591, 4, 11}
+	oidHMACSHA1    = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 7}
+	oidHMACSHA224  = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 8}
+	oidHMACSHA256  = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 9}
+	oidHMACSHA384  = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 10}
+	oidHMACSHA512  = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 11}
+	oidAES128CBC   = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 2}
+	oidAES192CBC   = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 22}
+	oidAES256CBC   = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 42}
+	oidAES128GCM   = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 6}
+	oidAES192GCM   = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 26}
+	oidAES256GCM   = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 46}
+	oidDESEDE3CBC  = asn1.ObjectIdentifier{1, 2, 840, 113549, 3, 7}
+)
+
+type pkcs8EncryptedPrivateKeyInfo struct {
+	EncryptionAlgorithm pkix.AlgorithmIdentifier
+	EncryptedData       []byte
+}
+
+type pbes2Params struct {
+	KeyDerivationFunc pkix.AlgorithmIdentifier
+	EncryptionScheme  pkix.AlgorithmIdentifier
+}
+
+type pbkdf2Params struct {
+	Salt           asn1.RawValue
+	IterationCount int
+	KeyLength      int                      `asn1:"optional"`
+	PRF            pkix.AlgorithmIdentifier `asn1:"optional"`
+}
+
+type scryptParams struct {
+	Salt                     []byte
+	CostParameter            int
+	BlockSize                int
+	ParallelizationParameter int
+	KeyLength                int `asn1:"optional"`
+}
+
+type aesGCMParams struct {
+	Nonce  []byte
+	ICVLen int `asn1:"optional,default:12"`
+}
+
+func decryptPKCS8PrivateKey(der []byte, passphrase string) ([]byte, error) {
+	var epki pkcs8EncryptedPrivateKeyInfo
+	if _, err := asn1.Unmarshal(der, &epki); err != nil {
+		return nil, rpc.Error("DB_TLS_FAILED", "PKCS#8 加密私钥 ASN.1 结构无效")
+	}
+	if !epki.EncryptionAlgorithm.Algorithm.Equal(oidPBES2) {
+		return nil, rpc.Error("DB_TLS_FAILED", "暂仅支持 PBES2 加密的 PKCS#8 私钥，请使用 OpenSSL PKCS#8 PBES2（AES）格式导出")
+	}
+	var params pbes2Params
+	if _, err := asn1.Unmarshal(epki.EncryptionAlgorithm.Parameters.FullBytes, &params); err != nil {
+		return nil, rpc.Error("DB_TLS_FAILED", "PKCS#8 PBES2 参数无效")
+	}
+
+	keyLen, mode, err := resolvePBES2CipherSpec(params.EncryptionScheme.Algorithm)
+	if err != nil {
+		return nil, err
+	}
+
+	derivedKey, err := derivePKCS8Key(params.KeyDerivationFunc, passphrase, keyLen)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(derivedKey)
+
+	plaintext, err := decryptPBES2Data(mode, derivedKey, params.EncryptionScheme.Parameters.FullBytes, epki.EncryptedData)
+	if err != nil {
+		return nil, rpc.Error("KEY_PASSPHRASE_INVALID", "无法使用提供的口令解锁 PKCS#8 加密客户端私钥")
+	}
+	if _, parseErr := x509.ParsePKCS8PrivateKey(plaintext); parseErr != nil {
+		clear(plaintext)
+		return nil, rpc.Error("KEY_PASSPHRASE_INVALID", "无法使用提供的口令解锁 PKCS#8 加密客户端私钥")
+	}
+	return plaintext, nil
+}
+
+func resolvePBES2CipherSpec(oid asn1.ObjectIdentifier) (keyLen int, mode string, err error) {
+	switch {
+	case oid.Equal(oidAES128CBC):
+		return 16, "aes-cbc", nil
+	case oid.Equal(oidAES192CBC):
+		return 24, "aes-cbc", nil
+	case oid.Equal(oidAES256CBC):
+		return 32, "aes-cbc", nil
+	case oid.Equal(oidAES128GCM):
+		return 16, "aes-gcm", nil
+	case oid.Equal(oidAES192GCM):
+		return 24, "aes-gcm", nil
+	case oid.Equal(oidAES256GCM):
+		return 32, "aes-gcm", nil
+	case oid.Equal(oidDESEDE3CBC):
+		return 24, "3des-cbc", nil
+	default:
+		return 0, "", rpc.Error("DB_TLS_FAILED", "不支持的 PKCS#8 对称加密算法")
+	}
+}
+
+func derivePKCS8Key(kdf pkix.AlgorithmIdentifier, passphrase string, defaultKeyLen int) ([]byte, error) {
+	switch {
+	case kdf.Algorithm.Equal(oidPBKDF2):
+		var p pbkdf2Params
+		if _, err := asn1.Unmarshal(kdf.Parameters.FullBytes, &p); err != nil {
+			return nil, rpc.Error("DB_TLS_FAILED", "PKCS#8 PBKDF2 参数无效")
+		}
+		if p.Salt.Class != asn1.ClassUniversal || p.Salt.Tag != asn1.TagOctetString || len(p.Salt.Bytes) == 0 {
+			return nil, rpc.Error("DB_TLS_FAILED", "PKCS#8 PBKDF2 盐值格式无效")
+		}
+		if p.IterationCount <= 0 || p.IterationCount > 10_000_000 {
+			return nil, rpc.Error("DB_TLS_FAILED", "PKCS#8 PBKDF2 迭代次数超出允许范围")
+		}
+		keyLen := defaultKeyLen
+		if p.KeyLength > 0 {
+			keyLen = p.KeyLength
+		}
+		hashFn, err := resolvePBKDF2Hash(p.PRF.Algorithm)
+		if err != nil {
+			return nil, err
+		}
+		key, err := pbkdf2.Key(hashFn, passphrase, p.Salt.Bytes, p.IterationCount, keyLen)
+		if err != nil {
+			return nil, rpc.Error("DB_TLS_FAILED", "PKCS#8 PBKDF2 密钥派生失败")
+		}
+		return key, nil
+
+	case kdf.Algorithm.Equal(oidScrypt):
+		var p scryptParams
+		if _, err := asn1.Unmarshal(kdf.Parameters.FullBytes, &p); err != nil {
+			return nil, rpc.Error("DB_TLS_FAILED", "PKCS#8 scrypt 参数无效")
+		}
+		if len(p.Salt) == 0 || p.CostParameter <= 1 || p.CostParameter > (1<<20) || p.BlockSize <= 0 || p.ParallelizationParameter <= 0 {
+			return nil, rpc.Error("DB_TLS_FAILED", "PKCS#8 scrypt 参数超出安全范围")
+		}
+		keyLen := defaultKeyLen
+		if p.KeyLength > 0 {
+			keyLen = p.KeyLength
+		}
+		pass := []byte(passphrase)
+		defer clear(pass)
+		key, err := scrypt.Key(pass, p.Salt, p.CostParameter, p.BlockSize, p.ParallelizationParameter, keyLen)
+		if err != nil {
+			return nil, rpc.Error("DB_TLS_FAILED", "PKCS#8 scrypt 密钥派生失败")
+		}
+		return key, nil
+
+	default:
+		return nil, rpc.Error("DB_TLS_FAILED", "不支持的 PKCS#8 密钥派生函数（仅支持 PBKDF2/scrypt）")
+	}
+}
+
+func resolvePBKDF2Hash(oid asn1.ObjectIdentifier) (func() hash.Hash, error) {
+	if len(oid) == 0 || oid.Equal(oidHMACSHA1) {
+		return sha1.New, nil
+	}
+	switch {
+	case oid.Equal(oidHMACSHA224):
+		return sha256.New224, nil
+	case oid.Equal(oidHMACSHA256):
+		return sha256.New, nil
+	case oid.Equal(oidHMACSHA384):
+		return sha512.New384, nil
+	case oid.Equal(oidHMACSHA512):
+		return sha512.New, nil
+	default:
+		return nil, rpc.Error("DB_TLS_FAILED", "不支持的 PKCS#8 PBKDF2 PRF 算法")
+	}
+}
+
+func decryptPBES2Data(mode string, key, paramBytes, ciphertext []byte) ([]byte, error) {
+	switch mode {
+	case "aes-cbc":
+		var iv []byte
+		if _, err := asn1.Unmarshal(paramBytes, &iv); err != nil || len(iv) != aes.BlockSize {
+			return nil, errors.New("invalid AES-CBC IV")
+		}
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		return decryptCBCPKCS7(block, iv, ciphertext)
+
+	case "3des-cbc":
+		var iv []byte
+		if _, err := asn1.Unmarshal(paramBytes, &iv); err != nil || len(iv) != des.BlockSize {
+			return nil, errors.New("invalid 3DES-CBC IV")
+		}
+		block, err := des.NewTripleDESCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		return decryptCBCPKCS7(block, iv, ciphertext)
+
+	case "aes-gcm":
+		var nonce []byte
+		var gp aesGCMParams
+		if _, err := asn1.Unmarshal(paramBytes, &gp); err == nil && len(gp.Nonce) > 0 {
+			nonce = gp.Nonce
+		} else if _, err2 := asn1.Unmarshal(paramBytes, &nonce); err2 != nil || len(nonce) == 0 {
+			return nil, errors.New("invalid AES-GCM parameters")
+		}
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		aead, err := cipher.NewGCMWithNonceSize(block, len(nonce))
+		if err != nil {
+			return nil, err
+		}
+		return aead.Open(nil, nonce, ciphertext, nil)
+
+	default:
+		return nil, errors.New("unsupported cipher mode")
+	}
+}
+
+func decryptCBCPKCS7(block cipher.Block, iv, ciphertext []byte) ([]byte, error) {
+	bs := block.BlockSize()
+	if len(ciphertext) == 0 || len(ciphertext)%bs != 0 {
+		return nil, errors.New("invalid ciphertext block alignment")
+	}
+	plain := make([]byte, len(ciphertext))
+	cipher.NewCBCDecrypter(block, iv).CryptBlocks(plain, ciphertext)
+	padLen := int(plain[len(plain)-1])
+	if padLen <= 0 || padLen > bs || padLen > len(plain) {
+		clear(plain)
+		return nil, errors.New("invalid PKCS#7 padding")
+	}
+	for i := len(plain) - padLen; i < len(plain); i++ {
+		if int(plain[i]) != padLen {
+			clear(plain)
+			return nil, errors.New("invalid PKCS#7 padding byte")
+		}
+	}
+	out := make([]byte, len(plain)-padLen)
+	copy(out, plain[:len(plain)-padLen])
+	clear(plain)
 	return out, nil
 }

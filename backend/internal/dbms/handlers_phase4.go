@@ -93,6 +93,20 @@ func (s *Service) handleModel(ctx context.Context, method string, raw json.RawMe
 		}
 		return s.modeler.ExportDictionary(ctx, p)
 
+	case "db.model.validate":
+		var p modeler.ValidateParams
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.modeler.Validate(ctx, p)
+
+	case "db.model.convert":
+		var p modeler.ConvertParams
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.modeler.Convert(ctx, p)
+
 	default:
 		return nil, rpc.Error("UNKNOWN_METHOD", "不受支持的 ER 数据建模操作")
 	}

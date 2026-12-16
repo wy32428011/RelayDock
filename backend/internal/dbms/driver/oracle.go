@@ -694,6 +694,46 @@ func (i *oracleIntrospector) ListObjects(ctx context.Context, database, schema, 
 				items = append(items, ObjectSummary{Kind: "index", Database: database, Schema: sc, Name: name, Extra: map[string]any{"table": tbl}})
 			}
 		}
+	case "package":
+		rows, err := i.q.QueryContext(ctx, `SELECT OBJECT_NAME, COALESCE(STATUS, '') FROM ALL_OBJECTS WHERE OWNER = :1 AND OBJECT_TYPE = 'PACKAGE' ORDER BY OBJECT_NAME`, sc)
+		if err != nil {
+			return nil, 0, false, classifyOracleErr(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name, status string
+			if err := rows.Scan(&name, &status); err == nil {
+				items = append(items, ObjectSummary{Kind: "package", Database: database, Schema: sc, Name: name, Extra: map[string]any{"status": status}})
+			}
+		}
+	case "synonym":
+		rows, err := i.q.QueryContext(ctx, `SELECT SYNONYM_NAME, COALESCE(TABLE_OWNER, ''), COALESCE(TABLE_NAME, '') FROM ALL_SYNONYMS WHERE OWNER = :1 ORDER BY SYNONYM_NAME`, sc)
+		if err != nil {
+			return nil, 0, false, classifyOracleErr(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name, tOwner, tName string
+			if err := rows.Scan(&name, &tOwner, &tName); err == nil {
+				target := tName
+				if tOwner != "" {
+					target = tOwner + "." + tName
+				}
+				items = append(items, ObjectSummary{Kind: "synonym", Database: database, Schema: sc, Name: name, Extra: map[string]any{"target": target}})
+			}
+		}
+	case "tablespace":
+		rows, err := i.q.QueryContext(ctx, `SELECT TABLESPACE_NAME, COALESCE(STATUS, ''), COALESCE(CONTENTS, '') FROM USER_TABLESPACES ORDER BY TABLESPACE_NAME`)
+		if err != nil {
+			return nil, 0, false, classifyOracleErr(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name, status, contents string
+			if err := rows.Scan(&name, &status, &contents); err == nil {
+				items = append(items, ObjectSummary{Kind: "tablespace", Database: database, Name: name, Extra: map[string]any{"status": status, "contents": contents}})
+			}
+		}
 	default:
 		return []ObjectSummary{}, 0, false, nil
 	}
@@ -717,6 +757,207 @@ func (i *oracleIntrospector) InspectObject(ctx context.Context, database, schema
 		Triggers:    []TriggerDef{},
 	}
 
+	switch kind {
+	case "package":
+		specDDL, _ := i.fetchDBMSMetadataDDL(ctx, sc, "package_spec", name)
+		bodyDDL, _ := i.fetchDBMSMetadataDDL(ctx, sc, "package_body", name)
+		if specDDL == "" && bodyDDL == "" {
+			if rows, err := i.q.QueryContext(ctx, `SELECT TYPE, TEXT FROM ALL_SOURCE WHERE OWNER = :1 AND NAME = :2 AND TYPE IN ('PACKAGE', 'PACKAGE BODY') ORDER BY TYPE, LINE`, sc, name); err == nil {
+				var specBuf, bodyBuf strings.Builder
+				for rows.Next() {
+					var typ, txt string
+					if rows.Scan(&typ, &txt) == nil {
+						if strings.EqualFold(typ, "PACKAGE") {
+							specBuf.WriteString(txt)
+						} else {
+							bodyBuf.WriteString(txt)
+						}
+					}
+				}
+				_ = rows.Close()
+				if specBuf.Len() > 0 {
+					specDDL = "CREATE OR REPLACE " + strings.TrimSpace(specBuf.String())
+				}
+				if bodyBuf.Len() > 0 {
+					bodyDDL = "CREATE OR REPLACE " + strings.TrimSpace(bodyBuf.String())
+				}
+			}
+		}
+		var parts []string
+		if specDDL != "" {
+			parts = append(parts, specDDL)
+		}
+		if bodyDDL != "" {
+			parts = append(parts, bodyDDL)
+		}
+		if len(parts) == 0 {
+			return res, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("找不到 Oracle 程序包 %s.%s", sc, name))
+		}
+		combined := strings.Join(parts, "\n/\n")
+		res.DDL = combined
+		res.Definition = combined
+		return res, nil
+
+	case "synonym":
+		if ddl, err := i.fetchDBMSMetadataDDL(ctx, sc, "synonym", name); err == nil && ddl != "" {
+			res.DDL = ddl
+			res.Definition = ddl
+			return res, nil
+		}
+		var tOwner, tName, dbLink sql.NullString
+		err := i.q.QueryRowContext(ctx, `SELECT TABLE_OWNER, TABLE_NAME, DB_LINK FROM ALL_SYNONYMS WHERE OWNER = :1 AND SYNONYM_NAME = :2`, sc, name).
+			Scan(&tOwner, &tName, &dbLink)
+		if errors.Is(err, sql.ErrNoRows) {
+			return res, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("找不到 Oracle 同义词 %s.%s", sc, name))
+		}
+		if err != nil {
+			return res, classifyOracleErr(err)
+		}
+		ref := i.dialect.QuoteTable("", tOwner.String, tName.String)
+		if dbLink.String != "" {
+			ref += "@" + dbLink.String
+		}
+		ddl := fmt.Sprintf("CREATE OR REPLACE SYNONYM %s FOR %s", i.dialect.QuoteTable("", sc, name), ref)
+		res.DDL = ddl
+		res.Definition = ddl
+		return res, nil
+
+	case "tablespace":
+		if ddl, err := i.fetchDBMSMetadataDDL(ctx, "", "tablespace", name); err == nil && ddl != "" {
+			res.Tablespace = name
+			res.DDL = ddl
+			res.Definition = ddl
+			return res, nil
+		}
+		var status, contents string
+		var blockSize sql.NullInt64
+		err := i.q.QueryRowContext(ctx, `SELECT COALESCE(STATUS, ''), COALESCE(CONTENTS, ''), BLOCK_SIZE FROM USER_TABLESPACES WHERE TABLESPACE_NAME = :1`, name).
+			Scan(&status, &contents, &blockSize)
+		if errors.Is(err, sql.ErrNoRows) {
+			return res, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("找不到 Oracle 表空间 %s", name))
+		}
+		if err != nil {
+			return res, classifyOracleErr(err)
+		}
+		res.Tablespace = name
+		res.Comment = fmt.Sprintf("STATUS=%s, CONTENTS=%s, BLOCK_SIZE=%d", status, contents, blockSize.Int64)
+		res.DDL = fmt.Sprintf("-- Tablespace %s (%s)", i.dialect.QuoteIdent(name), res.Comment)
+		res.Definition = res.DDL
+		return res, nil
+
+	case "sequence":
+		var minV, maxV, incV, cacheV, lastV sql.NullInt64
+		var cycleFlag string
+		err := i.q.QueryRowContext(ctx, `SELECT MIN_VALUE, MAX_VALUE, INCREMENT_BY, CACHE_SIZE, LAST_NUMBER, CYCLE_FLAG
+			FROM ALL_SEQUENCES WHERE SEQUENCE_OWNER = :1 AND SEQUENCE_NAME = :2`, sc, name).
+			Scan(&minV, &maxV, &incV, &cacheV, &lastV, &cycleFlag)
+		if errors.Is(err, sql.ErrNoRows) {
+			return res, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("找不到 Oracle 序列 %s.%s", sc, name))
+		}
+		if err != nil {
+			return res, classifyOracleErr(err)
+		}
+		seqDef := &SequenceDef{Name: name, Cycle: strings.EqualFold(cycleFlag, "Y")}
+		if minV.Valid {
+			v := minV.Int64
+			seqDef.MinValue = &v
+		}
+		if maxV.Valid {
+			v := maxV.Int64
+			seqDef.MaxValue = &v
+		}
+		if incV.Valid {
+			v := incV.Int64
+			seqDef.IncrementBy = &v
+		}
+		if cacheV.Valid {
+			v := cacheV.Int64
+			seqDef.CacheSize = &v
+		}
+		if lastV.Valid {
+			v := lastV.Int64
+			seqDef.CurrentValue = &v
+		}
+		res.Sequence = seqDef
+		if ddl, err := i.fetchDBMSMetadataDDL(ctx, sc, "sequence", name); err == nil && ddl != "" {
+			res.DDL = ddl
+			res.Definition = ddl
+		} else if stmts, sErr := buildSequenceDDL(i.dialect, DDLChangeSpec{Action: "create_sequence", Schema: sc, Sequence: seqDef}); sErr == nil && len(stmts) > 0 {
+			res.DDL = stmts[0] + ";"
+			res.Definition = res.DDL
+		}
+		return res, nil
+
+	case "trigger":
+		var tblName, trigType, trigEv, status, whenClause, body sql.NullString
+		err := i.q.QueryRowContext(ctx, `SELECT TABLE_NAME, TRIGGER_TYPE, TRIGGERING_EVENT, STATUS, WHEN_CLAUSE, TRIGGER_BODY
+			FROM ALL_TRIGGERS WHERE OWNER = :1 AND TRIGGER_NAME = :2`, sc, name).
+			Scan(&tblName, &trigType, &trigEv, &status, &whenClause, &body)
+		if errors.Is(err, sql.ErrNoRows) {
+			return res, rpc.Error("DB_NOT_FOUND", fmt.Sprintf("找不到 Oracle 触发器 %s.%s", sc, name))
+		}
+		if err != nil {
+			return res, classifyOracleErr(err)
+		}
+		en := strings.EqualFold(status.String, "ENABLED")
+		forEach := strings.Contains(strings.ToUpper(trigType.String), "EACH ROW")
+		timing := "AFTER"
+		if strings.Contains(strings.ToUpper(trigType.String), "BEFORE") {
+			timing = "BEFORE"
+		} else if strings.Contains(strings.ToUpper(trigType.String), "INSTEAD") {
+			timing = "INSTEAD OF"
+		}
+		res.Triggers = []TriggerDef{{
+			Name:          name,
+			TableName:     tblName.String,
+			Timing:        timing,
+			Event:         trigEv.String,
+			Statement:     strings.TrimSpace(body.String),
+			ForEachRow:    &forEach,
+			WhenCondition: strings.TrimSpace(whenClause.String),
+			Enabled:       &en,
+		}}
+		if ddl, err := i.fetchDBMSMetadataDDL(ctx, sc, "trigger", name); err == nil && ddl != "" {
+			res.DDL = ddl
+			res.Definition = ddl
+		}
+		return res, nil
+
+	case "function", "procedure":
+		rt := &RoutineDef{Kind: kind, Name: name, Language: "PL/SQL"}
+		if argRows, err := i.q.QueryContext(ctx, `SELECT ARGUMENT_NAME, IN_OUT, DATA_TYPE, POSITION
+			FROM ALL_ARGUMENTS WHERE OWNER = :1 AND OBJECT_NAME = :2 AND PACKAGE_NAME IS NULL ORDER BY POSITION`, sc, name); err == nil {
+			for argRows.Next() {
+				var aName, inOut, dType sql.NullString
+				var pos int
+				if argRows.Scan(&aName, &inOut, &dType, &pos) == nil {
+					if pos == 0 {
+						rt.ReturnType = dType.String
+						continue
+					}
+					if aName.String == "" {
+						continue
+					}
+					mode := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(inOut.String), "/", ""))
+					if mode == "INOUT" {
+						mode = "INOUT"
+					} else if mode != "OUT" {
+						mode = "IN"
+					}
+					rt.Params = append(rt.Params, RoutineParam{Name: aName.String, Mode: mode, Type: dType.String})
+				}
+			}
+			_ = argRows.Close()
+		}
+		if ddl, err := i.fetchDBMSMetadataDDL(ctx, sc, kind, name); err == nil && ddl != "" {
+			res.DDL = ddl
+			res.Definition = ddl
+			rt.Body = ddl
+		}
+		res.Routine = rt
+		return res, nil
+	}
+
 	if ddl, err := i.fetchDBMSMetadataDDL(ctx, sc, kind, name); err == nil && ddl != "" {
 		res.DDL = ddl
 		if kind != "table" {
@@ -732,6 +973,42 @@ func (i *oracleIntrospector) InspectObject(ctx context.Context, database, schema
 	}
 	if kind != "table" && kind != "view" && kind != "materialized_view" {
 		return res, nil
+	}
+
+	if kind == "table" {
+		var tsName, comp, compFor sql.NullString
+		if i.q.QueryRowContext(ctx, `SELECT TABLESPACE_NAME, COMPRESSION, COMPRESS_FOR FROM ALL_TABLES WHERE OWNER = :1 AND TABLE_NAME = :2`, sc, name).
+			Scan(&tsName, &comp, &compFor) == nil {
+			res.Tablespace = strings.TrimSpace(tsName.String)
+			if strings.EqualFold(comp.String, "ENABLED") {
+				if strings.TrimSpace(compFor.String) != "" {
+					res.Compression = strings.TrimSpace(compFor.String)
+				} else {
+					res.Compression = "BASIC"
+				}
+			}
+		}
+		var partStrat string
+		if i.q.QueryRowContext(ctx, `SELECT PARTITIONING_TYPE FROM ALL_PART_TABLES WHERE OWNER = :1 AND TABLE_NAME = :2`, sc, name).Scan(&partStrat) == nil && partStrat != "" {
+			res.PartitionStrategy = strings.ToUpper(strings.TrimSpace(partStrat))
+			if pRows, pErr := i.q.QueryContext(ctx, `SELECT PARTITION_NAME, COALESCE(TABLESPACE_NAME, ''), COALESCE(NUM_ROWS, 0)
+				FROM ALL_TAB_PARTITIONS WHERE TABLE_OWNER = :1 AND TABLE_NAME = :2 ORDER BY PARTITION_POSITION`, sc, name); pErr == nil {
+				for pRows.Next() {
+					var pName, pTS string
+					var pRowsEst int64
+					if pRows.Scan(&pName, &pTS, &pRowsEst) == nil {
+						rc := pRowsEst
+						res.Partitions = append(res.Partitions, PartitionDef{
+							Name:             pName,
+							Method:           res.PartitionStrategy,
+							Tablespace:       pTS,
+							RowCountEstimate: &rc,
+						})
+					}
+				}
+				_ = pRows.Close()
+			}
+		}
 	}
 
 	// Columns
@@ -859,6 +1136,7 @@ func (i *oracleIntrospector) InspectObject(ctx context.Context, database, schema
 
 func (i *oracleIntrospector) fetchDBMSMetadataDDL(ctx context.Context, schema, kind, name string) (string, error) {
 	oraType := "TABLE"
+	noSchema := false
 	switch kind {
 	case "table":
 		oraType = "TABLE"
@@ -876,11 +1154,27 @@ func (i *oracleIntrospector) fetchDBMSMetadataDDL(ctx context.Context, schema, k
 		oraType = "SEQUENCE"
 	case "index":
 		oraType = "INDEX"
+	case "package":
+		oraType = "PACKAGE"
+	case "package_spec":
+		oraType = "PACKAGE_SPEC"
+	case "package_body":
+		oraType = "PACKAGE_BODY"
+	case "synonym":
+		oraType = "SYNONYM"
+	case "tablespace":
+		oraType = "TABLESPACE"
+		noSchema = true
 	default:
 		return "", nil
 	}
 	var ddl sql.NullString
-	err := i.q.QueryRowContext(ctx, `SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM DUAL`, oraType, name, schema).Scan(&ddl)
+	var err error
+	if noSchema || schema == "" {
+		err = i.q.QueryRowContext(ctx, `SELECT DBMS_METADATA.GET_DDL(:1, :2) FROM DUAL`, oraType, name).Scan(&ddl)
+	} else {
+		err = i.q.QueryRowContext(ctx, `SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM DUAL`, oraType, name, schema).Scan(&ddl)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -889,8 +1183,10 @@ func (i *oracleIntrospector) fetchDBMSMetadataDDL(ctx context.Context, schema, k
 
 func (i *oracleIntrospector) GetDDL(ctx context.Context, database, schema, kind, name string) (string, error) {
 	sc := i.resolveSchema(schema)
-	if ddl, err := i.fetchDBMSMetadataDDL(ctx, sc, kind, name); err == nil && ddl != "" {
-		return ddl, nil
+	if kind != "package" {
+		if ddl, err := i.fetchDBMSMetadataDDL(ctx, sc, kind, name); err == nil && ddl != "" {
+			return ddl, nil
+		}
 	}
 	insp, err := i.InspectObject(ctx, database, sc, kind, name)
 	if err != nil {
@@ -923,6 +1219,15 @@ func (i *oracleIntrospector) DropObject(ctx context.Context, _, schema, kind, na
 		ddl = "DROP SEQUENCE " + target
 	case "index":
 		ddl = "DROP INDEX " + target
+	case "package":
+		ddl = "DROP PACKAGE " + target
+	case "synonym":
+		ddl = "DROP SYNONYM " + target
+	case "tablespace":
+		ddl = "DROP TABLESPACE " + i.dialect.QuoteIdent(name)
+		if cascade {
+			ddl += " INCLUDING CONTENTS AND DATAFILES"
+		}
 	default:
 		return "", rpc.Error("BAD_PARAMS", "不支持删除该 Oracle 对象类型："+kind)
 	}
@@ -1043,6 +1348,22 @@ func (i *oracleIntrospector) MaintainObject(ctx context.Context, _, schema, obje
 		}
 	case "check":
 		stmt = "ANALYZE TABLE " + target + " VALIDATE STRUCTURE"
+	case "refresh_mview", "refresh_mview_concurrent":
+		mvRef := objectName
+		if sc != "" {
+			mvRef = sc + "." + objectName
+		}
+		method := "C"
+		if act == "refresh_mview_concurrent" {
+			method = "?"
+		}
+		stmt = fmt.Sprintf("BEGIN DBMS_MVIEW.REFRESH(%s, %s); END;", i.dialect.FormatLiteral(mvRef), i.dialect.FormatLiteral(method))
+	case "enable_trigger":
+		stmt = "ALTER TRIGGER " + target + " ENABLE"
+	case "disable_trigger":
+		stmt = "ALTER TRIGGER " + target + " DISABLE"
+	case "enable_event", "disable_event":
+		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "Oracle 不支持 MySQL 风格的定时事件（EVENT），请使用 DBMS_SCHEDULER")
 	case "vacuum", "repair":
 		return MaintainObjectResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "Oracle 请使用 ANALYZE / SHRINK SPACE / ALTER INDEX REBUILD 进行表维护")
 	default:

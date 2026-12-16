@@ -771,3 +771,248 @@ func formatHumanBytes(n int64) string {
 	suffixes := []string{"KiB", "MiB", "GiB", "TiB", "PiB"}
 	return fmt.Sprintf("%.1f %s", float64(n)/float64(div), suffixes[exp])
 }
+
+// BulkDoc represents a single document to index via Elasticsearch _bulk API.
+type BulkDoc struct {
+	ID     string
+	Source map[string]any
+}
+
+// BulkItemError captures a per-document failure returned by Elasticsearch _bulk API.
+type BulkItemError struct {
+	Index  int
+	Status int
+	Reason string
+}
+
+func newESClientFromConfig(cfg driver.ResolvedConfig) (*esClient, error) {
+	if !strings.EqualFold(cfg.Engine, "elasticsearch") {
+		return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "该连接不是 Elasticsearch 引擎")
+	}
+	host := strings.TrimSpace(cfg.Host)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	port := cfg.Port
+	if port <= 0 {
+		port = 9200
+	}
+	scheme := "http"
+	if cfg.Options.Elasticsearch != nil && strings.EqualFold(cfg.Options.Elasticsearch.Scheme, "https") {
+		scheme = "https"
+	} else if cfg.Options.Elasticsearch != nil && strings.EqualFold(cfg.Options.Elasticsearch.Scheme, "http") {
+		scheme = "http"
+	} else if cfg.TLSMode != "" && !strings.EqualFold(cfg.TLSMode, "disabled") {
+		scheme = "https"
+	}
+	timeout := 30 * time.Second
+	if cfg.TimeoutSeconds > 0 {
+		timeout = time.Duration(cfg.TimeoutSeconds) * time.Second
+	}
+	if cfg.Options.Elasticsearch != nil && cfg.Options.Elasticsearch.RequestTimeoutSec > 0 {
+		sec := min(cfg.Options.Elasticsearch.RequestTimeoutSec, 300)
+		timeout = time.Duration(sec) * time.Second
+	}
+	tr := &http.Transport{DisableKeepAlives: true}
+	if cfg.Dialer != nil {
+		if cfg.Dialer.DialContext != nil {
+			tr.DialContext = cfg.Dialer.DialContext
+		}
+		if cfg.Dialer.TLSConfig != nil {
+			tr.TLSClientConfig = cfg.Dialer.TLSConfig.Clone()
+		}
+	}
+	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
+	return &esClient{
+		scheme:    scheme,
+		hostPort:  hostPort,
+		baseURL:   fmt.Sprintf("%s://%s", scheme, hostPort),
+		cfg:       cfg,
+		transport: tr,
+		client: &http.Client{
+			Transport: tr,
+			Timeout:   timeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}, nil
+}
+
+// BulkIndexDocuments sends a batch of documents to Elasticsearch via POST /<index>/_bulk.
+// opType should be "index" (default, upsert/replace) or "create" (insert_ignore semantics).
+func BulkIndexDocuments(ctx context.Context, cfg driver.ResolvedConfig, indexName string, docs []BulkDoc, opType string) (int64, []BulkItemError, error) {
+	if cfg.ReadOnly {
+		return 0, nil, rpc.Error("DB_READ_ONLY", "目标 Elasticsearch 连接处于只读模式，禁止导入写入")
+	}
+	idx, err := validateIndexName(indexName, false)
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(docs) == 0 {
+		return 0, nil, nil
+	}
+	action := "index"
+	if strings.EqualFold(strings.TrimSpace(opType), "create") {
+		action = "create"
+	}
+
+	var buf bytes.Buffer
+	for _, doc := range docs {
+		meta := map[string]any{"_index": idx}
+		if strings.TrimSpace(doc.ID) != "" {
+			meta["_id"] = strings.TrimSpace(doc.ID)
+		}
+		headerLine, err := json.Marshal(map[string]any{action: meta})
+		if err != nil {
+			return 0, nil, err
+		}
+		bodyLine, err := json.Marshal(doc.Source)
+		if err != nil {
+			return 0, nil, err
+		}
+		buf.Write(headerLine)
+		buf.WriteByte('\n')
+		buf.Write(bodyLine)
+		buf.WriteByte('\n')
+	}
+
+	cli, err := newESClientFromConfig(cfg)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() {
+		if cli.transport != nil {
+			cli.transport.CloseIdleConnections()
+		}
+	}()
+
+	relPath := "/" + url.PathEscape(idx) + "/_bulk?refresh=true"
+	status, respBody, _, _, err := cli.do(ctx, http.MethodPost, relPath, buf.Bytes(), "application/x-ndjson", maxESSearchRawBytes)
+	if err != nil {
+		return 0, nil, err
+	}
+	if status < 200 || status >= 300 {
+		return 0, nil, formatESHTTPFailure(status, respBody)
+	}
+
+	var bulkResp struct {
+		Errors bool                        `json:"errors"`
+		Items  []map[string]map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(respBody, &bulkResp); err != nil {
+		return int64(len(docs)), nil, nil
+	}
+	if len(bulkResp.Items) == 0 {
+		return int64(len(docs)), nil, nil
+	}
+	var indexed int64
+	var itemErrs []BulkItemError
+	for i, entry := range bulkResp.Items {
+		var outcome map[string]any
+		for _, v := range entry {
+			outcome = v
+			break
+		}
+		st := int(esInt64(outcome["status"]))
+		if outcome["error"] != nil || (st >= 400) {
+			reason := fmt.Sprintf("HTTP %d", st)
+			if em, ok := outcome["error"].(map[string]any); ok {
+				if r := esStr(em["reason"]); r != "" {
+					reason = r
+				} else if t := esStr(em["type"]); t != "" {
+					reason = t
+				}
+			} else if s := esStr(outcome["error"]); s != "" {
+				reason = s
+			}
+			itemErrs = append(itemErrs, BulkItemError{Index: i, Status: st, Reason: sqlutil.RedactSQL(reason)})
+		} else {
+			indexed++
+		}
+	}
+	return indexed, itemErrs, nil
+}
+
+// ExportDocuments paginates all matching documents from an Elasticsearch index and invokes onHit for each hit.
+func ExportDocuments(ctx context.Context, cfg driver.ResolvedConfig, indexName, queryJSON string, batchSize int, onHit func(id string, source map[string]any) error) (int64, error) {
+	idx, err := validateIndexName(indexName, false)
+	if err != nil {
+		return 0, err
+	}
+	if batchSize <= 0 {
+		batchSize = 500
+	}
+	if batchSize > 5000 {
+		batchSize = 5000
+	}
+
+	var queryObj any = map[string]any{"match_all": map[string]any{}}
+	if q := strings.TrimSpace(queryJSON); q != "" {
+		if err := json.Unmarshal([]byte(q), &queryObj); err != nil {
+			return 0, rpc.Error("BAD_PARAMS", "Elasticsearch 导出查询条件不是合法的 JSON")
+		}
+	}
+
+	cli, err := newESClientFromConfig(cfg)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if cli.transport != nil {
+			cli.transport.CloseIdleConnections()
+		}
+	}()
+
+	relPath := "/" + url.PathEscape(idx) + "/_search"
+	var exported int64
+	from := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return exported, err
+		}
+		reqBody, _ := json.Marshal(map[string]any{
+			"from":  from,
+			"size":  batchSize,
+			"query": queryObj,
+		})
+		status, respBody, _, _, err := cli.do(ctx, http.MethodPost, relPath, reqBody, "application/json", maxESSearchRawBytes)
+		if err != nil {
+			return exported, err
+		}
+		if status < 200 || status >= 300 {
+			return exported, formatESHTTPFailure(status, respBody)
+		}
+		var rawResp struct {
+			Hits struct {
+				Total json.RawMessage `json:"total"`
+				Hits  []struct {
+					ID     string         `json:"_id"`
+					Source map[string]any `json:"_source"`
+				} `json:"hits"`
+			} `json:"hits"`
+		}
+		if err := json.Unmarshal(respBody, &rawResp); err != nil {
+			return exported, rpc.Error("DB_ES_REQUEST_FAILED", "解析 Elasticsearch 搜索结果失败")
+		}
+		if len(rawResp.Hits.Hits) == 0 {
+			break
+		}
+		for _, h := range rawResp.Hits.Hits {
+			src := h.Source
+			if src == nil {
+				src = map[string]any{}
+			}
+			if err := onHit(h.ID, src); err != nil {
+				return exported, err
+			}
+			exported++
+		}
+		from += len(rawResp.Hits.Hits)
+		total := parseESTotal(rawResp.Hits.Total)
+		if len(rawResp.Hits.Hits) < batchSize || (total > 0 && int64(from) >= total) {
+			break
+		}
+	}
+	return exported, nil
+}

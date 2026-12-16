@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BarChart3, ChevronLeft, ChevronRight, Database, Download, Edit3, FileDown, FileText,
-  Filter, Maximize2, Minimize2, Plus, RefreshCw, Save, Sparkles, Trash2, Upload, X,
+  BarChart3, Calculator, ChevronLeft, ChevronRight, Copy, Database, Download, Edit3, FileDown, FileText,
+  Filter, Layers, Maximize2, Minimize2, Plus, RefreshCw, Save, Sparkles, Trash2, Upload, X, Zap,
 } from 'lucide-react';
 import { init as initEChart, use as useECharts, type ECharts } from 'echarts/core';
 import {
   BarChart,
+  BoxplotChart,
   FunnelChart,
+  GaugeChart,
   HeatmapChart,
   LineChart,
   PieChart,
@@ -30,6 +32,7 @@ import type {
   DbBiChartType,
   DbBiDashboard,
   DbBiDashboardDraft,
+  DbBiDashboardPage,
   DbBiDatasource,
   DbBiDatasourceDraft,
   DbBiDatasourceQueryResult,
@@ -64,12 +67,14 @@ import {
 
 useECharts([
   BarChart,
+  BoxplotChart,
   LineChart,
   PieChart,
   ScatterChart,
   HeatmapChart,
   FunnelChart,
   RadarChart,
+  GaugeChart,
   TitleComponent,
   TooltipComponent,
   LegendComponent,
@@ -82,6 +87,33 @@ useECharts([
 const BI_PALETTE_DARK = ['#60a5fa', '#34d399', '#fbbf24', '#f87171', '#a78bfa', '#38bdf8', '#fb923c', '#f472b6'];
 const BI_PALETTE_LIGHT = ['#2563eb', '#059669', '#d97706', '#dc2626', '#7c3aed', '#0284c7', '#ea580c', '#db2777'];
 const NUMERIC_CANONICAL_TYPES = new Set<DbCanonicalType>(['int', 'uint', 'decimal', 'float']);
+
+const BI_EXTRA_CHART_TYPE_LABELS: Partial<Record<DbBiChartType, string>> = {
+  boxplot: '箱线图',
+  bubble: '气泡图',
+  gauge: '仪表盘',
+  combo: '双轴组合图',
+};
+
+function getBiChartTypeLabel(chartType: DbBiChartType): string {
+  return DB_BI_CHART_TYPE_LABELS[chartType] ?? BI_EXTRA_CHART_TYPE_LABELS[chartType] ?? chartType;
+}
+
+const CALC_FIELD_NAME_RE = /^[A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*$/;
+const CALC_FIELD_FORBIDDEN_RE = /;|\b(?:insert|update|delete|drop|alter|create|truncate|grant|revoke)\b/i;
+
+const CALCULATED_FIELD_TEMPLATES: ReadonlyArray<{
+  label: string;
+  name: string;
+  expression: string;
+  dataType: DbCanonicalType;
+  role: 'dimension' | 'measure';
+}> = [
+  { label: '毛利 (revenue - cost)', name: 'profit', expression: 'revenue - cost', dataType: 'decimal', role: 'measure' },
+  { label: '单价 (round(amount / qty, 2))', name: 'unit_price', expression: 'round(amount / qty, 2)', dataType: 'decimal', role: 'measure' },
+  { label: '区域拼接 (concat(region, \'-\', city))', name: 'region_city', expression: "concat(region, '-', city)", dataType: 'string', role: 'dimension' },
+  { label: '利润率 (round((revenue - cost) / nullif(revenue, 0) * 100, 2))', name: 'profit_rate', expression: 'round((revenue - cost) / nullif(revenue, 0) * 100, 2)', dataType: 'decimal', role: 'measure' },
+];
 
 function makeBiId(prefix: string): string {
   const rand = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -156,15 +188,99 @@ export function resolveEffectiveAggOp(op: DbBiAggregationOp, preAggregated = fal
   return op;
 }
 
-export function datasourceHasField(ds: DbBiDatasource | undefined, field: string): boolean {
+const CHART_CALC_FIELDS_OPTION_KEY = 'calculatedFields';
+
+export function getChartCalculatedFields(chart: DbBiChartConfig | undefined): DbBiField[] {
+  const raw = chart?.options?.[CHART_CALC_FIELDS_OPTION_KEY];
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: DbBiField[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Partial<DbBiField>;
+      const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+      const expression = typeof rec.expression === 'string' ? rec.expression.trim() : '';
+      if (!name || !expression) continue;
+      out.push({
+        name,
+        ...(typeof rec.label === 'string' && rec.label.trim() ? { label: rec.label.trim() } : {}),
+        dataType: (rec.dataType ?? 'decimal') as DbCanonicalType,
+        role: rec.role === 'dimension' ? 'dimension' : 'measure',
+        expression,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function setChartCalculatedFields(chart: DbBiChartConfig, fields: DbBiField[]): DbBiChartConfig {
+  const cleaned = fields
+    .map((f) => ({
+      name: f.name.trim(),
+      ...(f.label?.trim() ? { label: f.label.trim() } : {}),
+      dataType: f.dataType,
+      role: f.role ?? 'measure',
+      expression: (f.expression ?? '').trim(),
+    }))
+    .filter((f) => f.name.length > 0 && f.expression.length > 0);
+  const nextOptions: Record<string, string | number | boolean> = { ...(chart.options ?? {}) };
+  if (cleaned.length > 0) {
+    nextOptions[CHART_CALC_FIELDS_OPTION_KEY] = JSON.stringify(cleaned);
+  } else {
+    delete nextOptions[CHART_CALC_FIELDS_OPTION_KEY];
+  }
+  return {
+    ...chart,
+    ...(Object.keys(nextOptions).length > 0 ? { options: nextOptions } : { options: undefined }),
+  };
+}
+
+function extractCalculatedFields(ds?: DbBiDatasource, chart?: DbBiChartConfig): DbBiField[] {
+  const byName = new Map<string, DbBiField>();
+  for (const f of ds?.fields ?? []) {
+    const expr = (f.expression ?? '').trim();
+    const name = f.name.trim();
+    if (name && expr) {
+      byName.set(name.toLowerCase(), {
+        name,
+        ...(f.label?.trim() ? { label: f.label.trim() } : {}),
+        dataType: f.dataType,
+        role: f.role ?? (NUMERIC_CANONICAL_TYPES.has(f.dataType) ? 'measure' : 'dimension'),
+        expression: expr,
+      });
+    }
+  }
+  for (const f of getChartCalculatedFields(chart)) {
+    byName.set(f.name.toLowerCase(), f);
+  }
+  return Array.from(byName.values());
+}
+
+export function datasourceHasField(
+  ds: DbBiDatasource | undefined,
+  field: string,
+  extraFields?: DbBiField[],
+): boolean {
   const target = field.trim().toLowerCase();
-  if (!target || !ds) return false;
-  return (ds.fields ?? []).some((f) => f.name.trim().toLowerCase() === target);
+  if (!target) return false;
+  if (ds && (ds.fields ?? []).some((f) => f.name.trim().toLowerCase() === target)) {
+    return true;
+  }
+  if (extraFields && extraFields.some((f) => f.name.trim().toLowerCase() === target)) {
+    return true;
+  }
+  return false;
 }
 
 export interface BiChartQueryPlan {
   groupBy?: string[];
   aggregations?: DbBiAggregation[];
+  calculatedFields?: DbBiField[];
+  pushdownGroupBy?: boolean;
   preAggregated: boolean;
 }
 
@@ -176,9 +292,20 @@ function pushUniqueField(list: string[], field: string | undefined): void {
   }
 }
 
-export function buildBiChartQueryPlan(chart: DbBiChartConfig): BiChartQueryPlan {
-  if (chart.chartType === 'table' || chart.chartType === 'scatter') {
-    return { preAggregated: false };
+export function buildBiChartQueryPlan(chart: DbBiChartConfig, datasource?: DbBiDatasource): BiChartQueryPlan {
+  const calcFields = extractCalculatedFields(datasource, chart);
+  const extraPlan: Partial<BiChartQueryPlan> = {
+    ...(calcFields.length > 0 ? { calculatedFields: calcFields } : {}),
+    ...(datasource ? { pushdownGroupBy: true } : {}),
+  };
+
+  if (
+    chart.chartType === 'table'
+    || chart.chartType === 'scatter'
+    || chart.chartType === 'bubble'
+    || chart.chartType === 'boxplot'
+  ) {
+    return { ...extraPlan, preAggregated: false };
   }
 
   const primaryOp: DbBiAggregationOp = chart.aggregations?.[0]?.op ?? 'sum';
@@ -194,14 +321,17 @@ export function buildBiChartQueryPlan(chart: DbBiChartConfig): BiChartQueryPlan 
     alias: field,
   });
 
-  if (chart.chartType === 'kpi') {
+  if (chart.chartType === 'kpi' || chart.chartType === 'gauge') {
     const measureFields: string[] = [];
     pushUniqueField(measureFields, chart.valueField || chart.yFields?.[0] || chart.aggregations?.[0]?.field);
-    pushUniqueField(measureFields, chart.kpiCompareField);
+    if (chart.chartType === 'kpi') {
+      pushUniqueField(measureFields, chart.kpiCompareField);
+    }
     if (measureFields.length === 0) {
-      return { preAggregated: false };
+      return { ...extraPlan, preAggregated: false };
     }
     return {
+      ...extraPlan,
       aggregations: measureFields.map(makeAgg),
       preAggregated: true,
     };
@@ -212,8 +342,10 @@ export function buildBiChartQueryPlan(chart: DbBiChartConfig): BiChartQueryPlan 
     if (chart.chartType === 'pivot') {
       for (const f of chart.pivotRows ?? []) pushUniqueField(groupBy, f);
       if (groupBy.length === 0) pushUniqueField(groupBy, chart.xField || chart.categoryField);
-      for (const f of chart.pivotCols ?? []) pushUniqueField(groupBy, f);
-      if (groupBy.length < 2) pushUniqueField(groupBy, chart.seriesField);
+      const colDims: string[] = [];
+      for (const f of chart.pivotCols ?? []) pushUniqueField(colDims, f);
+      if (colDims.length === 0) pushUniqueField(colDims, chart.seriesField);
+      for (const f of colDims) pushUniqueField(groupBy, f);
     } else {
       pushUniqueField(groupBy, chart.xField || chart.categoryField);
       pushUniqueField(groupBy, chart.seriesField || chart.pivotCols?.[0]);
@@ -224,17 +356,18 @@ export function buildBiChartQueryPlan(chart: DbBiChartConfig): BiChartQueryPlan 
     const measureFields: string[] = [];
     pushUniqueField(measureFields, chart.valueField || chart.yFields?.[0] || chart.aggregations?.[0]?.field);
     if (groupBy.length === 0 && measureFields.length === 0) {
-      return { preAggregated: false };
+      return { ...extraPlan, preAggregated: false };
     }
     const aggregations = measureFields.length > 0 ? measureFields.map(makeAgg) : undefined;
     return {
+      ...extraPlan,
       ...(groupBy.length > 0 ? { groupBy } : {}),
       ...(aggregations ? { aggregations } : {}),
       preAggregated: Boolean(aggregations && aggregations.length > 0),
     };
   }
 
-  // bar / stacked_bar / line / area / pie / donut / funnel / radar
+  // bar / stacked_bar / line / area / pie / donut / funnel / radar / combo
   const groupBy: string[] = [];
   const dimField = (chart.xField || chart.categoryField || '').trim();
   if (dimField) {
@@ -244,15 +377,19 @@ export function buildBiChartQueryPlan(chart: DbBiChartConfig): BiChartQueryPlan 
   }
   const measureFields: string[] = [];
   for (const yf of chart.yFields ?? []) pushUniqueField(measureFields, yf);
+  if (chart.chartType === 'combo') {
+    for (const y2f of chart.y2Fields ?? []) pushUniqueField(measureFields, y2f);
+  }
   if (measureFields.length === 0) {
     pushUniqueField(measureFields, chart.valueField || chart.aggregations?.[0]?.field);
   }
 
   if (groupBy.length === 0) {
-    return { preAggregated: false };
+    return { ...extraPlan, preAggregated: false };
   }
   const aggregations = measureFields.length > 0 ? measureFields.map(makeAgg) : undefined;
   return {
+    ...extraPlan,
     groupBy,
     ...(aggregations ? { aggregations } : {}),
     preAggregated: Boolean(aggregations && aggregations.length > 0),
@@ -341,6 +478,41 @@ export function computeAggregation(values: unknown[], op: DbBiAggregationOp): nu
   return 0;
 }
 
+export type BoxplotStats = [number, number, number, number, number];
+
+/**
+ * Compute standard 5-number summary [min, Q1, median, Q3, max]
+ * using linear interpolation (R-7 / ECharts prepareBoxplotData convention).
+ */
+export function computeBoxplotStats(values: unknown[]): BoxplotStats {
+  const nums = values
+    .map(toNumeric)
+    .filter((n): n is number => n !== null)
+    .sort((a, b) => a - b);
+  if (nums.length === 0) return [0, 0, 0, 0, 0];
+  if (nums.length === 1) {
+    const single = Number(nums[0].toFixed(4));
+    return [single, single, single, single, single];
+  }
+  const quantile = (p: number): number => {
+    const pos = (nums.length - 1) * p;
+    const lower = Math.floor(pos);
+    const upper = Math.ceil(pos);
+    const weight = pos - lower;
+    const raw = lower === upper
+      ? nums[lower]
+      : nums[lower] + (nums[upper] - nums[lower]) * weight;
+    return Number(raw.toFixed(4));
+  };
+  return [
+    Number(nums[0].toFixed(4)),
+    quantile(0.25),
+    quantile(0.5),
+    quantile(0.75),
+    Number(nums[nums.length - 1].toFixed(4)),
+  ];
+}
+
 export interface AggregatedChartSeries {
   categories: string[];
   series: Array<{ name: string; data: number[] }>;
@@ -388,7 +560,7 @@ export function aggregateChartData(
   return { categories, series };
 }
 
-function buildEChartsOption(
+export function buildEChartsOption(
   chart: DbBiChartConfig,
   columns: string[],
   rows: unknown[][],
@@ -420,6 +592,231 @@ function buildEChartsOption(
     legend: showLegend ? { bottom: 0, textStyle: { color: mutedColor, fontSize: 11 } } : { show: false },
     textStyle: { color: textColor },
   };
+
+  if (chart.chartType === 'boxplot') {
+    const colIdx = new Map(columns.map((c, i) => [c.toLowerCase(), i]));
+    const xIdx = dimField ? colIdx.get(dimField.toLowerCase()) ?? 0 : 0;
+    const valField = chart.valueField || measureFields[0] || columns[1] || columns[0] || '';
+    const vIdx = valField ? colIdx.get(valField.toLowerCase()) ?? Math.min(1, columns.length - 1) : 1;
+    const grouped = new Map<string, unknown[]>();
+    for (const r of rows) {
+      const key = String(r[xIdx] ?? '(空)');
+      const bucket = grouped.get(key) ?? [];
+      bucket.push(r[vIdx]);
+      grouped.set(key, bucket);
+    }
+    const boxCategories = Array.from(grouped.keys());
+    const boxData = boxCategories.map((cat) => computeBoxplotStats(grouped.get(cat) ?? []));
+    return {
+      categories: boxCategories,
+      option: {
+        ...base,
+        tooltip: {
+          trigger: 'item',
+          formatter: (params: { name?: unknown; value?: unknown }) => {
+            const v = Array.isArray(params?.value) ? params.value : [];
+            const offset = v.length >= 6 ? 1 : 0;
+            const title = escapeXml(String(params?.name ?? ''));
+            return `${title}<br/>最大值: ${escapeXml(String(v[offset + 4] ?? '-'))}<br/>Q3: ${escapeXml(String(v[offset + 3] ?? '-'))}<br/>中位数: ${escapeXml(String(v[offset + 2] ?? '-'))}<br/>Q1: ${escapeXml(String(v[offset + 1] ?? '-'))}<br/>最小值: ${escapeXml(String(v[offset] ?? '-'))}`;
+          },
+        },
+        grid: { left: 52, right: 20, top: 20, bottom: showLegend ? 44 : 28 },
+        xAxis: {
+          type: 'category',
+          data: boxCategories,
+          axisLabel: { color: mutedColor },
+          axisLine: { lineStyle: { color: gridLine } },
+        },
+        yAxis: {
+          type: 'value',
+          axisLabel: { color: mutedColor },
+          splitLine: { lineStyle: { color: gridLine } },
+        },
+        series: [{
+          name: valField || chart.title,
+          type: 'boxplot',
+          data: boxData,
+        }],
+      },
+    };
+  }
+
+  if (chart.chartType === 'bubble') {
+    const colIdx = new Map(columns.map((c, i) => [c.toLowerCase(), i]));
+    const xField = dimField || columns[0] || '';
+    const yField = measureFields[0] || columns[1] || columns[0] || '';
+    const sizeField = chart.sizeField || columns[2] || yField;
+    const labelField = chart.categoryField || chart.seriesField;
+    const xIdx = xField ? colIdx.get(xField.toLowerCase()) ?? 0 : 0;
+    const yIdx = yField ? colIdx.get(yField.toLowerCase()) ?? Math.min(1, columns.length - 1) : 1;
+    const sIdx = sizeField ? colIdx.get(sizeField.toLowerCase()) ?? Math.min(2, columns.length - 1) : yIdx;
+    const lIdx = labelField ? colIdx.get(labelField.toLowerCase()) : undefined;
+
+    const points: Array<[number, number, number, string]> = rows.map((r) => {
+      const xv = toNumeric(r[xIdx]) ?? 0;
+      const yv = toNumeric(r[yIdx]) ?? 0;
+      const sv = Math.abs(toNumeric(r[sIdx]) ?? 1);
+      const lbl = lIdx !== undefined ? String(r[lIdx] ?? '') : String(r[xIdx] ?? '');
+      return [xv, yv, sv, lbl];
+    });
+    const sizes = points.map((p) => p[2]);
+    const minSize = sizes.length > 0 ? Math.min(...sizes) : 0;
+    const maxSize = sizes.length > 0 ? Math.max(...sizes) : 1;
+    const computeRadius = (rawVal: unknown): number => {
+      const arr = Array.isArray(rawVal) ? rawVal : [];
+      const s = Math.abs(toNumeric(arr[2]) ?? minSize);
+      if (maxSize <= minSize) return 24;
+      const ratio = Math.max(0, Math.min(1, (s - minSize) / (maxSize - minSize)));
+      return Number((10 + ratio * 42).toFixed(2));
+    };
+    const bubbleCategories = Array.from(new Set(points.map((p) => p[3]).filter((s) => s.length > 0)));
+    return {
+      categories: bubbleCategories,
+      option: {
+        ...base,
+        tooltip: {
+          trigger: 'item',
+          formatter: (params: { value?: unknown }) => {
+            const arr = Array.isArray(params?.value) ? params.value : [];
+            const lbl = arr[3] ? `<strong>${escapeXml(String(arr[3]))}</strong><br/>` : '';
+            return `${lbl}${escapeXml(xField)}: ${escapeXml(String(arr[0] ?? '-'))}<br/>${escapeXml(yField)}: ${escapeXml(String(arr[1] ?? '-'))}<br/>${escapeXml(sizeField)}: ${escapeXml(String(arr[2] ?? '-'))}`;
+          },
+        },
+        grid: { left: 52, right: 24, top: 24, bottom: showLegend ? 44 : 28 },
+        xAxis: {
+          type: 'value',
+          name: xField,
+          nameTextStyle: { color: mutedColor, fontSize: 11 },
+          axisLabel: { color: mutedColor },
+          splitLine: { lineStyle: { color: gridLine } },
+        },
+        yAxis: {
+          type: 'value',
+          name: yField,
+          nameTextStyle: { color: mutedColor, fontSize: 11 },
+          axisLabel: { color: mutedColor },
+          splitLine: { lineStyle: { color: gridLine } },
+        },
+        series: [{
+          name: `${xField} / ${yField} (${sizeField})`,
+          type: 'scatter',
+          data: points,
+          symbolSize: computeRadius,
+          itemStyle: { opacity: 0.78 },
+          label: { show: showLabels, position: 'top', color: textColor, formatter: (p: { value?: unknown[] }) => String(p.value?.[3] ?? '') },
+        }],
+      },
+    };
+  }
+
+  if (chart.chartType === 'gauge') {
+    const vField = chart.valueField || measureFields[0] || columns[0] || '';
+    const vIdx = columns.findIndex((c) => c.toLowerCase() === vField.toLowerCase());
+    const effectiveOp = resolveEffectiveAggOp(primaryAgg, preAggregated);
+    const rawVal = computeAggregation(rows.map((r) => (vIdx >= 0 ? r[vIdx] : r[0])), effectiveOp);
+    const val = Number(rawVal.toFixed(2));
+    const min = typeof chart.gaugeMin === 'number' && Number.isFinite(chart.gaugeMin) ? chart.gaugeMin : 0;
+    const max = typeof chart.gaugeMax === 'number' && Number.isFinite(chart.gaugeMax) && chart.gaugeMax > min
+      ? chart.gaugeMax
+      : Math.max(100, min + 100);
+    const unit = chart.unit ?? '';
+    return {
+      categories: [],
+      option: {
+        ...base,
+        tooltip: {
+          trigger: 'item',
+          formatter: (params: { name?: unknown; value?: unknown }) =>
+            `${escapeXml(String(params?.name ?? chart.title))}: ${escapeXml(String(params?.value ?? val))}${unit ? ` ${escapeXml(unit)}` : ''}`,
+        },
+        legend: { show: false },
+        series: [{
+          name: chart.title,
+          type: 'gauge',
+          min,
+          max,
+          progress: { show: true, width: 12 },
+          axisLine: { lineStyle: { width: 12 } },
+          axisTick: { show: false },
+          splitLine: { length: 8, lineStyle: { width: 1.5, color: mutedColor } },
+          axisLabel: { color: mutedColor, fontSize: 10 },
+          anchor: { show: true, showAbove: true, size: 12 },
+          title: { color: mutedColor, fontSize: 12, offsetCenter: [0, '68%'] },
+          detail: {
+            valueAnimation: false,
+            color: textColor,
+            fontSize: 20,
+            offsetCenter: [0, '42%'],
+            formatter: (v: number) => `${v}${unit ? ` ${unit}` : ''}`,
+          },
+          data: [{ value: val, name: vField || chart.title }],
+        }],
+      },
+    };
+  }
+
+  if (chart.chartType === 'combo') {
+    const leftFields = measureFields.length > 0 ? measureFields : columns.slice(1, 2);
+    const rightFields = chart.y2Fields && chart.y2Fields.length > 0
+      ? chart.y2Fields
+      : columns.length > 2
+        ? columns.slice(2, 3)
+        : [];
+    const leftAgg = aggregateChartData(columns, rows, dimField, leftFields, primaryAgg, preAggregated);
+    const rightAgg = rightFields.length > 0
+      ? aggregateChartData(columns, rows, dimField, rightFields, primaryAgg, preAggregated)
+      : { categories: leftAgg.categories, series: [] };
+    return {
+      categories: leftAgg.categories,
+      option: {
+        ...base,
+        tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
+        grid: { left: 52, right: 52, top: 24, bottom: showLegend ? 44 : 28 },
+        xAxis: {
+          type: 'category',
+          data: leftAgg.categories,
+          axisLabel: { color: mutedColor },
+          axisLine: { lineStyle: { color: gridLine } },
+        },
+        yAxis: [
+          {
+            type: 'value',
+            name: leftFields.join(', '),
+            position: 'left',
+            nameTextStyle: { color: mutedColor, fontSize: 11 },
+            axisLabel: { color: mutedColor },
+            splitLine: { lineStyle: { color: gridLine } },
+          },
+          {
+            type: 'value',
+            name: rightFields.join(', ') || '右 Y 轴',
+            position: 'right',
+            nameTextStyle: { color: mutedColor, fontSize: 11 },
+            axisLabel: { color: mutedColor },
+            splitLine: { show: false },
+          },
+        ],
+        series: [
+          ...leftAgg.series.map((s) => ({
+            name: s.name,
+            type: 'bar',
+            yAxisIndex: 0,
+            barMaxWidth: 38,
+            label: { show: showLabels, position: 'top', color: textColor },
+            data: s.data,
+          })),
+          ...rightAgg.series.map((s) => ({
+            name: s.name,
+            type: 'line',
+            yAxisIndex: 1,
+            smooth: true,
+            label: { show: showLabels, position: 'top', color: textColor },
+            data: s.data,
+          })),
+        ],
+      },
+    };
+  }
 
   if (chart.chartType === 'pie' || chart.chartType === 'donut') {
     const vals = series[0]?.data ?? [];
@@ -676,45 +1073,320 @@ function EChartsCanvasCard({
   );
 }
 
-function buildPivotMatrix(
-  columns: string[],
+export interface MultiLevelPivotConfig {
+  pivotRows: string[];
+  pivotCols: string[];
+  valueField: string;
+  aggOp?: DbBiAggregationOp;
+  showSubtotals?: boolean;
+  pivotShowSubtotals?: boolean;
+  colorScale?: boolean;
+  pivotColorScale?: boolean;
+  preAggregated?: boolean;
+}
+
+export interface PivotAxisNode {
+  key: string;
+  path: string[];
+  label: string;
+  depth: number;
+  kind: 'data' | 'subtotal' | 'total';
+}
+
+export interface PivotHeaderCell {
+  key: string;
+  label: string;
+  colSpan: number;
+  kind: 'data' | 'subtotal' | 'total';
+}
+
+export interface PivotCell {
+  value: number;
+  normalized: number;
+  backgroundColor?: string;
+  hasData: boolean;
+}
+
+export interface MultiLevelPivotResult {
+  rowFields: string[];
+  colFields: string[];
+  rowEntries: PivotAxisNode[];
+  colEntries: PivotAxisNode[];
+  colHeaderLevels: PivotHeaderCell[][];
+  cells: Map<string, PivotCell>;
+  minValue: number;
+  maxValue: number;
+  showSubtotals: boolean;
+  colorScale: boolean;
+}
+
+interface PivotTreeNode {
+  label: string;
+  children: Map<string, PivotTreeNode>;
+}
+
+function insertPivotPath(root: Map<string, PivotTreeNode>, path: string[]): void {
+  let map = root;
+  for (const part of path) {
+    let node = map.get(part);
+    if (!node) {
+      node = { label: part, children: new Map() };
+      map.set(part, node);
+    }
+    map = node.children;
+  }
+}
+
+function flattenPivotTree(
+  root: Map<string, PivotTreeNode>,
+  maxLevels: number,
+  showSubtotals: boolean,
+  includeTotal: boolean,
+): PivotAxisNode[] {
+  const entries: PivotAxisNode[] = [];
+  const walk = (map: Map<string, PivotTreeNode>, prefix: string[]) => {
+    const level = prefix.length;
+    for (const [part, node] of map.entries()) {
+      const curPath = [...prefix, part];
+      if (level >= maxLevels - 1 || node.children.size === 0) {
+        const padded = [...curPath];
+        while (padded.length < maxLevels) padded.push('');
+        entries.push({
+          key: curPath.join('\u0000'),
+          path: padded,
+          label: curPath.join(' / '),
+          depth: level,
+          kind: 'data',
+        });
+      } else {
+        walk(node.children, curPath);
+        if (showSubtotals) {
+          const subPath = [...curPath, '小计'];
+          while (subPath.length < maxLevels) subPath.push('');
+          entries.push({
+            key: `__sub__\u0000${curPath.join('\u0000')}`,
+            path: subPath,
+            label: `${curPath.join(' / ')} 小计`,
+            depth: level,
+            kind: 'subtotal',
+          });
+        }
+      }
+    }
+  };
+  walk(root, []);
+  if (includeTotal && entries.length > 0) {
+    const totalPath = ['总计'];
+    while (totalPath.length < maxLevels) totalPath.push('');
+    entries.push({
+      key: '__total__',
+      path: totalPath,
+      label: '总计',
+      depth: 0,
+      kind: 'total',
+    });
+  }
+  return entries;
+}
+
+function buildPivotHeaderLevels(colEntries: PivotAxisNode[], colDepth: number): PivotHeaderCell[][] {
+  if (colEntries.length === 0) return [];
+  const levels: PivotHeaderCell[][] = [];
+  for (let lvl = 0; lvl < colDepth; lvl += 1) {
+    const row: PivotHeaderCell[] = [];
+    for (let i = 0; i < colEntries.length; i += 1) {
+      const entry = colEntries[i];
+      const label = entry.path[lvl] ?? '';
+      const isTotal = entry.kind === 'total';
+      const isSubtotalAtOrAbove = entry.kind === 'subtotal' && lvl > entry.depth;
+      const cellKind: 'data' | 'subtotal' | 'total' = isTotal
+        ? 'total'
+        : isSubtotalAtOrAbove
+          ? 'subtotal'
+          : 'data';
+      const canMergePrev = lvl < colDepth - 1 && row.length > 0 && (() => {
+        const prevEntry = colEntries[i - 1];
+        if ((prevEntry.kind === 'total') !== isTotal) return false;
+        const prevPrefix = prevEntry.path.slice(0, lvl + 1).join('\u0000');
+        const curPrefix = entry.path.slice(0, lvl + 1).join('\u0000');
+        return prevPrefix === curPrefix;
+      })();
+      if (canMergePrev) {
+        row[row.length - 1].colSpan += 1;
+      } else {
+        row.push({
+          key: `${lvl}-${i}-${entry.key}`,
+          label: isTotal && lvl > 0 ? '' : label,
+          colSpan: 1,
+          kind: cellKind,
+        });
+      }
+    }
+    levels.push(row);
+  }
+  return levels;
+}
+
+function computePivotColorScaleBg(normalized: number): string {
+  const t = Math.max(0, Math.min(1, normalized));
+  let r: number;
+  let g: number;
+  let b: number;
+  if (t <= 0.5) {
+    const u = t * 2;
+    r = Math.round(59 + (16 - 59) * u);
+    g = Math.round(130 + (185 - 130) * u);
+    b = Math.round(246 + (129 - 246) * u);
+  } else {
+    const u = (t - 0.5) * 2;
+    r = Math.round(16 + (245 - 16) * u);
+    g = Math.round(185 + (158 - 185) * u);
+    b = Math.round(129 + (11 - 129) * u);
+  }
+  const alpha = Number((0.12 + t * 0.34).toFixed(3));
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+export function buildMultiLevelPivot(
   rows: unknown[][],
-  rowField: string,
-  colField: string,
-  valField: string,
-  aggOp: DbBiAggregationOp,
-  preAggregated = false,
-): { rowKeys: string[]; colKeys: string[]; cells: Map<string, number> } {
+  cols: string[],
+  config: MultiLevelPivotConfig,
+): MultiLevelPivotResult {
+  const showSubtotals = Boolean(config.showSubtotals ?? config.pivotShowSubtotals);
+  const colorScale = Boolean(config.colorScale ?? config.pivotColorScale);
+  const effectiveOp = resolveEffectiveAggOp(config.aggOp ?? 'sum', Boolean(config.preAggregated));
+
   const firstColIdx = new Map<string, number>();
   const lastColIdx = new Map<string, number>();
-  columns.forEach((c, i) => {
+  cols.forEach((c, i) => {
     const lower = c.toLowerCase();
     if (!firstColIdx.has(lower)) firstColIdx.set(lower, i);
     lastColIdx.set(lower, i);
   });
-  const rIdx = firstColIdx.get(rowField.toLowerCase()) ?? 0;
-  const cIdx = firstColIdx.get(colField.toLowerCase()) ?? 1;
-  const vIdx = lastColIdx.get(valField.toLowerCase()) ?? Math.min(2, columns.length - 1);
-  const effectiveOp = resolveEffectiveAggOp(aggOp, preAggregated);
 
-  const rowSet = new Set<string>();
-  const colSet = new Set<string>();
+  const cleanRowFields = (config.pivotRows ?? []).map((s) => s.trim()).filter(Boolean);
+  const rowFields = cleanRowFields.length > 0 ? cleanRowFields : (cols[0] ? [cols[0]] : []);
+  const cleanColFields = (config.pivotCols ?? []).map((s) => s.trim()).filter(Boolean);
+  const colFields = cleanColFields;
+
+  if (rows.length === 0 || rowFields.length === 0) {
+    return {
+      rowFields,
+      colFields,
+      rowEntries: [],
+      colEntries: [],
+      colHeaderLevels: [],
+      cells: new Map(),
+      minValue: 0,
+      maxValue: 0,
+      showSubtotals,
+      colorScale,
+    };
+  }
+
+  const rIndices = rowFields.map((f, idx) => firstColIdx.get(f.toLowerCase()) ?? Math.min(idx, cols.length - 1));
+  const cIndices = colFields.map((f, idx) => firstColIdx.get(f.toLowerCase()) ?? Math.min(idx + 1, cols.length - 1));
+  const vField = (config.valueField ?? '').trim();
+  const vIdx = vField
+    ? (lastColIdx.get(vField.toLowerCase()) ?? Math.max(0, cols.length - 1))
+    : Math.max(0, cols.length - 1);
+
+  const rowTree = new Map<string, PivotTreeNode>();
+  const colTree = new Map<string, PivotTreeNode>();
   const buckets = new Map<string, unknown[]>();
+  const colDepth = Math.max(1, colFields.length);
+
   for (const row of rows) {
-    const rk = String(row[rIdx] ?? '(空)');
-    const ck = String(row[cIdx] ?? '(空)');
-    rowSet.add(rk);
-    colSet.add(ck);
-    const key = `${rk}\u0000${ck}`;
-    const arr = buckets.get(key) ?? [];
-    arr.push(row[vIdx]);
-    buckets.set(key, arr);
+    const rPath = rIndices.map((idx) => String(row[idx] ?? '(空)'));
+    const cPath = cIndices.length > 0 ? cIndices.map((idx) => String(row[idx] ?? '(空)')) : ['汇总'];
+    insertPivotPath(rowTree, rPath);
+    insertPivotPath(colTree, cPath);
+
+    const val = row[vIdx];
+    const rowKeys: string[] = [rPath.join('\u0000')];
+    if (showSubtotals) {
+      for (let k = 1; k < rPath.length; k += 1) {
+        rowKeys.push(`__sub__\u0000${rPath.slice(0, k).join('\u0000')}`);
+      }
+      rowKeys.push('__total__');
+    }
+
+    const colKeys: string[] = [cPath.join('\u0000')];
+    if (showSubtotals && colFields.length > 0) {
+      for (let k = 1; k < cPath.length; k += 1) {
+        colKeys.push(`__sub__\u0000${cPath.slice(0, k).join('\u0000')}`);
+      }
+      colKeys.push('__total__');
+    }
+
+    for (const rk of rowKeys) {
+      for (const ck of colKeys) {
+        const cellKey = `${rk}\u0001${ck}`;
+        const arr = buckets.get(cellKey);
+        if (arr) arr.push(val);
+        else buckets.set(cellKey, [val]);
+      }
+    }
   }
-  const cells = new Map<string, number>();
-  for (const [k, vals] of buckets.entries()) {
-    cells.set(k, Number(computeAggregation(vals, effectiveOp).toFixed(2)));
+
+  const rowEntries = flattenPivotTree(rowTree, rowFields.length, showSubtotals, showSubtotals);
+  const colEntries = flattenPivotTree(colTree, colDepth, showSubtotals && colFields.length > 0, showSubtotals && colFields.length > 0);
+  const colHeaderLevels = buildPivotHeaderLevels(colEntries, colDepth);
+
+  const rawValues = new Map<string, { value: number; hasData: boolean }>();
+  let minVal = Number.POSITIVE_INFINITY;
+  let maxVal = Number.NEGATIVE_INFINITY;
+
+  for (const rEntry of rowEntries) {
+    for (const cEntry of colEntries) {
+      const cellKey = `${rEntry.key}\u0001${cEntry.key}`;
+      const vals = buckets.get(cellKey);
+      const hasData = Boolean(vals && vals.length > 0);
+      const value = hasData ? Number(computeAggregation(vals!, effectiveOp).toFixed(2)) : 0;
+      rawValues.set(cellKey, { value, hasData });
+      if (hasData && rEntry.kind === 'data' && cEntry.kind === 'data') {
+        if (value < minVal) minVal = value;
+        if (value > maxVal) maxVal = value;
+      }
+    }
   }
-  return { rowKeys: Array.from(rowSet), colKeys: Array.from(colSet), cells };
+
+  const minValue = Number.isFinite(minVal) ? minVal : 0;
+  const maxValue = Number.isFinite(maxVal) ? maxVal : 0;
+  const cells = new Map<string, PivotCell>();
+
+  for (const rEntry of rowEntries) {
+    for (const cEntry of colEntries) {
+      const cellKey = `${rEntry.key}\u0001${cEntry.key}`;
+      const info = rawValues.get(cellKey) ?? { value: 0, hasData: false };
+      const isDataCell = rEntry.kind === 'data' && cEntry.kind === 'data';
+      let normalized = 0;
+      if (isDataCell && info.hasData) {
+        normalized = maxValue > minValue
+          ? Number(Math.max(0, Math.min(1, (info.value - minValue) / (maxValue - minValue))).toFixed(4))
+          : 0.5;
+      }
+      cells.set(cellKey, {
+        value: info.value,
+        normalized,
+        ...(colorScale && isDataCell && info.hasData ? { backgroundColor: computePivotColorScaleBg(normalized) } : {}),
+        hasData: info.hasData,
+      });
+    }
+  }
+
+  return {
+    rowFields,
+    colFields,
+    rowEntries,
+    colEntries,
+    colHeaderLevels,
+    cells,
+    minValue,
+    maxValue,
+    showSubtotals,
+    colorScale,
+  };
 }
 
 function buildDashboardPdfHtml(title: string, sections: DbBiReportSection[]): string {
@@ -752,12 +1424,28 @@ th{background:#f1f5f9}
 </style></head><body><h1>${escapeXml(title)}</h1><div class="grid">${blocks}</div></body></html>`;
 }
 
+function clampGridW(w: number): number {
+  return Math.min(12, Math.max(3, Math.round(w)));
+}
+
+function clampGridH(h: number): number {
+  return Math.min(10, Math.max(2, Math.round(h)));
+}
+
 function defaultLayoutForCharts(charts: DbBiChartConfig[], prev?: DbBiLayoutItem[]): DbBiLayoutItem[] {
   const byId = new Map((prev ?? []).map((item) => [item.chartId, item]));
   return charts.map((c, idx) => {
     const existing = byId.get(c.id);
-    if (existing) return existing;
-    const defaultW = c.chartType === 'kpi' ? 4 : 6;
+    if (existing) {
+      return {
+        ...existing,
+        w: clampGridW(existing.w),
+        h: clampGridH(existing.h),
+        minW: existing.minW ?? 3,
+        minH: existing.minH ?? 2,
+      };
+    }
+    const defaultW = c.chartType === 'kpi' || c.chartType === 'gauge' ? 4 : 6;
     const defaultH = c.chartType === 'kpi' ? 2 : 4;
     return {
       chartId: c.id,
@@ -769,6 +1457,291 @@ function defaultLayoutForCharts(charts: DbBiChartConfig[], prev?: DbBiLayoutItem
       minH: 2,
     };
   });
+}
+
+function repackGridLayout(charts: DbBiChartConfig[], prev?: DbBiLayoutItem[]): DbBiLayoutItem[] {
+  const base = defaultLayoutForCharts(charts, prev);
+  let curX = 0;
+  let curY = 0;
+  let rowMaxH = 0;
+  return base.map((item) => {
+    const w = clampGridW(item.w);
+    const h = clampGridH(item.h);
+    if (curX + w > 12) {
+      curX = 0;
+      curY += rowMaxH;
+      rowMaxH = 0;
+    }
+    const placed: DbBiLayoutItem = { ...item, x: curX, y: curY, w, h };
+    curX += w;
+    rowMaxH = Math.max(rowMaxH, h);
+    return placed;
+  });
+}
+
+export function normalizeDashboardPages(dash: DbBiDashboard): DbBiDashboardPage[] {
+  if (Array.isArray(dash.pages) && dash.pages.length > 0) {
+    return dash.pages.map((p, idx) => ({
+      id: p.id || `page-${idx + 1}`,
+      title: p.title?.trim() || `页面 ${idx + 1}`,
+      charts: p.charts ?? [],
+      filters: p.filters ?? [],
+      layout: {
+        columns: p.layout?.columns ?? 12,
+        rowHeight: p.layout?.rowHeight ?? 68,
+        items: defaultLayoutForCharts(p.charts ?? [], p.layout?.items),
+      },
+    }));
+  }
+  return [{
+    id: 'page-1',
+    title: '页面 1',
+    charts: dash.charts ?? [],
+    filters: dash.filters ?? [],
+    layout: {
+      columns: dash.layout?.columns ?? 12,
+      rowHeight: dash.layout?.rowHeight ?? 68,
+      items: defaultLayoutForCharts(dash.charts ?? [], dash.layout?.items),
+    },
+  }];
+}
+
+function buildSyncedDashboard(dash: DbBiDashboard, nextPages: DbBiDashboardPage[]): DbBiDashboard {
+  const normalizedPages: DbBiDashboardPage[] = (nextPages.length > 0 ? nextPages : [{
+    id: 'page-1',
+    title: '页面 1',
+    charts: [],
+    filters: [],
+    layout: { columns: 12, rowHeight: 68, items: [] },
+  }]).map((p, idx) => ({
+    id: p.id || makeBiId(`page-${idx + 1}`),
+    title: p.title.trim() || `页面 ${idx + 1}`,
+    charts: p.charts ?? [],
+    filters: p.filters ?? [],
+    layout: {
+      columns: p.layout?.columns ?? 12,
+      rowHeight: p.layout?.rowHeight ?? 68,
+      items: defaultLayoutForCharts(p.charts ?? [], p.layout?.items),
+    },
+  }));
+  const first = normalizedPages[0];
+  return {
+    ...dash,
+    layout: first.layout,
+    charts: first.charts,
+    filters: first.filters ?? [],
+    pages: normalizedPages,
+  };
+}
+
+function CalculatedFieldsEditor({
+  title,
+  fields,
+  inheritedFields,
+  onChange,
+}: {
+  title: string;
+  fields: DbBiField[];
+  inheritedFields?: DbBiField[];
+  onChange: (next: DbBiField[]) => void;
+}) {
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [name, setName] = useState('');
+  const [expression, setExpression] = useState('');
+  const [role, setRole] = useState<'dimension' | 'measure'>('measure');
+  const [dataType, setDataType] = useState<DbCanonicalType>('decimal');
+  const [formError, setFormError] = useState('');
+
+  const resetForm = () => {
+    setEditingIndex(null);
+    setName('');
+    setExpression('');
+    setRole('measure');
+    setDataType('decimal');
+    setFormError('');
+  };
+
+  const handleSaveField = () => {
+    const cleanName = name.trim();
+    const cleanExpr = expression.trim();
+    if (!cleanName || !CALC_FIELD_NAME_RE.test(cleanName)) {
+      setFormError('请输入合法的计算字段名（字母、数字、下划线或中文，不能以数字开头）。');
+      return;
+    }
+    if (!cleanExpr) {
+      setFormError('请输入计算表达式，例如 revenue - cost。');
+      return;
+    }
+    if (CALC_FIELD_FORBIDDEN_RE.test(cleanExpr)) {
+      setFormError('计算表达式仅允许只读算术与函数表达式，禁止分号或写操作关键字。');
+      return;
+    }
+    const nextField: DbBiField = {
+      name: cleanName,
+      dataType,
+      role,
+      expression: cleanExpr,
+    };
+    const nextList = [...fields];
+    if (editingIndex !== null && editingIndex >= 0 && editingIndex < nextList.length) {
+      nextList[editingIndex] = nextField;
+    } else {
+      const existingIdx = nextList.findIndex((f) => f.name.toLowerCase() === cleanName.toLowerCase());
+      if (existingIdx >= 0) nextList[existingIdx] = nextField;
+      else nextList.push(nextField);
+    }
+    onChange(nextList);
+    resetForm();
+  };
+
+  return (
+    <div
+      className="db-bi-calc-editor"
+      aria-label={title}
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+        padding: 10,
+        border: '1px solid var(--divider)',
+        borderRadius: 6,
+        background: 'var(--surface-raised)',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+        <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.82rem' }}>
+          <Calculator size={13} aria-hidden="true" />
+          <span>{title} ({fields.length})</span>
+        </strong>
+        <small style={{ color: 'var(--muted)', fontSize: '0.72rem' }}>支持算术、ROUND、CONCAT、COALESCE 等只读表达式并随 SQL 下推</small>
+      </div>
+
+      {inheritedFields && inheritedFields.length > 0 && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+          <small style={{ color: 'var(--muted)', fontSize: '0.72rem' }}>数据源已继承：</small>
+          {inheritedFields.map((f) => (
+            <span key={f.name} className="db-pubsub-chip">
+              <code>{f.name}</code> = <code>{f.expression}</code>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {fields.length > 0 && (
+        <ul className="db-simple-list" style={{ margin: 0 }}>
+          {fields.map((f, idx) => (
+            <li key={`${f.name}-${idx}`} className="db-simple-row" style={{ gap: 6 }}>
+              <div style={{ flex: 1, minWidth: 0, display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                <code>{f.name}</code>
+                <span style={{ color: 'var(--muted)' }}>=</span>
+                <code style={{ wordBreak: 'break-all' }}>{f.expression}</code>
+                <Badge tone={f.role === 'dimension' ? 'info' : 'good'}>
+                  {f.role === 'dimension' ? '维度' : '度量'} · {f.dataType}
+                </Badge>
+              </div>
+              <button
+                type="button"
+                className="db-icon-btn"
+                aria-label={`编辑计算字段 ${f.name}`}
+                onClick={() => {
+                  setEditingIndex(idx);
+                  setName(f.name);
+                  setExpression(f.expression ?? '');
+                  setRole(f.role === 'dimension' ? 'dimension' : 'measure');
+                  setDataType(f.dataType);
+                  setFormError('');
+                }}
+              >
+                <Edit3 size={11} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="db-icon-btn"
+                aria-label={`删除计算字段 ${f.name}`}
+                onClick={() => {
+                  onChange(fields.filter((_, i) => i !== idx));
+                  if (editingIndex === idx) resetForm();
+                }}
+              >
+                <Trash2 size={11} aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+        <small style={{ color: 'var(--muted)', fontSize: '0.72rem' }}>快捷模板：</small>
+        {CALCULATED_FIELD_TEMPLATES.map((tpl) => (
+          <button
+            key={tpl.name}
+            type="button"
+            className="db-bi-dim-chip"
+            onClick={() => {
+              if (!name.trim()) setName(tpl.name);
+              setExpression(tpl.expression);
+              setRole(tpl.role);
+              setDataType(tpl.dataType);
+              setFormError('');
+            }}
+          >
+            {tpl.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="rd-fields" style={{ gap: 6 }}>
+        <label>
+          字段名
+          <input
+            aria-label="计算字段名称"
+            className="db-mini-input"
+            placeholder="如：profit"
+            value={name}
+            onChange={(e) => { setName(e.currentTarget.value); setFormError(''); }}
+          />
+        </label>
+        <label>
+          计算表达式
+          <input
+            aria-label="计算字段表达式"
+            className="db-mini-input rd-w-mono"
+            placeholder="如：revenue - cost"
+            value={expression}
+            onChange={(e) => { setExpression(e.currentTarget.value); setFormError(''); }}
+          />
+        </label>
+        <label>
+          角色
+          <select aria-label="计算字段角色" className="db-tb-select" value={role} onChange={(e) => setRole(e.currentTarget.value as 'dimension' | 'measure')}>
+            <option value="measure">度量 (Measure)</option>
+            <option value="dimension">维度 (Dimension)</option>
+          </select>
+        </label>
+        <label>
+          类型
+          <select aria-label="计算字段类型" className="db-tb-select" value={dataType} onChange={(e) => setDataType(e.currentTarget.value as DbCanonicalType)}>
+            <option value="decimal">小数 (decimal)</option>
+            <option value="int">整数 (int)</option>
+            <option value="float">浮点 (float)</option>
+            <option value="string">文本 (string)</option>
+          </select>
+        </label>
+      </div>
+
+      {formError && <small style={{ color: 'var(--error, #ef4444)', fontSize: '0.74rem' }}>{formError}</small>}
+
+      <div className="db-toolbar-group">
+        <button type="button" className="db-tb-btn" onClick={handleSaveField}>
+          <Plus size={12} aria-hidden="true" />
+          <span>{editingIndex !== null ? '更新计算字段' : '添加计算字段'}</span>
+        </button>
+        {editingIndex !== null && (
+          <button type="button" className="db-tb-btn" onClick={resetForm}>取消编辑</button>
+        )}
+      </div>
+    </div>
+  );
 }
 
 export interface DbBiDashboardPaneProps {
@@ -818,6 +1791,9 @@ export function DbBiDashboardPane({
   const [datasources, setDatasources] = useState<DbBiDatasource[]>([]);
   const [dashboards, setDashboards] = useState<DbBiDashboard[]>([]);
   const [activeDashboard, setActiveDashboard] = useState<DbBiDashboard | undefined>();
+  const [activePageId, setActivePageId] = useState<string>('');
+  const [renamingPageId, setRenamingPageId] = useState<string | null>(null);
+  const [renamingPageTitle, setRenamingPageTitle] = useState('');
   const [dashboardDirty, setDashboardDirty] = useState(false);
 
   const [chartDataMap, setChartDataMap] = useState<Record<string, { loading: boolean; error?: string; result?: DbBiDatasourceQueryResult; preAggregated?: boolean }>>({});
@@ -826,6 +1802,8 @@ export function DbBiDashboardPane({
   const [presentationMode, setPresentationMode] = useState(false);
   const [autoRefreshSec, setAutoRefreshSec] = useState<0 | 15 | 30 | 60>(0);
   const [dragChartId, setDragChartId] = useState<string>();
+  const [dragOverChartId, setDragOverChartId] = useState<string>();
+  const [resizingChartId, setResizingChartId] = useState<string>();
 
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -859,11 +1837,49 @@ export function DbBiDashboardPane({
   // Chart modal
   const [chartModalOpen, setChartModalOpen] = useState(false);
   const [chartDraft, setChartDraft] = useState<DbBiChartConfig>();
+  const [chartYFieldsText, setChartYFieldsText] = useState('');
+  const [chartY2FieldsText, setChartY2FieldsText] = useState('');
+  const [chartPivotRowsText, setChartPivotRowsText] = useState('');
+  const [chartPivotColsText, setChartPivotColsText] = useState('');
 
   // SQL seed state
   const [activeSqlSeed, setActiveSqlSeed] = useState<DbBiSeedFromSql>();
   const lastSeedNonce = useRef(0);
   const chartExportGettersRef = useRef<Map<string, () => string>>(new Map());
+  const gridContainerRef = useRef<HTMLDivElement>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    resizeCleanupRef.current?.();
+    resizeCleanupRef.current = null;
+  }, []);
+
+  const dashboardPages = useMemo(
+    () => (activeDashboard ? normalizeDashboardPages(activeDashboard) : []),
+    [activeDashboard],
+  );
+  const activePage = useMemo(
+    () => dashboardPages.find((p) => p.id === activePageId) ?? dashboardPages[0],
+    [activePageId, dashboardPages],
+  );
+
+  useEffect(() => {
+    if (!activeDashboard) {
+      if (activePageId) setActivePageId('');
+      return;
+    }
+    const pages = normalizeDashboardPages(activeDashboard);
+    if (!pages.some((p) => p.id === activePageId)) {
+      setActivePageId(pages[0].id);
+    }
+  }, [activeDashboard, activePageId]);
+
+  const selectDashboard = useCallback((dash: DbBiDashboard | undefined) => {
+    setActiveDashboard(dash);
+    setActivePageId(dash ? normalizeDashboardPages(dash)[0].id : '');
+    setRenamingPageId(null);
+    setCrossFilter(undefined);
+  }, []);
 
   const registerChartExporter = useCallback((chartId: string, getter: (() => string) | undefined) => {
     if (getter) chartExportGettersRef.current.set(chartId, getter);
@@ -909,10 +1925,10 @@ export function DbBiDashboardPane({
       if (initialDashboardId) {
         try {
           const got = await api.call('db.bi.dashboard.get', { id: initialDashboardId });
-          if (got?.dashboard) setActiveDashboard(got.dashboard);
+          if (got?.dashboard) selectDashboard(got.dashboard);
         } catch {
           const found = nextDash.find((d) => d.id === initialDashboardId);
-          if (found) setActiveDashboard(found);
+          if (found) selectDashboard(found);
         }
       } else if (nextDash.length > 0) {
         setActiveDashboard((prev) => prev ?? nextDash[0]);
@@ -920,7 +1936,7 @@ export function DbBiDashboardPane({
     } catch (cause) {
       setError(faultText(cause));
     }
-  }, [activeWorkspaceId, api, initialDashboardId, initialWorkspaceId, loadWorkspaceChildren]);
+  }, [activeWorkspaceId, api, initialDashboardId, initialWorkspaceId, loadWorkspaceChildren, selectDashboard]);
 
   useEffect(() => {
     void loadAllWorkspaces();
@@ -986,24 +2002,38 @@ export function DbBiDashboardPane({
     }));
     setActiveDashboard((prev) => {
       if (prev) {
-        const nextCharts = [...(prev.charts ?? []), tempChart];
-        return {
-          ...prev,
-          charts: nextCharts,
-          layout: {
-            columns: 12,
-            rowHeight: 68,
-            items: defaultLayoutForCharts(nextCharts, prev.layout?.items),
-          },
-        };
+        const pages = normalizeDashboardPages(prev);
+        const targetId = pages.some((p) => p.id === activePageId) ? activePageId : pages[0].id;
+        const nextPages = pages.map((p) => {
+          if (p.id !== targetId) return p;
+          const nextCharts = [...(p.charts ?? []), tempChart];
+          return {
+            ...p,
+            charts: nextCharts,
+            layout: {
+              columns: 12,
+              rowHeight: 68,
+              items: defaultLayoutForCharts(nextCharts, p.layout?.items),
+            },
+          };
+        });
+        return buildSyncedDashboard(prev, nextPages);
       }
+      const firstPage: DbBiDashboardPage = {
+        id: 'page-1',
+        title: '页面 1',
+        charts: [tempChart],
+        filters: [],
+        layout: { columns: 12, rowHeight: 68, items: defaultLayoutForCharts([tempChart]) },
+      };
       return {
         id: '',
         workspaceId: activeWorkspaceId,
         name: sqlSeed.title || 'SQL 即席分析仪表板',
         charts: [tempChart],
         filters: [],
-        layout: { columns: 12, rowHeight: 68, items: defaultLayoutForCharts([tempChart]) },
+        layout: firstPage.layout,
+        pages: [firstPage],
         createdAt: now,
         updatedAt: now,
       };
@@ -1023,6 +2053,7 @@ export function DbBiDashboardPane({
     // Skip RPC for in-memory SQL seed datasource before persistence
     if (ds.id.startsWith('seed-ds-')) return;
 
+    const chartCalcFields = getChartCalculatedFields(chart);
     const mergedFilters: DbBiFilter[] = [
       ...(globalFilters ?? []),
       ...(chart.filters ?? []),
@@ -1030,7 +2061,7 @@ export function DbBiDashboardPane({
     if (
       activeCrossFilter
       && activeCrossFilter.sourceChartId !== chart.id
-      && datasourceHasField(ds, activeCrossFilter.field)
+      && datasourceHasField(ds, activeCrossFilter.field, chartCalcFields)
     ) {
       mergedFilters.push({
         field: activeCrossFilter.field,
@@ -1039,7 +2070,7 @@ export function DbBiDashboardPane({
       });
     }
 
-    const plan = buildBiChartQueryPlan(chart);
+    const plan = buildBiChartQueryPlan(chart, ds);
 
     setChartDataMap((prev) => ({
       ...prev,
@@ -1059,6 +2090,8 @@ export function DbBiDashboardPane({
         ...(mergedFilters.length > 0 ? { filters: mergedFilters } : {}),
         ...(plan.aggregations && plan.aggregations.length > 0 ? { aggregations: plan.aggregations } : {}),
         ...(plan.groupBy && plan.groupBy.length > 0 ? { groupBy: plan.groupBy } : {}),
+        ...(plan.calculatedFields && plan.calculatedFields.length > 0 ? { calculatedFields: plan.calculatedFields } : {}),
+        pushdownGroupBy: plan.pushdownGroupBy ?? true,
         limit: chart.limit ?? 1000,
       });
       setChartDataMap((prev) => ({
@@ -1076,21 +2109,40 @@ export function DbBiDashboardPane({
   const refreshDashboardCharts = useCallback((
     dash: DbBiDashboard | undefined,
     activeLinkFilter: CrossFilterState | undefined = crossFilter,
+    targetPageId: string = activePageId,
   ) => {
     if (!dash) return;
-    for (const chart of dash.charts ?? []) {
-      void queryChart(chart, datasources, dash.filters ?? [], activeLinkFilter);
+    const pages = normalizeDashboardPages(dash);
+    const page = pages.find((p) => p.id === targetPageId) ?? pages[0];
+    if (!page) return;
+    for (const chart of page.charts ?? []) {
+      void queryChart(chart, datasources, page.filters ?? [], activeLinkFilter);
     }
-  }, [crossFilter, datasources, queryChart]);
+  }, [activePageId, crossFilter, datasources, queryChart]);
 
-  // Query charts when activeDashboard changes
-  const activeDashboardKey = activeDashboard
-    ? `${activeDashboard.id}:${JSON.stringify((activeDashboard.charts ?? []).map((c) => ({
+  // Query charts when activeDashboard / activePage or referenced calculatedFields change
+  const activePageCalcDigest = useMemo(() => {
+    if (!activePage) return '';
+    const referencedDsIds = new Set((activePage.charts ?? []).map((c) => c.datasourceId));
+    return datasources
+      .filter((d) => referencedDsIds.has(d.id))
+      .map((d) => ({
+        id: d.id,
+        calc: (d.fields ?? [])
+          .filter((f) => Boolean(f.expression?.trim()))
+          .map((f) => `${f.name}:${f.expression}`),
+      }));
+  }, [activePage, datasources]);
+
+  const activeDashboardKey = activeDashboard && activePage
+    ? `${activeDashboard.id}:${activePage.id}:${JSON.stringify((activePage.charts ?? []).map((c) => ({
       id: c.id,
       chartType: c.chartType,
       datasourceId: c.datasourceId,
       xField: c.xField,
       yFields: c.yFields,
+      y2Fields: c.y2Fields,
+      sizeField: c.sizeField,
       valueField: c.valueField,
       categoryField: c.categoryField,
       seriesField: c.seriesField,
@@ -1101,21 +2153,22 @@ export function DbBiDashboardPane({
       aggregations: c.aggregations,
       filters: c.filters,
       limit: c.limit,
-    })))}:${JSON.stringify(activeDashboard.filters ?? [])}`
+      calc: c.options?.[CHART_CALC_FIELDS_OPTION_KEY],
+    })))}:${JSON.stringify(activePage.filters ?? [])}:${JSON.stringify(activePageCalcDigest)}`
     : '';
   useEffect(() => {
-    if (!activeDashboard) return;
-    refreshDashboardCharts(activeDashboard, crossFilter);
+    if (!activeDashboard || !activePage) return;
+    refreshDashboardCharts(activeDashboard, crossFilter, activePage.id);
   }, [activeDashboardKey, crossFilter]);
 
   // Auto-refresh interval with guaranteed unmount cleanup
   useEffect(() => {
     if (autoRefreshSec <= 0 || !activeDashboard) return;
     const timer = window.setInterval(() => {
-      refreshDashboardCharts(activeDashboard, crossFilter);
+      refreshDashboardCharts(activeDashboard, crossFilter, activePage?.id ?? '');
     }, autoRefreshSec * 1000);
     return () => window.clearInterval(timer);
-  }, [activeDashboard, autoRefreshSec, crossFilter, refreshDashboardCharts]);
+  }, [activeDashboard, activePage?.id, autoRefreshSec, crossFilter, refreshDashboardCharts]);
 
   // ESC exits presentation mode
   useEffect(() => {
@@ -1184,6 +2237,7 @@ export function DbBiDashboardPane({
     setDsPreviewBusy(true);
     setError('');
     try {
+      const existingCalc = dsFields.filter((f) => Boolean(f.expression?.trim()));
       const res = await api.call('db.bi.datasource.query', {
         sourceType: dsType,
         ...(dsType !== 'local_file' && dsConnId ? { connectionId: dsConnId } : {}),
@@ -1191,16 +2245,22 @@ export function DbBiDashboardPane({
         ...(dsType === 'db_query' ? { sql: dsSql } : {}),
         ...(dsType === 'db_table' ? { table: dsTable.trim() } : {}),
         ...(dsType === 'local_file' && dsFileToken ? { fileToken: dsFileToken } : {}),
+        ...(existingCalc.length > 0 ? { calculatedFields: existingCalc } : {}),
+        pushdownGroupBy: true,
         limit: 50,
       });
-      const inferred: DbBiField[] = (res.columns ?? []).map((c) => ({
-        name: c.name,
-        dataType: c.canonicalType,
-        role: NUMERIC_CANONICAL_TYPES.has(c.canonicalType) ? 'measure' : 'dimension',
-      }));
-      setDsFields(inferred);
+      const calcNames = new Set(existingCalc.map((f) => f.name.trim().toLowerCase()));
+      const inferredBase: DbBiField[] = (res.columns ?? [])
+        .filter((c) => !calcNames.has(c.name.trim().toLowerCase()))
+        .map((c) => ({
+          name: c.name,
+          dataType: c.canonicalType,
+          role: NUMERIC_CANONICAL_TYPES.has(c.canonicalType) ? 'measure' : 'dimension',
+        }));
+      const mergedFields = [...inferredBase, ...existingCalc];
+      setDsFields(mergedFields);
       setDsPreviewRows(res.rows ?? []);
-      setNotice(`只读预览成功：返回 ${(res.rows ?? []).length} 行、${inferred.length} 个字段（${res.elapsedMs} ms）。`);
+      setNotice(`只读预览成功：返回 ${(res.rows ?? []).length} 行、${mergedFields.length} 个字段（${res.elapsedMs} ms${res.pushedDown ? ' · SQL 下推加速' : ''}）。`);
     } catch (cause) {
       setError(faultText(cause));
     } finally {
@@ -1227,7 +2287,7 @@ export function DbBiDashboardPane({
           ...(dsType === 'db_table' ? { table: dsTable.trim() } : {}),
           ...(dsType === 'local_file' ? { hasHeader: true } : {}),
         },
-        ...(dsFields.length > 0 ? { fields: dsFields } : {}),
+        ...(dsDraftId || dsFields.length > 0 ? { fields: dsFields } : {}),
       };
       const res = await api.call('db.bi.datasource.save', { datasource: draft });
       const savedDs = res.datasource;
@@ -1246,10 +2306,9 @@ export function DbBiDashboardPane({
 
   async function handlePersistSqlSeed() {
     if (!activeDashboard || busy) return;
+    const pages = normalizeDashboardPages(activeDashboard);
     const seedIds = Array.from(new Set([
-      ...(activeDashboard.charts ?? [])
-        .map((c) => c.datasourceId)
-        .filter((id) => id.startsWith('seed-ds-')),
+      ...pages.flatMap((p) => (p.charts ?? []).map((c) => c.datasourceId)).filter((id) => id.startsWith('seed-ds-')),
       ...(activeSqlSeed ? [`seed-ds-${activeSqlSeed.nonce}`] : []),
     ]));
     if (seedIds.length === 0) return;
@@ -1283,22 +2342,31 @@ export function DbBiDashboardPane({
         savedRealDsList.push(savedDsRes.datasource);
       }
 
-      const updatedCharts = (activeDashboard.charts ?? []).map((c) => {
-        const mappedId = idMap.get(c.datasourceId);
-        return mappedId ? { ...c, datasourceId: mappedId } : c;
+      const remappedPages: DbBiDashboardPage[] = pages.map((p) => {
+        const updatedCharts = (p.charts ?? []).map((c) => {
+          const mappedId = idMap.get(c.datasourceId);
+          return mappedId ? { ...c, datasourceId: mappedId } : c;
+        });
+        return {
+          ...p,
+          charts: updatedCharts,
+          layout: {
+            columns: p.layout?.columns ?? 12,
+            rowHeight: p.layout?.rowHeight ?? 68,
+            items: defaultLayoutForCharts(updatedCharts, p.layout?.items),
+          },
+        };
       });
+      const synced = buildSyncedDashboard(activeDashboard, remappedPages);
       const savedDashRes = await api.call('db.bi.dashboard.save', {
         dashboard: {
           ...(activeDashboard.id ? { id: activeDashboard.id } : {}),
           workspaceId: wsId,
           name: activeDashboard.name.trim() || 'SQL 即席分析仪表板',
-          charts: updatedCharts,
-          filters: activeDashboard.filters ?? [],
-          layout: {
-            columns: 12,
-            rowHeight: 68,
-            items: defaultLayoutForCharts(updatedCharts, activeDashboard.layout?.items),
-          },
+          charts: synced.charts,
+          filters: synced.filters,
+          layout: synced.layout,
+          pages: synced.pages,
         },
       });
       const persistedSeedSet = new Set(seedIds);
@@ -1307,14 +2375,17 @@ export function DbBiDashboardPane({
         ...savedRealDsList,
         ...prev.filter((d) => !persistedSeedSet.has(d.id) && !savedRealIds.has(d.id)),
       ]);
-      const nextDashboards = [savedDashRes.dashboard, ...dashboards.filter((d) => d.id !== savedDashRes.dashboard.id)];
-      setActiveDashboard(savedDashRes.dashboard);
+      const savedDashboard = savedDashRes.dashboard.pages && savedDashRes.dashboard.pages.length > 0
+        ? savedDashRes.dashboard
+        : { ...savedDashRes.dashboard, pages: synced.pages };
+      const nextDashboards = [savedDashboard, ...dashboards.filter((d) => d.id !== savedDashboard.id)];
+      setActiveDashboard(savedDashboard);
       setDashboards(nextDashboards);
       onDashboardsChanged?.(nextDashboards);
       setActiveSqlSeed(undefined);
       setDashboardDirty(false);
-      setNotice(`已保存 SQL 数据源与仪表板「${savedDashRes.dashboard.name}」。`);
-      onLog?.('success', 'BI 仪表板', `保存 SQL 数据源与仪表板「${savedDashRes.dashboard.name}」`);
+      setNotice(`已保存 SQL 数据源与仪表板「${savedDashboard.name}」。`);
+      onLog?.('success', 'BI 仪表板', `保存 SQL 数据源与仪表板「${savedDashboard.name}」`);
     } catch (cause) {
       setError(faultText(cause));
     } finally {
@@ -1326,21 +2397,28 @@ export function DbBiDashboardPane({
     setError('');
     try {
       const wsId = await ensureActiveWorkspace();
+      const firstPage: DbBiDashboardPage = {
+        id: 'page-1',
+        title: '页面 1',
+        layout: { columns: 12, rowHeight: 68, items: [] },
+        charts: [],
+        filters: [],
+      };
       const res = await api.call('db.bi.dashboard.save', {
         dashboard: {
           workspaceId: wsId,
           name: `分析仪表板 ${dashboards.length + 1}`,
-          layout: { columns: 12, rowHeight: 68, items: [] },
+          layout: firstPage.layout,
           charts: [],
           filters: [],
+          pages: [firstPage],
         },
       });
       const next = [res.dashboard, ...dashboards.filter((d) => d.id !== res.dashboard.id)];
       setDashboards(next);
       onDashboardsChanged?.(next);
-      setActiveDashboard(res.dashboard);
+      selectDashboard(res.dashboard);
       setDashboardDirty(false);
-      setCrossFilter(undefined);
     } catch (cause) {
       setError(faultText(cause));
     }
@@ -1348,7 +2426,8 @@ export function DbBiDashboardPane({
 
   async function handleSaveDashboard() {
     if (!activeDashboard || busy) return;
-    if ((activeDashboard.charts ?? []).some((c) => c.datasourceId.startsWith('seed-ds-'))) {
+    const pages = normalizeDashboardPages(activeDashboard);
+    if (pages.some((p) => (p.charts ?? []).some((c) => c.datasourceId.startsWith('seed-ds-')))) {
       await handlePersistSqlSeed();
       return;
     }
@@ -1356,26 +2435,27 @@ export function DbBiDashboardPane({
     setError('');
     try {
       const wsId = await ensureActiveWorkspace();
+      const synced = buildSyncedDashboard(activeDashboard, pages);
       const draft: DbBiDashboardDraft = {
         ...(activeDashboard.id ? { id: activeDashboard.id } : {}),
         workspaceId: wsId,
         name: activeDashboard.name.trim() || '未命名仪表板',
-        charts: activeDashboard.charts ?? [],
-        filters: activeDashboard.filters ?? [],
-        layout: {
-          columns: 12,
-          rowHeight: 68,
-          items: defaultLayoutForCharts(activeDashboard.charts ?? [], activeDashboard.layout?.items),
-        },
+        charts: synced.charts,
+        filters: synced.filters,
+        layout: synced.layout,
+        pages: synced.pages,
       };
       const res = await api.call('db.bi.dashboard.save', { dashboard: draft });
-      const next = [res.dashboard, ...dashboards.filter((d) => d.id !== res.dashboard.id)];
+      const savedDashboard = res.dashboard.pages && res.dashboard.pages.length > 0
+        ? res.dashboard
+        : { ...res.dashboard, pages: synced.pages };
+      const next = [savedDashboard, ...dashboards.filter((d) => d.id !== savedDashboard.id)];
       setDashboards(next);
       onDashboardsChanged?.(next);
-      setActiveDashboard(res.dashboard);
+      setActiveDashboard(savedDashboard);
       setDashboardDirty(false);
-      setNotice(`已保存仪表板「${res.dashboard.name}」。`);
-      onLog?.('success', 'BI 仪表板', `保存仪表板「${res.dashboard.name}」`);
+      setNotice(`已保存仪表板「${savedDashboard.name}」（共 ${(savedDashboard.pages ?? []).length} 页）。`);
+      onLog?.('success', 'BI 仪表板', `保存仪表板「${savedDashboard.name}」`);
     } catch (cause) {
       setError(faultText(cause));
     } finally {
@@ -1389,7 +2469,7 @@ export function DbBiDashboardPane({
       const next = dashboards.filter((d) => d.id !== id);
       setDashboards(next);
       onDashboardsChanged?.(next);
-      if (activeDashboard?.id === id) setActiveDashboard(next[0]);
+      if (activeDashboard?.id === id) selectDashboard(next[0]);
     } catch (cause) {
       setError(faultText(cause));
     }
@@ -1400,14 +2480,143 @@ export function DbBiDashboardPane({
     setDashboardDirty(true);
   }
 
+  function mutateActivePage(updater: (page: DbBiDashboardPage) => DbBiDashboardPage) {
+    setActiveDashboard((prev) => {
+      if (!prev) return prev;
+      const pages = normalizeDashboardPages(prev);
+      const targetId = pages.some((p) => p.id === activePageId) ? activePageId : pages[0].id;
+      const nextPages = pages.map((p) => (p.id === targetId ? updater(p) : p));
+      return buildSyncedDashboard(prev, nextPages);
+    });
+    setDashboardDirty(true);
+  }
+
+  // Multi-page workbook operations
+  function handleAddPage() {
+    if (!activeDashboard) return;
+    const pages = normalizeDashboardPages(activeDashboard);
+    const newPage: DbBiDashboardPage = {
+      id: makeBiId('page'),
+      title: `页面 ${pages.length + 1}`,
+      layout: { columns: 12, rowHeight: 68, items: [] },
+      charts: [],
+      filters: [],
+    };
+    setActiveDashboard(buildSyncedDashboard(activeDashboard, [...pages, newPage]));
+    setActivePageId(newPage.id);
+    setRenamingPageId(null);
+    setCrossFilter(undefined);
+    setDashboardDirty(true);
+  }
+
+  function handleDuplicatePage() {
+    if (!activeDashboard || !activePage) return;
+    const pages = normalizeDashboardPages(activeDashboard);
+    const chartIdMap = new Map<string, string>();
+    const clonedCharts = (activePage.charts ?? []).map((c) => {
+      const nextId = makeBiId('chart');
+      chartIdMap.set(c.id, nextId);
+      return { ...c, id: nextId };
+    });
+    const clonedItems = (activePage.layout?.items ?? []).map((it) => ({
+      ...it,
+      chartId: chartIdMap.get(it.chartId) ?? it.chartId,
+    }));
+    const copyPage: DbBiDashboardPage = {
+      id: makeBiId('page'),
+      title: `${activePage.title} (副本)`,
+      charts: clonedCharts,
+      filters: (activePage.filters ?? []).map((f) => ({ ...f, id: makeBiId('flt') })),
+      layout: {
+        columns: activePage.layout?.columns ?? 12,
+        rowHeight: activePage.layout?.rowHeight ?? 68,
+        items: defaultLayoutForCharts(clonedCharts, clonedItems),
+      },
+    };
+    const idx = pages.findIndex((p) => p.id === activePage.id);
+    const nextPages = [...pages];
+    nextPages.splice(idx >= 0 ? idx + 1 : nextPages.length, 0, copyPage);
+    setActiveDashboard(buildSyncedDashboard(activeDashboard, nextPages));
+    setActivePageId(copyPage.id);
+    setRenamingPageId(null);
+    setCrossFilter(undefined);
+    setDashboardDirty(true);
+  }
+
+  function handleStartRenamePage(page: DbBiDashboardPage) {
+    setRenamingPageId(page.id);
+    setRenamingPageTitle(page.title);
+  }
+
+  function handleCommitRenamePage() {
+    if (!activeDashboard || !renamingPageId) return;
+    const trimmed = renamingPageTitle.trim();
+    if (!trimmed) {
+      setRenamingPageId(null);
+      return;
+    }
+    const pages = normalizeDashboardPages(activeDashboard);
+    const nextPages = pages.map((p) => (p.id === renamingPageId ? { ...p, title: trimmed } : p));
+    setActiveDashboard(buildSyncedDashboard(activeDashboard, nextPages));
+    setRenamingPageId(null);
+    setDashboardDirty(true);
+  }
+
+  function handleDeletePage(pageId: string) {
+    if (!activeDashboard) return;
+    const pages = normalizeDashboardPages(activeDashboard);
+    if (pages.length <= 1) return;
+    const idx = pages.findIndex((p) => p.id === pageId);
+    const nextPages = pages.filter((p) => p.id !== pageId);
+    const fallback = nextPages[Math.min(Math.max(0, idx), nextPages.length - 1)];
+    setActiveDashboard(buildSyncedDashboard(activeDashboard, nextPages));
+    if (activePageId === pageId || !nextPages.some((p) => p.id === activePageId)) {
+      setActivePageId(fallback.id);
+    }
+    if (renamingPageId === pageId) setRenamingPageId(null);
+    setCrossFilter(undefined);
+    setDashboardDirty(true);
+  }
+
+  function parseFieldList(raw: string): string[] {
+    return raw
+      .split(/[,，]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+  }
+
+  function openChartEditor(draft: DbBiChartConfig) {
+    setChartDraft(draft);
+    const yList = draft.yFields && draft.yFields.length > 0
+      ? draft.yFields
+      : draft.valueField
+        ? [draft.valueField]
+        : [];
+    const pRows = draft.pivotRows && draft.pivotRows.length > 0
+      ? draft.pivotRows
+      : draft.xField
+        ? [draft.xField]
+        : [];
+    const pCols = draft.pivotCols && draft.pivotCols.length > 0
+      ? draft.pivotCols
+      : draft.seriesField
+        ? [draft.seriesField]
+        : [];
+    setChartYFieldsText(yList.join(', '));
+    setChartY2FieldsText((draft.y2Fields ?? []).join(', '));
+    setChartPivotRowsText(pRows.join(', '));
+    setChartPivotColsText(pCols.join(', '));
+    setChartModalOpen(true);
+  }
+
   function openNewChartModal() {
     const firstDs = datasources[0];
     const fields = firstDs?.fields ?? [];
     const dim = fields.find((f) => f.role !== 'measure')?.name ?? fields[0]?.name ?? '';
     const measure = fields.find((f) => f.role === 'measure')?.name ?? fields[1]?.name ?? fields[0]?.name ?? '';
-    setChartDraft({
+    openChartEditor({
       id: makeBiId('chart'),
-      title: `新建图表 ${(activeDashboard?.charts?.length ?? 0) + 1}`,
+      title: `新建图表 ${(activePage?.charts?.length ?? 0) + 1}`,
       chartType: 'bar',
       datasourceId: firstDs?.id ?? '',
       xField: dim,
@@ -1419,7 +2628,6 @@ export function DbBiDashboardPane({
       showLabels: false,
       limit: 500,
     });
-    setChartModalOpen(true);
   }
 
   function handleSaveChartDraft(e: React.FormEvent) {
@@ -1431,18 +2639,18 @@ export function DbBiDashboardPane({
       groupBy: plan.groupBy,
       aggregations: plan.aggregations,
     };
-    mutateDashboard((dash) => {
-      const exists = (dash.charts ?? []).some((c) => c.id === normalizedChart.id);
+    mutateActivePage((page) => {
+      const exists = (page.charts ?? []).some((c) => c.id === normalizedChart.id);
       const nextCharts = exists
-        ? (dash.charts ?? []).map((c) => (c.id === normalizedChart.id ? normalizedChart : c))
-        : [...(dash.charts ?? []), normalizedChart];
+        ? (page.charts ?? []).map((c) => (c.id === normalizedChart.id ? normalizedChart : c))
+        : [...(page.charts ?? []), normalizedChart];
       return {
-        ...dash,
+        ...page,
         charts: nextCharts,
         layout: {
           columns: 12,
           rowHeight: 68,
-          items: defaultLayoutForCharts(nextCharts, dash.layout?.items),
+          items: defaultLayoutForCharts(nextCharts, page.layout?.items),
         },
       };
     });
@@ -1451,34 +2659,94 @@ export function DbBiDashboardPane({
   }
 
   function updateCardSpan(chartId: string, patch: Partial<Pick<DbBiLayoutItem, 'w' | 'h'>>) {
-    mutateDashboard((dash) => {
-      const items = defaultLayoutForCharts(dash.charts ?? [], dash.layout?.items).map((item) => (
-        item.chartId === chartId ? { ...item, ...patch } : item
+    mutateActivePage((page) => {
+      const updated = defaultLayoutForCharts(page.charts ?? [], page.layout?.items).map((item) => (
+        item.chartId === chartId
+          ? {
+              ...item,
+              ...(patch.w !== undefined ? { w: clampGridW(patch.w) } : {}),
+              ...(patch.h !== undefined ? { h: clampGridH(patch.h) } : {}),
+            }
+          : item
       ));
-      return { ...dash, layout: { columns: 12, rowHeight: 68, items } };
+      const items = repackGridLayout(page.charts ?? [], updated);
+      return { ...page, layout: { columns: 12, rowHeight: 68, items } };
     });
+  }
+
+  function startCardResize(
+    e: React.PointerEvent<HTMLElement> | React.MouseEvent<HTMLElement>,
+    chartId: string,
+    startW: number,
+    startH: number,
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    resizeCleanupRef.current?.();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const gridRect = gridContainerRef.current?.getBoundingClientRect();
+    const gridWidth = gridRect && gridRect.width > 120 ? gridRect.width : 960;
+    const colUnitPx = Math.max(40, gridWidth / 12);
+    const rowUnitPx = activePage?.layout?.rowHeight || 68;
+    let lastW = startW;
+    let lastH = startH;
+
+    setResizingChartId(chartId);
+
+    const handleMove = (ev: MouseEvent | PointerEvent) => {
+      const deltaCols = Math.round((ev.clientX - startX) / colUnitPx);
+      const deltaRows = Math.round((ev.clientY - startY) / rowUnitPx);
+      const nextW = clampGridW(startW + deltaCols);
+      const nextH = clampGridH(startH + deltaRows);
+      if (nextW !== lastW || nextH !== lastH) {
+        lastW = nextW;
+        lastH = nextH;
+        updateCardSpan(chartId, { w: nextW, h: nextH });
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('mousemove', handleMove);
+      window.removeEventListener('mouseup', handleUp);
+      resizeCleanupRef.current = null;
+    };
+
+    const handleUp = () => {
+      cleanup();
+      setResizingChartId(undefined);
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('mousemove', handleMove);
+    window.addEventListener('mouseup', handleUp);
+    resizeCleanupRef.current = cleanup;
   }
 
   function reorderChart(sourceId: string, targetId: string) {
     if (!sourceId || !targetId || sourceId === targetId) return;
-    mutateDashboard((dash) => {
-      const list = [...(dash.charts ?? [])];
+    mutateActivePage((page) => {
+      const list = [...(page.charts ?? [])];
       const fromIdx = list.findIndex((c) => c.id === sourceId);
       const toIdx = list.findIndex((c) => c.id === targetId);
-      if (fromIdx < 0 || toIdx < 0) return dash;
+      if (fromIdx < 0 || toIdx < 0) return page;
       const [moved] = list.splice(fromIdx, 1);
       list.splice(toIdx, 0, moved);
       return {
-        ...dash,
+        ...page,
         charts: list,
-        layout: { columns: 12, rowHeight: 68, items: defaultLayoutForCharts(list, dash.layout?.items) },
+        layout: { columns: 12, rowHeight: 68, items: repackGridLayout(list, page.layout?.items) },
       };
     });
   }
 
   function moveChartByDelta(chartId: string, delta: -1 | 1) {
-    if (!activeDashboard) return;
-    const list = activeDashboard.charts ?? [];
+    if (!activePage) return;
+    const list = activePage.charts ?? [];
     const idx = list.findIndex((c) => c.id === chartId);
     const targetIdx = idx + delta;
     if (idx < 0 || targetIdx < 0 || targetIdx >= list.length) return;
@@ -1486,36 +2754,41 @@ export function DbBiDashboardPane({
   }
 
   function removeChart(chartId: string) {
-    mutateDashboard((dash) => ({
-      ...dash,
-      charts: (dash.charts ?? []).filter((c) => c.id !== chartId),
-      layout: {
-        columns: 12,
-        rowHeight: 68,
-        items: (dash.layout?.items ?? []).filter((it) => it.chartId !== chartId),
-      },
-    }));
+    mutateActivePage((page) => {
+      const nextCharts = (page.charts ?? []).filter((c) => c.id !== chartId);
+      const remainingItems = (page.layout?.items ?? []).filter((it) => it.chartId !== chartId);
+      return {
+        ...page,
+        charts: nextCharts,
+        layout: {
+          columns: 12,
+          rowHeight: 68,
+          items: repackGridLayout(nextCharts, remainingItems),
+        },
+      };
+    });
     if (crossFilter?.sourceChartId === chartId) setCrossFilter(undefined);
   }
 
   function buildReportSections(): DbBiReportSection[] {
-    if (!activeDashboard) return [];
-    return (activeDashboard.charts ?? []).map((chart) => {
+    if (!activeDashboard || !activePage) return [];
+    return (activePage.charts ?? []).map((chart) => {
       const entry = chartDataMap[chart.id];
       const data = entry?.result;
       const preAggregated = Boolean(entry?.preAggregated);
       const chartDs = datasources.find((d) => d.id === chart.datasourceId);
+      const chartCalc = getChartCalculatedFields(chart);
       const cols = (data?.columns ?? []).map((c) => c.name);
       const rawRows = data?.rows ?? [];
       const shouldCrossFilter = Boolean(
-        crossFilter && crossFilter.sourceChartId !== chart.id && datasourceHasField(chartDs, crossFilter.field),
+        crossFilter && crossFilter.sourceChartId !== chart.id && datasourceHasField(chartDs, crossFilter.field, chartCalc),
       );
       const filteredRows = shouldCrossFilter && crossFilter
         ? applyBiFilters(cols, rawRows, [{ field: crossFilter.field, operator: 'eq', value: crossFilter.value }])
         : rawRows;
       const getter = chartExportGettersRef.current.get(chart.id);
       const imageDataUrl = getter ? getter() : undefined;
-      if (chart.chartType === 'kpi') {
+      if (chart.chartType === 'kpi' || chart.chartType === 'gauge') {
         const vField = chart.valueField || chart.yFields?.[0] || cols[0];
         const vIdx = cols.findIndex((c) => c.toLowerCase() === (vField ?? '').toLowerCase());
         const op = chart.aggregations?.[0]?.op ?? 'sum';
@@ -1525,6 +2798,7 @@ export function DbBiDashboardPane({
           title: chart.title,
           ...(chart.subtitle ? { subtitle: chart.subtitle } : {}),
           chartType: chart.chartType,
+          ...(imageDataUrl && /^data:image\/png;base64,/i.test(imageDataUrl) ? { imageDataUrl } : {}),
           kpiValue: `${val.toLocaleString('zh-CN')}${chart.unit ? ` ${chart.unit}` : ''}`,
         };
       }
@@ -1583,8 +2857,8 @@ export function DbBiDashboardPane({
   }
 
   async function handleExportHtmlReport() {
-    if (!activeDashboard || (activeDashboard.charts ?? []).length === 0) {
-      setError('当前仪表板尚无图表，无法导出离线报告。');
+    if (!activeDashboard || !activePage || (activePage.charts ?? []).length === 0) {
+      setError('当前仪表板页面尚无图表，无法导出离线报告。');
       return;
     }
     setError('');
@@ -1613,19 +2887,22 @@ export function DbBiDashboardPane({
     for (const ds of datasources) {
       for (const f of ds.fields ?? []) names.add(f.name);
     }
+    for (const chart of activePage?.charts ?? []) {
+      for (const cf of getChartCalculatedFields(chart)) names.add(cf.name);
+    }
     for (const st of Object.values(chartDataMap)) {
       for (const c of st.result?.columns ?? []) names.add(c.name);
     }
     return Array.from(names);
-  }, [chartDataMap, datasources]);
+  }, [activePage?.charts, chartDataMap, datasources]);
 
   const layoutByChartId = useMemo(() => {
     const map = new Map<string, DbBiLayoutItem>();
-    for (const item of defaultLayoutForCharts(activeDashboard?.charts ?? [], activeDashboard?.layout?.items)) {
+    for (const item of defaultLayoutForCharts(activePage?.charts ?? [], activePage?.layout?.items)) {
       map.set(item.chartId, item);
     }
     return map;
-  }, [activeDashboard?.charts, activeDashboard?.layout?.items]);
+  }, [activePage?.charts, activePage?.layout?.items]);
 
   return (
     <div className={`db-p4-pane db-bi-pane${presentationMode ? ' is-presentation' : ''}`} aria-label="BI 图表与仪表板工作台">
@@ -1730,9 +3007,9 @@ export function DbBiDashboardPane({
                         setWorkspaces(remaining);
                         const nextWsId = remaining[0]?.id ?? '';
                         setActiveWorkspaceId(nextWsId);
-                        setActiveDashboard(undefined);
+                        selectDashboard(undefined);
                         return loadWorkspaceChildren(nextWsId).then(({ dashboards: nextD }) => {
-                          if (nextD[0]) setActiveDashboard(nextD[0]);
+                          if (nextD[0]) selectDashboard(nextD[0]);
                         });
                       }).catch((c) => setError(faultText(c)))}
                     >
@@ -1748,7 +3025,7 @@ export function DbBiDashboardPane({
                 onChange={(e) => {
                   const id = e.currentTarget.value;
                   setActiveWorkspaceId(id);
-                  void loadWorkspaceChildren(id).then(({ dashboards: nextD }) => setActiveDashboard(nextD[0]));
+                  void loadWorkspaceChildren(id).then(({ dashboards: nextD }) => selectDashboard(nextD[0]));
                 }}
               >
                 {workspaces.length === 0 && <option value="">暂无工作区（保存时自动创建）</option>}
@@ -1784,46 +3061,51 @@ export function DbBiDashboardPane({
                 <p className="db-muted-pad">支持只读 SQL 查询、数据表或本地 CSV/Excel/JSON 文件。</p>
               ) : (
                 <ul className="db-simple-list">
-                  {datasources.map((ds) => (
-                    <li key={ds.id} className="db-simple-row">
-                      <button
-                        type="button"
-                        className="db-simple-main"
-                        onClick={() => {
-                          setDsDraftId(ds.id.startsWith('seed-ds-') ? undefined : ds.id);
-                          setDsName(ds.name);
-                          setDsType(ds.sourceType);
-                          setDsConnId(ds.connectionId ?? relationalConns[0]?.id ?? '');
-                          setDsDatabase(ds.querySpec?.database ?? '');
-                          setDsSql(ds.querySpec?.sql ?? '');
-                          setDsTable(ds.querySpec?.table ?? '');
-                          setDsFileToken(fileTokensByDs[ds.id]?.token ?? '');
-                          setDsFileName(fileTokensByDs[ds.id]?.name ?? '');
-                          setDsFields(ds.fields ?? []);
-                          setDsPreviewRows([]);
-                          setDsModalOpen(true);
-                        }}
-                      >
-                        <Database size={12} aria-hidden="true" />
-                        <div>
-                          <strong>{ds.name}</strong>
-                          <small>{ds.sourceType} · {(ds.fields ?? []).length} 字段</small>
-                        </div>
-                      </button>
-                      {!ds.id.startsWith('seed-ds-') && (
+                  {datasources.map((ds) => {
+                    const calcCount = (ds.fields ?? []).filter((f) => Boolean(f.expression?.trim())).length;
+                    return (
+                      <li key={ds.id} className="db-simple-row">
                         <button
                           type="button"
-                          className="db-icon-btn"
-                          aria-label={`删除数据源 ${ds.name}`}
-                          onClick={() => void api.call('db.bi.datasource.delete', { id: ds.id }).then(() => {
-                            setDatasources((prev) => prev.filter((x) => x.id !== ds.id));
-                          }).catch((c) => setError(faultText(c)))}
+                          className="db-simple-main"
+                          onClick={() => {
+                            setDsDraftId(ds.id.startsWith('seed-ds-') ? undefined : ds.id);
+                            setDsName(ds.name);
+                            setDsType(ds.sourceType);
+                            setDsConnId(ds.connectionId ?? relationalConns[0]?.id ?? '');
+                            setDsDatabase(ds.querySpec?.database ?? '');
+                            setDsSql(ds.querySpec?.sql ?? '');
+                            setDsTable(ds.querySpec?.table ?? '');
+                            setDsFileToken(fileTokensByDs[ds.id]?.token ?? '');
+                            setDsFileName(fileTokensByDs[ds.id]?.name ?? '');
+                            setDsFields(ds.fields ?? []);
+                            setDsPreviewRows([]);
+                            setDsModalOpen(true);
+                          }}
                         >
-                          <Trash2 size={11} aria-hidden="true" />
+                          <Database size={12} aria-hidden="true" />
+                          <div>
+                            <strong>{ds.name}</strong>
+                            <small>
+                              {ds.sourceType} · {(ds.fields ?? []).length} 字段{calcCount > 0 ? `（含 ${calcCount} 计算）` : ''}
+                            </small>
+                          </div>
                         </button>
-                      )}
-                    </li>
-                  ))}
+                        {!ds.id.startsWith('seed-ds-') && (
+                          <button
+                            type="button"
+                            className="db-icon-btn"
+                            aria-label={`删除数据源 ${ds.name}`}
+                            onClick={() => void api.call('db.bi.datasource.delete', { id: ds.id }).then(() => {
+                              setDatasources((prev) => prev.filter((x) => x.id !== ds.id));
+                            }).catch((c) => setError(faultText(c)))}
+                          >
+                            <Trash2 size={11} aria-hidden="true" />
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -1836,36 +3118,39 @@ export function DbBiDashboardPane({
                 </button>
               </div>
               {dashboards.length === 0 ? (
-                <p className="db-muted-pad">点击「新建」创建 12 列自由网格仪表板。</p>
+                <p className="db-muted-pad">点击「新建」创建 12 列自由网格多页仪表板。</p>
               ) : (
                 <ul className="db-simple-list">
-                  {dashboards.map((dash) => (
-                    <li key={dash.id} className="db-simple-row">
-                      <button
-                        type="button"
-                        className={`db-simple-main${activeDashboard?.id === dash.id ? ' is-selected' : ''}`}
-                        onClick={() => {
-                          setActiveDashboard(dash);
-                          setDashboardDirty(false);
-                          setCrossFilter(undefined);
-                        }}
-                      >
-                        <BarChart3 size={12} aria-hidden="true" />
-                        <div>
-                          <strong>{dash.name}</strong>
-                          <small>{(dash.charts ?? []).length} 个图表卡</small>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        className="db-icon-btn"
-                        aria-label={`删除仪表板 ${dash.name}`}
-                        onClick={() => void handleDeleteDashboard(dash.id)}
-                      >
-                        <Trash2 size={11} aria-hidden="true" />
-                      </button>
-                    </li>
-                  ))}
+                  {dashboards.map((dash) => {
+                    const pList = normalizeDashboardPages(dash);
+                    const totalCharts = pList.reduce((acc, p) => acc + (p.charts ?? []).length, 0);
+                    return (
+                      <li key={dash.id} className="db-simple-row">
+                        <button
+                          type="button"
+                          className={`db-simple-main${activeDashboard?.id === dash.id ? ' is-selected' : ''}`}
+                          onClick={() => {
+                            selectDashboard(dash);
+                            setDashboardDirty(false);
+                          }}
+                        >
+                          <BarChart3 size={12} aria-hidden="true" />
+                          <div>
+                            <strong>{dash.name}</strong>
+                            <small>{pList.length} 页 · {totalCharts} 个图表卡</small>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          className="db-icon-btn"
+                          aria-label={`删除仪表板 ${dash.name}`}
+                          onClick={() => void handleDeleteDashboard(dash.id)}
+                        >
+                          <Trash2 size={11} aria-hidden="true" />
+                        </button>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -1879,7 +3164,7 @@ export function DbBiDashboardPane({
               <div className="db-toolbar-group">
                 <Filter size={13} aria-hidden="true" />
                 <strong>全局筛选</strong>
-                {(activeDashboard.filters ?? []).map((flt, idx) => {
+                {(activePage?.filters ?? []).map((flt, idx) => {
                   const displayVal = flt.operator === 'is_null' || flt.operator === 'is_not_null'
                     ? ''
                     : Array.isArray(flt.values) && flt.values.length > 0
@@ -1893,7 +3178,7 @@ export function DbBiDashboardPane({
                           type="button"
                           className="db-icon-btn"
                           aria-label={`移除全局筛选 ${flt.field}`}
-                          onClick={() => mutateDashboard((d) => ({ ...d, filters: (d.filters ?? []).filter((_, i) => i !== idx) }))}
+                          onClick={() => mutateActivePage((p) => ({ ...p, filters: (p.filters ?? []).filter((_, i) => i !== idx) }))}
                         >
                           <X size={11} aria-hidden="true" />
                         </button>
@@ -1923,7 +3208,7 @@ export function DbBiDashboardPane({
                     if (!parsed.filter) return;
                     const flt = parsed.filter;
                     setError('');
-                    mutateDashboard((d) => ({ ...d, filters: [...(d.filters ?? []), flt] }));
+                    mutateActivePage((p) => ({ ...p, filters: [...(p.filters ?? []), flt] }));
                     setNewFilterVal('');
                   }}
                 >
@@ -1967,31 +3252,38 @@ export function DbBiDashboardPane({
             {!activeDashboard ? (
               <div className="db-pad">
                 <EmptyState icon={<BarChart3 size={24} />} title="开始构建离线 BI 仪表板">
-                  先在左侧添加只读数据源（SQL 查询 / 表 / 本地 CSV/Excel），再新建 12 列自由网格仪表板并编排多维图表；也可以在 SQL 编辑器结果栏一键点击「生成图表」。
+                  先在左侧添加只读数据源（SQL 查询 / 表 / 本地 CSV/Excel），再新建 12 列自由网格多页仪表板并编排多维图表；也可以在 SQL 编辑器结果栏一键点击「生成图表」。
                 </EmptyState>
               </div>
-            ) : (activeDashboard.charts ?? []).length === 0 ? (
+            ) : (activePage?.charts ?? []).length === 0 ? (
               <div className="db-pad">
-                <EmptyState icon={<BarChart3 size={22} />} title={`仪表板「${activeDashboard.name}」尚无图表`}>
-                  点击上方「添加图表卡」选择数据源与柱状/折线/饼图/雷达/热力/漏斗/KPI/透视表。
+                <EmptyState icon={<BarChart3 size={22} />} title={`仪表板「${activeDashboard.name} · ${activePage?.title ?? '页面 1'}」尚无图表`}>
+                  点击上方「添加图表卡」选择数据源与柱状/折线/饼图/雷达/热力/漏斗/箱线/气泡/仪表盘/双轴组合/KPI/多级透视表。
                 </EmptyState>
               </div>
             ) : (
-              <div className="db-bi-grid-12" aria-label="BI 12 列自由网格仪表板">
-                {(activeDashboard.charts ?? []).map((chart, idx) => {
+              <div ref={gridContainerRef} className="db-bi-grid-12" aria-label="BI 12 列自由网格仪表板">
+                {(activePage?.charts ?? []).map((chart, idx) => {
                   const layout = layoutByChartId.get(chart.id) ?? { chartId: chart.id, x: 0, y: 0, w: 6, h: 4 };
+                  const clampedW = clampGridW(layout.w);
+                  const clampedH = clampGridH(layout.h);
                   const state = chartDataMap[chart.id];
                   const preAggregated = Boolean(state?.preAggregated);
                   const chartDs = datasources.find((d) => d.id === chart.datasourceId);
+                  const chartCalcFields = getChartCalculatedFields(chart);
                   const cols = (state?.result?.columns ?? []).map((c) => c.name);
                   const rawRows = state?.result?.rows ?? [];
                   const isLinkedTarget = Boolean(
-                    crossFilter && crossFilter.sourceChartId !== chart.id && datasourceHasField(chartDs, crossFilter.field),
+                    crossFilter
+                    && crossFilter.sourceChartId !== chart.id
+                    && datasourceHasField(chartDs, crossFilter.field, chartCalcFields),
                   );
                   const effectiveRows = isLinkedTarget && crossFilter
                     ? applyBiFilters(cols, rawRows, [{ field: crossFilter.field, operator: 'eq', value: crossFilter.value }])
                     : rawRows;
-                  const linkField = chart.xField || chart.categoryField || cols[0] || '';
+                  const linkField = chart.chartType === 'bubble'
+                    ? (chart.categoryField || chart.seriesField || chart.xField || cols[0] || '')
+                    : (chart.xField || chart.categoryField || chart.pivotRows?.[0] || cols[0] || '');
 
                   const triggerCrossFilter = (clickedValue: string) => {
                     if (!linkField) return;
@@ -2005,56 +3297,131 @@ export function DbBiDashboardPane({
                   return (
                     <article
                       key={chart.id}
-                      className={`db-bi-card${crossFilter?.sourceChartId === chart.id ? ' is-link-source' : ''}${isLinkedTarget ? ' is-link-target' : ''}`}
-                      style={{ gridColumn: `span ${Math.min(12, Math.max(3, layout.w))}`, gridRow: `span ${Math.min(8, Math.max(2, layout.h))}` }}
-                      draggable={!presentationMode}
-                      onDragStart={() => setDragChartId(chart.id)}
-                      onDragOver={(e) => { if (!presentationMode) e.preventDefault(); }}
+                      data-chart-id={chart.id}
+                      data-chart-type={chart.chartType}
+                      data-grid-w={clampedW}
+                      data-grid-h={clampedH}
+                      className={`db-bi-card${crossFilter?.sourceChartId === chart.id ? ' is-link-source' : ''}${isLinkedTarget ? ' is-link-target' : ''}${dragOverChartId === chart.id ? ' is-drag-over' : ''}${resizingChartId === chart.id ? ' is-resizing' : ''}`}
+                      style={{
+                        position: 'relative',
+                        gridColumn: `span ${clampedW}`,
+                        gridRow: `span ${clampedH}`,
+                      }}
+                      draggable={!presentationMode && resizingChartId !== chart.id}
+                      onDragStart={(e) => {
+                        setDragChartId(chart.id);
+                        try { e.dataTransfer?.setData('text/plain', chart.id); } catch { /* ignore headless */ }
+                      }}
+                      onDragOver={(e) => {
+                        if (!presentationMode) {
+                          e.preventDefault();
+                          if (dragOverChartId !== chart.id) setDragOverChartId(chart.id);
+                        }
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverChartId === chart.id) setDragOverChartId(undefined);
+                      }}
                       onDrop={(e) => {
                         e.preventDefault();
-                        if (dragChartId) reorderChart(dragChartId, chart.id);
+                        let srcId = dragChartId;
+                        if (!srcId) {
+                          try { srcId = e.dataTransfer?.getData('text/plain') || undefined; } catch { /* ignore */ }
+                        }
+                        if (srcId) reorderChart(srcId, chart.id);
                         setDragChartId(undefined);
+                        setDragOverChartId(undefined);
+                      }}
+                      onDragEnd={() => {
+                        setDragChartId(undefined);
+                        setDragOverChartId(undefined);
                       }}
                     >
                       <header className="db-bi-card-head">
                         <div className="db-bi-card-titles">
                           <strong>{chart.title}</strong>
-                          <small>{DB_BI_CHART_TYPE_LABELS[chart.chartType]}{chart.subtitle ? ` · ${chart.subtitle}` : ''}</small>
+                          <small>{getBiChartTypeLabel(chart.chartType)}{chart.subtitle ? ` · ${chart.subtitle}` : ''}</small>
+                          {state?.result?.pushedDown === true && (
+                            <span
+                              className="db-bi-pushdown-badge"
+                              title="已启用 SQL GROUP BY / 计算字段数据库下推加速"
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 3,
+                                padding: '1px 6px',
+                                borderRadius: 99,
+                                fontSize: '0.68rem',
+                                fontWeight: 600,
+                                border: '1px solid rgba(16, 185, 129, 0.45)',
+                                background: 'rgba(16, 185, 129, 0.14)',
+                                color: isLightTheme ? '#047857' : '#34d399',
+                              }}
+                            >
+                              <Zap size={10} aria-hidden="true" />
+                              <span>SQL 下推加速</span>
+                            </span>
+                          )}
                           {isLinkedTarget && <Badge tone="info">已联动过滤</Badge>}
                         </div>
                         {!presentationMode && (
                           <div className="db-toolbar-group">
-                            <select
-                              aria-label={`${chart.title} 列宽`}
-                              className="db-mini-select"
-                              value={layout.w}
-                              onChange={(e) => updateCardSpan(chart.id, { w: Number(e.currentTarget.value) })}
+                            <button
+                              type="button"
+                              className="db-icon-btn"
+                              disabled={clampedW <= 3}
+                              title="减小列宽（最小 3 列）"
+                              aria-label={`缩小宽度 ${chart.title}`}
+                              onClick={() => updateCardSpan(chart.id, { w: clampedW - 1 })}
                             >
-                              <option value={4}>4/12</option>
-                              <option value={6}>6/12</option>
-                              <option value={8}>8/12</option>
-                              <option value={12}>12/12</option>
-                            </select>
-                            <select
-                              aria-label={`${chart.title} 行高`}
-                              className="db-mini-select"
-                              value={layout.h}
-                              onChange={(e) => updateCardSpan(chart.id, { h: Number(e.currentTarget.value) })}
+                              W-
+                            </button>
+                            <span
+                              aria-label={`${chart.title} 栅格尺寸`}
+                              title={`当前栅格：宽 ${clampedW}/12 列 × 高 ${clampedH} 行`}
+                              style={{ fontSize: '0.7rem', color: 'var(--muted)', fontVariantNumeric: 'tabular-nums', padding: '0 2px' }}
                             >
-                              <option value={2}>矮</option>
-                              <option value={4}>中</option>
-                              <option value={6}>高</option>
-                            </select>
+                              {clampedW}×{clampedH}
+                            </span>
+                            <button
+                              type="button"
+                              className="db-icon-btn"
+                              disabled={clampedW >= 12}
+                              title="增大列宽（最大 12 列）"
+                              aria-label={`增大宽度 ${chart.title}`}
+                              onClick={() => updateCardSpan(chart.id, { w: clampedW + 1 })}
+                            >
+                              W+
+                            </button>
+                            <button
+                              type="button"
+                              className="db-icon-btn"
+                              disabled={clampedH <= 2}
+                              title="减小行高（最小 2 行）"
+                              aria-label={`缩小高度 ${chart.title}`}
+                              onClick={() => updateCardSpan(chart.id, { h: clampedH - 1 })}
+                            >
+                              H-
+                            </button>
+                            <button
+                              type="button"
+                              className="db-icon-btn"
+                              disabled={clampedH >= 10}
+                              title="增大行高（最大 10 行）"
+                              aria-label={`增大高度 ${chart.title}`}
+                              onClick={() => updateCardSpan(chart.id, { h: clampedH + 1 })}
+                            >
+                              H+
+                            </button>
                             <button type="button" className="db-icon-btn" disabled={idx === 0} aria-label={`前移 ${chart.title}`} onClick={() => moveChartByDelta(chart.id, -1)}>
                               <ChevronLeft size={12} aria-hidden="true" />
                             </button>
-                            <button type="button" className="db-icon-btn" disabled={idx === (activeDashboard.charts ?? []).length - 1} aria-label={`后移 ${chart.title}`} onClick={() => moveChartByDelta(chart.id, 1)}>
+                            <button type="button" className="db-icon-btn" disabled={idx === (activePage?.charts ?? []).length - 1} aria-label={`后移 ${chart.title}`} onClick={() => moveChartByDelta(chart.id, 1)}>
                               <ChevronRight size={12} aria-hidden="true" />
                             </button>
                             <button type="button" className="db-icon-btn" aria-label={`导出 PNG ${chart.title}`} onClick={() => void handleExportSingleChartPng(chart)}>
                               <Download size={12} aria-hidden="true" />
                             </button>
-                            <button type="button" className="db-icon-btn" aria-label={`编辑图表 ${chart.title}`} onClick={() => { setChartDraft(chart); setChartModalOpen(true); }}>
+                            <button type="button" className="db-icon-btn" aria-label={`编辑图表 ${chart.title}`} onClick={() => openChartEditor(chart)}>
                               <Edit3 size={12} aria-hidden="true" />
                             </button>
                             <button type="button" className="db-icon-btn" aria-label={`删除图表 ${chart.title}`} onClick={() => removeChart(chart.id)}>
@@ -2094,29 +3461,117 @@ export function DbBiDashboardPane({
                             </div>
                           );
                         })() : chart.chartType === 'pivot' ? (() => {
-                          const rField = chart.pivotRows?.[0] || chart.xField || cols[0] || '';
-                          const cField = chart.pivotCols?.[0] || chart.seriesField || cols[1] || cols[0] || '';
-                          const vField = chart.valueField || chart.yFields?.[0] || cols[2] || cols[1] || cols[0] || '';
+                          const pivotRows = chart.pivotRows && chart.pivotRows.length > 0
+                            ? chart.pivotRows
+                            : [chart.xField || cols[0] || ''].filter(Boolean);
+                          const vField = chart.valueField || chart.yFields?.[0] || cols[cols.length - 1] || cols[0] || '';
+                          const inferredCol = chart.seriesField
+                            || cols.find((c) => c.toLowerCase() !== vField.toLowerCase() && !pivotRows.some((r) => r.toLowerCase() === c.toLowerCase()))
+                            || '';
+                          const pivotCols = chart.pivotCols && chart.pivotCols.length > 0
+                            ? chart.pivotCols
+                            : inferredCol
+                              ? [inferredCol]
+                              : [];
                           const op = chart.aggregations?.[0]?.op ?? 'sum';
-                          const matrix = buildPivotMatrix(cols, effectiveRows, rField, cField, vField, op, preAggregated);
+                          const pivot = buildMultiLevelPivot(effectiveRows, cols, {
+                            pivotRows,
+                            pivotCols,
+                            valueField: vField,
+                            aggOp: op,
+                            pivotShowSubtotals: chart.pivotShowSubtotals,
+                            pivotColorScale: chart.pivotColorScale,
+                            preAggregated,
+                          });
+                          const headerDepth = Math.max(1, pivot.colHeaderLevels.length);
                           return (
                             <div className="db-p3-table-wrap">
-                              <table className="db-mini-table">
+                              <table className="db-mini-table" aria-label={`${chart.title} 多级交叉透视表`}>
                                 <thead>
-                                  <tr>
-                                    <th>{rField} \ {cField}</th>
-                                    {matrix.colKeys.map((ck) => <th key={ck}>{ck}</th>)}
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {matrix.rowKeys.map((rk) => (
-                                    <tr key={rk} onClick={() => triggerCrossFilter(rk)}>
-                                      <td><strong>{rk}</strong></td>
-                                      {matrix.colKeys.map((ck) => <td key={ck}>{matrix.cells.get(`${rk}\u0000${ck}`) ?? 0}</td>)}
+                                  {pivot.colHeaderLevels.map((levelCells, lvlIdx) => (
+                                    <tr key={lvlIdx}>
+                                      {lvlIdx === 0 && pivot.rowFields.map((rf) => (
+                                        <th key={rf} rowSpan={headerDepth}>{rf}</th>
+                                      ))}
+                                      {levelCells.map((hc) => (
+                                        <th
+                                          key={hc.key}
+                                          colSpan={hc.colSpan}
+                                          className={hc.kind === 'total' ? 'db-bi-pivot-total' : hc.kind === 'subtotal' ? 'db-bi-pivot-subtotal' : undefined}
+                                          style={
+                                            hc.kind === 'total'
+                                              ? { fontWeight: 700, background: 'var(--surface-raised)' }
+                                              : hc.kind === 'subtotal'
+                                                ? { fontWeight: 600, background: 'var(--field)' }
+                                                : undefined
+                                          }
+                                        >
+                                          {hc.label}
+                                        </th>
+                                      ))}
                                     </tr>
                                   ))}
+                                </thead>
+                                <tbody>
+                                  {pivot.rowEntries.map((rEntry) => {
+                                    const rowCls = rEntry.kind === 'total'
+                                      ? 'db-bi-pivot-total'
+                                      : rEntry.kind === 'subtotal'
+                                        ? 'db-bi-pivot-subtotal'
+                                        : undefined;
+                                    return (
+                                      <tr
+                                        key={rEntry.key}
+                                        className={rowCls}
+                                        style={
+                                          rEntry.kind === 'total'
+                                            ? { fontWeight: 700, background: 'var(--surface-raised)' }
+                                            : rEntry.kind === 'subtotal'
+                                              ? { fontWeight: 600, background: 'var(--field)' }
+                                              : undefined
+                                        }
+                                        onClick={() => {
+                                          if (rEntry.kind === 'data') {
+                                            triggerCrossFilter(rEntry.path[0] ?? rEntry.label);
+                                          }
+                                        }}
+                                      >
+                                        {rEntry.path.map((part, pi) => (
+                                          <td key={pi}><strong>{part}</strong></td>
+                                        ))}
+                                        {pivot.colEntries.map((cEntry) => {
+                                          const cell = pivot.cells.get(`${rEntry.key}\u0001${cEntry.key}`);
+                                          const cellCls = rEntry.kind === 'total' || cEntry.kind === 'total'
+                                            ? 'db-bi-pivot-total'
+                                            : rEntry.kind === 'subtotal' || cEntry.kind === 'subtotal'
+                                              ? 'db-bi-pivot-subtotal'
+                                              : undefined;
+                                          const isSummary = Boolean(cellCls);
+                                          return (
+                                            <td
+                                              key={cEntry.key}
+                                              className={cellCls}
+                                              style={{
+                                                textAlign: 'right',
+                                                fontVariantNumeric: 'tabular-nums',
+                                                ...(cell?.backgroundColor ? { backgroundColor: cell.backgroundColor } : {}),
+                                                ...(isSummary ? { fontWeight: rEntry.kind === 'total' || cEntry.kind === 'total' ? 700 : 600 } : {}),
+                                              }}
+                                            >
+                                              {cell?.hasData ? cell.value : '—'}
+                                            </td>
+                                          );
+                                        })}
+                                      </tr>
+                                    );
+                                  })}
                                 </tbody>
                               </table>
+                              {pivot.colorScale && pivot.rowEntries.length > 0 && (
+                                <small style={{ display: 'block', marginTop: 4, color: 'var(--muted)', fontSize: '0.7rem' }}>
+                                  条件色阶范围：{pivot.minValue} ~ {pivot.maxValue}（{vField} · {DB_BI_AGGREGATION_LABELS[op]}）
+                                </small>
+                              )}
                             </div>
                           );
                         })() : chart.chartType === 'table' ? (
@@ -2148,12 +3603,169 @@ export function DbBiDashboardPane({
                           />
                         )}
                       </div>
+
+                      {!presentationMode && (
+                        <div
+                          role="separator"
+                          tabIndex={0}
+                          className="db-bi-resize-handle"
+                          aria-label={`拖拽缩放 ${chart.title}`}
+                          title="拖拽右下角缩放卡片（宽 3~12 列，高 2~10 行；支持方向键微调）"
+                          onPointerDown={(e) => startCardResize(e, chart.id, clampedW, clampedH)}
+                          onMouseDown={(e) => startCardResize(e, chart.id, clampedW, clampedH)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'ArrowRight') { e.preventDefault(); updateCardSpan(chart.id, { w: clampedW + 1 }); }
+                            else if (e.key === 'ArrowLeft') { e.preventDefault(); updateCardSpan(chart.id, { w: clampedW - 1 }); }
+                            else if (e.key === 'ArrowDown') { e.preventDefault(); updateCardSpan(chart.id, { h: clampedH + 1 }); }
+                            else if (e.key === 'ArrowUp') { e.preventDefault(); updateCardSpan(chart.id, { h: clampedH - 1 }); }
+                          }}
+                          style={{
+                            position: 'absolute',
+                            right: 2,
+                            bottom: 2,
+                            width: 16,
+                            height: 16,
+                            cursor: 'nwse-resize',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            opacity: 0.7,
+                            userSelect: 'none',
+                          }}
+                        >
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              width: 8,
+                              height: 8,
+                              borderRight: '2px solid var(--muted)',
+                              borderBottom: '2px solid var(--muted)',
+                            }}
+                          />
+                        </div>
+                      )}
                     </article>
                   );
                 })}
               </div>
             )}
           </div>
+
+          {/* Multi-Page Workbook Tab Bar */}
+          {activeDashboard && (
+            <div
+              className="db-bi-pages-bar"
+              role="tablist"
+              aria-label="仪表板工作簿分页"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 6,
+                padding: '6px 10px',
+                borderTop: '1px solid var(--divider)',
+                background: 'var(--chrome)',
+                flexShrink: 0,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
+                <Layers size={13} aria-hidden="true" style={{ color: 'var(--muted)' }} />
+                {dashboardPages.map((page) => {
+                  const isActive = activePage?.id === page.id;
+                  if (renamingPageId === page.id && !presentationMode) {
+                    return (
+                      <div key={page.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <input
+                          aria-label="重命名页面标题"
+                          className="db-mini-input"
+                          value={renamingPageTitle}
+                          autoFocus
+                          onChange={(e) => setRenamingPageTitle(e.currentTarget.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') { e.preventDefault(); handleCommitRenamePage(); }
+                            else if (e.key === 'Escape') { e.preventDefault(); setRenamingPageId(null); }
+                          }}
+                        />
+                        <button type="button" className="db-tb-btn is-primary" onClick={handleCommitRenamePage}>确定</button>
+                        <button type="button" className="db-tb-btn" onClick={() => setRenamingPageId(null)}>取消</button>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div
+                      key={page.id}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 2,
+                        borderRadius: 6,
+                        border: isActive ? '1px solid var(--accent-line)' : '1px solid var(--line)',
+                        background: isActive ? 'var(--accent-soft)' : 'var(--surface-raised)',
+                        padding: '0 4px',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        className={`db-tb-btn${isActive ? ' is-active' : ''}`}
+                        style={{ border: 'none', background: 'transparent', padding: '3px 6px' }}
+                        onClick={() => {
+                          setActivePageId(page.id);
+                          setCrossFilter(undefined);
+                        }}
+                        onDoubleClick={() => {
+                          if (!presentationMode) handleStartRenamePage(page);
+                        }}
+                      >
+                        <span>{page.title}</span>
+                        <small style={{ color: 'var(--muted)', marginLeft: 4 }}>({(page.charts ?? []).length})</small>
+                      </button>
+                      {!presentationMode && dashboardPages.length > 1 && (
+                        <button
+                          type="button"
+                          className="db-icon-btn"
+                          title={`删除页面 ${page.title}`}
+                          aria-label={`删除页面 ${page.title}`}
+                          onClick={() => handleDeletePage(page.id)}
+                        >
+                          <X size={11} aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {!presentationMode && (
+                <div className="db-toolbar-group">
+                  <button type="button" className="db-tb-btn" onClick={handleAddPage}>
+                    <Plus size={12} aria-hidden="true" /><span>新建页面</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="db-tb-btn"
+                    disabled={!activePage}
+                    onClick={() => { if (activePage) handleStartRenamePage(activePage); }}
+                  >
+                    <Edit3 size={12} aria-hidden="true" /><span>重命名页面</span>
+                  </button>
+                  <button type="button" className="db-tb-btn" disabled={!activePage} onClick={handleDuplicatePage}>
+                    <Copy size={12} aria-hidden="true" /><span>复制页面</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="db-tb-btn"
+                    disabled={!activePage || dashboardPages.length <= 1}
+                    onClick={() => { if (activePage) handleDeletePage(activePage.id); }}
+                  >
+                    <Trash2 size={12} aria-hidden="true" /><span>删除页面</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -2180,110 +3792,139 @@ export function DbBiDashboardPane({
       )}
 
       {/* Modal: Datasource Editor */}
-      {dsModalOpen && (
-        <Modal
-          title={dsDraftId ? '编辑 BI 数据源' : '新建 BI 数据源'}
-          description="所有数据库查询均由核心层强制只读拦截（禁止写语句与 DDL）；本地文件通过受控文件令牌读取。"
-          onDismiss={() => setDsModalOpen(false)}
-          className="db-ddl-modal"
-          busy={busy}
-        >
-          <div className="rd-dialog-body">
-            <form id="db-bi-ds-form" className="rd-form" onSubmit={(e) => void handleSaveDatasource(e)}>
-              <div className="rd-fields">
-                <label>
-                  数据源名称
-                  <input aria-label="数据源名称" required value={dsName} placeholder="如：订单汇总统计" onChange={(e) => setDsName(e.currentTarget.value)} />
-                </label>
-                <label>
-                  来源类型
-                  <select aria-label="数据源类型" value={dsType} onChange={(e) => setDsType(e.currentTarget.value as DbBiSourceType)}>
-                    <option value="db_query">只读 SQL 查询 (db_query)</option>
-                    <option value="db_table">数据库表 (db_table)</option>
-                    <option value="local_file">本机 CSV / Excel / JSON 文件 (local_file)</option>
-                  </select>
-                </label>
-              </div>
+      {dsModalOpen && (() => {
+        const dsBaseFields = dsFields.filter((f) => !f.expression?.trim());
+        const dsCalcFields = dsFields.filter((f) => Boolean(f.expression?.trim()));
+        return (
+          <Modal
+            title={dsDraftId ? '编辑 BI 数据源' : '新建 BI 数据源'}
+            description="所有数据库查询均由核心层强制只读拦截（禁止写语句与 DDL）；本地文件通过受控文件令牌读取。"
+            onDismiss={() => setDsModalOpen(false)}
+            className="db-ddl-modal"
+            busy={busy}
+          >
+            <div className="rd-dialog-body">
+              <form id="db-bi-ds-form" className="rd-form" onSubmit={(e) => void handleSaveDatasource(e)}>
+                <div className="rd-fields">
+                  <label>
+                    数据源名称
+                    <input aria-label="数据源名称" required value={dsName} placeholder="如：订单汇总统计" onChange={(e) => setDsName(e.currentTarget.value)} />
+                  </label>
+                  <label>
+                    来源类型
+                    <select aria-label="数据源类型" value={dsType} onChange={(e) => setDsType(e.currentTarget.value as DbBiSourceType)}>
+                      <option value="db_query">只读 SQL 查询 (db_query)</option>
+                      <option value="db_table">数据库表 (db_table)</option>
+                      <option value="local_file">本机 CSV / Excel / JSON 文件 (local_file)</option>
+                    </select>
+                  </label>
+                </div>
 
-              {dsType !== 'local_file' ? (
-                <>
-                  <div className="rd-fields">
-                    <label>
-                      数据库连接
-                      <select aria-label="数据源连接" value={dsConnId} onChange={(e) => {
-                        const cid = e.currentTarget.value;
-                        setDsConnId(cid);
-                        setDsDatabase(relationalConns.find((c) => c.id === cid)?.databaseName ?? '');
-                      }}>
-                        {relationalConns.map((c) => (
-                          <option key={c.id} value={c.id}>{c.name} ({getEngineMeta(c.engine).shortLabel})</option>
-                        ))}
-                      </select>
-                    </label>
-                    <label>
-                      数据库名（可选）
-                      <input aria-label="数据源数据库" value={dsDatabase} onChange={(e) => setDsDatabase(e.currentTarget.value)} />
-                    </label>
+                {dsType !== 'local_file' ? (
+                  <>
+                    <div className="rd-fields">
+                      <label>
+                        数据库连接
+                        <select aria-label="数据源连接" value={dsConnId} onChange={(e) => {
+                          const cid = e.currentTarget.value;
+                          setDsConnId(cid);
+                          setDsDatabase(relationalConns.find((c) => c.id === cid)?.databaseName ?? '');
+                        }}>
+                          {relationalConns.map((c) => (
+                            <option key={c.id} value={c.id}>{c.name} ({getEngineMeta(c.engine).shortLabel})</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        数据库名（可选）
+                        <input aria-label="数据源数据库" value={dsDatabase} onChange={(e) => setDsDatabase(e.currentTarget.value)} />
+                      </label>
+                    </div>
+                    {dsType === 'db_query' ? (
+                      <label>
+                        只读 SQL 查询（仅允许 SELECT / WITH）
+                        <textarea aria-label="数据源 SQL" rows={4} className="rd-w-mono" value={dsSql} onChange={(e) => setDsSql(e.currentTarget.value)} />
+                      </label>
+                    ) : (
+                      <label>
+                        目标表名
+                        <input aria-label="数据源表名" value={dsTable} placeholder="如：orders" onChange={(e) => setDsTable(e.currentTarget.value)} />
+                      </label>
+                    )}
+                  </>
+                ) : (
+                  <div className="key-picker">
+                    <button type="button" className="rd-button" onClick={() => void handlePickLocalDataFile()}>
+                      <Upload size={14} aria-hidden="true" />选择本地数据文件 (CSV/XLSX/JSON)
+                    </button>
+                    <span>{dsFileName || '尚未选择本地文件'}</span>
                   </div>
-                  {dsType === 'db_query' ? (
-                    <label>
-                      只读 SQL 查询（仅允许 SELECT / WITH）
-                      <textarea aria-label="数据源 SQL" rows={4} className="rd-w-mono" value={dsSql} onChange={(e) => setDsSql(e.currentTarget.value)} />
-                    </label>
-                  ) : (
-                    <label>
-                      目标表名
-                      <input aria-label="数据源表名" value={dsTable} placeholder="如：orders" onChange={(e) => setDsTable(e.currentTarget.value)} />
-                    </label>
-                  )}
-                </>
-              ) : (
-                <div className="key-picker">
-                  <button type="button" className="rd-button" onClick={() => void handlePickLocalDataFile()}>
-                    <Upload size={14} aria-hidden="true" />选择本地数据文件 (CSV/XLSX/JSON)
+                )}
+
+                <div className="db-toolbar-group">
+                  <button type="button" className="rd-button" disabled={dsPreviewBusy} onClick={() => void handlePreviewDatasource()}>
+                    {dsPreviewBusy ? <Spinner /> : <RefreshCw size={13} aria-hidden="true" />}试跑只读查询并识别字段
                   </button>
-                  <span>{dsFileName || '尚未选择本地文件'}</span>
+                  {dsFields.length > 0 && <Badge tone="good">已识别 {dsFields.length} 字段</Badge>}
                 </div>
-              )}
 
-              <div className="db-toolbar-group">
-                <button type="button" className="rd-button" disabled={dsPreviewBusy} onClick={() => void handlePreviewDatasource()}>
-                  {dsPreviewBusy ? <Spinner /> : <RefreshCw size={13} aria-hidden="true" />}试跑只读查询并识别字段
-                </button>
-                {dsFields.length > 0 && <Badge tone="good">已识别 {dsFields.length} 字段</Badge>}
-              </div>
+                <CalculatedFieldsEditor
+                  title="数据源计算字段"
+                  fields={dsCalcFields}
+                  onChange={(nextCalc) => setDsFields([...dsBaseFields, ...nextCalc])}
+                />
 
-              {dsPreviewRows.length > 0 && (
-                <div className="db-p3-table-wrap">
-                  <table className="db-mini-table">
-                    <thead>
-                      <tr>{dsFields.map((f) => <th key={f.name}>{f.name} <small>({f.role})</small></th>)}</tr>
-                    </thead>
-                    <tbody>
-                      {dsPreviewRows.slice(0, 5).map((r, i) => (
-                        <tr key={i}>{r.map((v, j) => <td key={j}>{v === null ? 'NULL' : String(v)}</td>)}</tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </form>
-          </div>
-          <footer className="rd-dialog-footer">
-            <button type="button" className="rd-button" onClick={() => setDsModalOpen(false)}>取消</button>
-            <button type="submit" form="db-bi-ds-form" className="rd-button primary" disabled={busy || !dsName.trim()}>保存数据源</button>
-          </footer>
-        </Modal>
-      )}
+                {dsPreviewRows.length > 0 && (
+                  <div className="db-p3-table-wrap">
+                    <table className="db-mini-table">
+                      <thead>
+                        <tr>{dsFields.map((f) => <th key={f.name}>{f.name} <small>({f.role})</small></th>)}</tr>
+                      </thead>
+                      <tbody>
+                        {dsPreviewRows.slice(0, 5).map((r, i) => (
+                          <tr key={i}>{r.map((v, j) => <td key={j}>{v === null ? 'NULL' : String(v)}</td>)}</tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </form>
+            </div>
+            <footer className="rd-dialog-footer">
+              <button type="button" className="rd-button" onClick={() => setDsModalOpen(false)}>取消</button>
+              <button type="submit" form="db-bi-ds-form" className="rd-button primary" disabled={busy || !dsName.trim()}>保存数据源</button>
+            </footer>
+          </Modal>
+        );
+      })()}
 
       {/* Modal: Chart Config Builder */}
       {chartModalOpen && chartDraft && (() => {
         const selectedDs = datasources.find((d) => d.id === chartDraft.datasourceId);
-        const dsFieldNames = (selectedDs?.fields ?? []).map((f) => f.name);
+        const dsCalcInherited = (selectedDs?.fields ?? []).filter((f) => Boolean(f.expression?.trim()));
+        const chartCalcList = getChartCalculatedFields(chartDraft);
+        const dsFieldNames = Array.from(new Set([
+          ...(selectedDs?.fields ?? []).map((f) => f.name),
+          ...chartCalcList.map((f) => f.name),
+        ]));
         const currentAggOp: DbBiAggregationOp = chartDraft.aggregations?.[0]?.op ?? 'sum';
-        const currentYField = chartDraft.yFields?.[0] ?? chartDraft.valueField ?? '';
+        const rebuildAggs = (y1: string[], y2: string[], op: DbBiAggregationOp, chartType: DbBiChartType): DbBiAggregation[] => {
+          const seen = new Set<string>();
+          const out: DbBiAggregation[] = [];
+          const list = chartType === 'combo' ? [...y1, ...y2] : y1;
+          for (const f of list) {
+            const clean = f.trim();
+            if (!clean) continue;
+            const low = clean.toLowerCase();
+            if (seen.has(low)) continue;
+            seen.add(low);
+            out.push({ field: clean, op, alias: clean });
+          }
+          return out;
+        };
+
         return (
-          <Modal title="配置 BI 图表卡" onDismiss={() => setChartModalOpen(false)}>
+          <Modal title="配置 BI 图表卡" onDismiss={() => setChartModalOpen(false)} className="db-ddl-modal">
             <div className="rd-dialog-body">
               <form id="db-bi-chart-form" className="rd-form" onSubmit={handleSaveChartDraft}>
                 <div className="rd-fields">
@@ -2293,8 +3934,27 @@ export function DbBiDashboardPane({
                   </label>
                   <label>
                     图表类型
-                    <select aria-label="图表类型" value={chartDraft.chartType} onChange={(e) => setChartDraft({ ...chartDraft, chartType: e.currentTarget.value as DbBiChartType })}>
-                      {dbBiChartTypes.map((ct) => <option key={ct} value={ct}>{DB_BI_CHART_TYPE_LABELS[ct]}</option>)}
+                    <select
+                      aria-label="图表类型"
+                      value={chartDraft.chartType}
+                      onChange={(e) => {
+                        const nextType = e.currentTarget.value as DbBiChartType;
+                        const yList = parseFieldList(chartYFieldsText);
+                        const y2List = parseFieldList(chartY2FieldsText);
+                        if (nextType === 'pivot' && !chartPivotRowsText.trim() && chartDraft.xField) {
+                          setChartPivotRowsText(chartDraft.xField);
+                        }
+                        setChartDraft({
+                          ...chartDraft,
+                          chartType: nextType,
+                          ...(nextType === 'gauge'
+                            ? { gaugeMin: chartDraft.gaugeMin ?? 0, gaugeMax: chartDraft.gaugeMax ?? 100 }
+                            : {}),
+                          aggregations: rebuildAggs(yList, y2List, currentAggOp, nextType),
+                        });
+                      }}
+                    >
+                      {dbBiChartTypes.map((ct) => <option key={ct} value={ct}>{getBiChartTypeLabel(ct)}</option>)}
                     </select>
                   </label>
                   <label>
@@ -2303,28 +3963,89 @@ export function DbBiDashboardPane({
                       {datasources.map((ds) => <option key={ds.id} value={ds.id}>{ds.name}</option>)}
                     </select>
                   </label>
+
+                  {chartDraft.chartType === 'pivot' ? (
+                    <>
+                      <label>
+                        多级行维度（逗号分隔）
+                        <input
+                          aria-label="多级行维度"
+                          list="bi-ds-fields"
+                          placeholder="如：region, city"
+                          value={chartPivotRowsText}
+                          onChange={(e) => {
+                            const raw = e.currentTarget.value;
+                            setChartPivotRowsText(raw);
+                            const rowsList = parseFieldList(raw);
+                            setChartDraft({
+                              ...chartDraft,
+                              pivotRows: rowsList.length > 0 ? rowsList : undefined,
+                              xField: rowsList[0] ?? '',
+                            });
+                          }}
+                        />
+                      </label>
+                      <label>
+                        多级列维度（逗号分隔）
+                        <input
+                          aria-label="多级列维度"
+                          list="bi-ds-fields"
+                          placeholder="如：year, quarter"
+                          value={chartPivotColsText}
+                          onChange={(e) => {
+                            const raw = e.currentTarget.value;
+                            setChartPivotColsText(raw);
+                            const colsList = parseFieldList(raw);
+                            setChartDraft({
+                              ...chartDraft,
+                              pivotCols: colsList.length > 0 ? colsList : undefined,
+                              seriesField: colsList[0] ?? '',
+                            });
+                          }}
+                        />
+                      </label>
+                    </>
+                  ) : (
+                    <label>
+                      {chartDraft.chartType === 'bubble' ? 'X 轴数值字段' : '维度字段 (X / 分类 / 行)'}
+                      <input
+                        aria-label="维度字段"
+                        list="bi-ds-fields"
+                        value={chartDraft.xField ?? ''}
+                        onChange={(e) => {
+                          const v = e.currentTarget.value;
+                          setChartPivotRowsText(v);
+                          setChartDraft({ ...chartDraft, xField: v, pivotRows: v ? [v] : undefined });
+                        }}
+                      />
+                    </label>
+                  )}
+
                   <label>
-                    维度字段 (X / 分类 / 行)
-                    <input
-                      aria-label="维度字段"
-                      list="bi-ds-fields"
-                      value={chartDraft.xField ?? ''}
-                      onChange={(e) => setChartDraft({ ...chartDraft, xField: e.currentTarget.value, pivotRows: e.currentTarget.value ? [e.currentTarget.value] : undefined })}
-                    />
-                  </label>
-                  <label>
-                    度量字段 (Y / 指标值)
+                    {chartDraft.chartType === 'combo'
+                      ? '左 Y 轴柱状字段（逗号分隔）'
+                      : chartDraft.chartType === 'boxplot'
+                        ? '分布数值字段 (Y / 指标)'
+                        : '度量字段 (Y / 指标值)'}
                     <input
                       aria-label="度量字段"
                       list="bi-ds-fields"
-                      value={currentYField}
+                      value={chartYFieldsText}
                       onChange={(e) => {
-                        const v = e.currentTarget.value;
-                        const aggs: DbBiAggregation[] = v ? [{ field: v, op: currentAggOp, alias: v }] : [];
-                        setChartDraft({ ...chartDraft, yFields: v ? [v] : [], valueField: v || undefined, aggregations: aggs });
+                        const raw = e.currentTarget.value;
+                        setChartYFieldsText(raw);
+                        const yList = parseFieldList(raw);
+                        const y2List = parseFieldList(chartY2FieldsText);
+                        setChartDraft({
+                          ...chartDraft,
+                          yFields: yList,
+                          valueField: yList[0] || undefined,
+                          aggregations: rebuildAggs(yList, y2List, currentAggOp, chartDraft.chartType),
+                        });
                       }}
                     />
                   </label>
+
                   <label>
                     聚合方式
                     <select
@@ -2332,13 +4053,102 @@ export function DbBiDashboardPane({
                       value={currentAggOp}
                       onChange={(e) => {
                         const op = e.currentTarget.value as DbBiAggregationOp;
-                        setChartDraft({ ...chartDraft, aggregations: currentYField ? [{ field: currentYField, op, alias: currentYField }] : [] });
+                        const yList = parseFieldList(chartYFieldsText);
+                        const y2List = parseFieldList(chartY2FieldsText);
+                        setChartDraft({ ...chartDraft, aggregations: rebuildAggs(yList, y2List, op, chartDraft.chartType) });
                       }}
                     >
                       {dbBiAggregationOps.map((op) => <option key={op} value={op}>{DB_BI_AGGREGATION_LABELS[op]}</option>)}
                     </select>
                   </label>
-                  {(chartDraft.chartType === 'pivot' || chartDraft.chartType === 'heatmap') && (
+
+                  {chartDraft.chartType === 'combo' && (
+                    <label>
+                      右 Y 轴折线字段（逗号分隔）
+                      <input
+                        aria-label="右 Y 轴字段"
+                        list="bi-ds-fields"
+                        placeholder="如：profit_rate, orders"
+                        value={chartY2FieldsText}
+                        onChange={(e) => {
+                          const raw = e.currentTarget.value;
+                          setChartY2FieldsText(raw);
+                          const yList = parseFieldList(chartYFieldsText);
+                          const y2List = parseFieldList(raw);
+                          setChartDraft({
+                            ...chartDraft,
+                            y2Fields: y2List.length > 0 ? y2List : undefined,
+                            aggregations: rebuildAggs(yList, y2List, currentAggOp, 'combo'),
+                          });
+                        }}
+                      />
+                    </label>
+                  )}
+
+                  {chartDraft.chartType === 'bubble' && (
+                    <>
+                      <label>
+                        气泡大小字段 (Size)
+                        <input
+                          aria-label="气泡大小字段"
+                          list="bi-ds-fields"
+                          placeholder="如：volume"
+                          value={chartDraft.sizeField ?? ''}
+                          onChange={(e) => setChartDraft({ ...chartDraft, sizeField: e.currentTarget.value || undefined })}
+                        />
+                      </label>
+                      <label>
+                        气泡标签字段（可选）
+                        <input
+                          aria-label="气泡标签字段"
+                          list="bi-ds-fields"
+                          placeholder="如：region"
+                          value={chartDraft.categoryField ?? ''}
+                          onChange={(e) => setChartDraft({ ...chartDraft, categoryField: e.currentTarget.value || undefined })}
+                        />
+                      </label>
+                    </>
+                  )}
+
+                  {chartDraft.chartType === 'gauge' && (
+                    <>
+                      <label>
+                        仪表盘最小值
+                        <input
+                          type="number"
+                          aria-label="仪表盘最小值"
+                          value={chartDraft.gaugeMin ?? 0}
+                          onChange={(e) => {
+                            const n = Number(e.currentTarget.value);
+                            setChartDraft({ ...chartDraft, gaugeMin: Number.isFinite(n) ? n : 0 });
+                          }}
+                        />
+                      </label>
+                      <label>
+                        仪表盘最大值
+                        <input
+                          type="number"
+                          aria-label="仪表盘最大值"
+                          value={chartDraft.gaugeMax ?? 100}
+                          onChange={(e) => {
+                            const n = Number(e.currentTarget.value);
+                            setChartDraft({ ...chartDraft, gaugeMax: Number.isFinite(n) ? n : 100 });
+                          }}
+                        />
+                      </label>
+                      <label>
+                        仪表盘单位（可选）
+                        <input
+                          aria-label="仪表盘单位"
+                          value={chartDraft.unit ?? ''}
+                          placeholder="如：% / ms / QPS"
+                          onChange={(e) => setChartDraft({ ...chartDraft, unit: e.currentTarget.value })}
+                        />
+                      </label>
+                    </>
+                  )}
+
+                  {chartDraft.chartType === 'heatmap' && (
                     <label>
                       列维度 / 分组字段
                       <input
@@ -2349,6 +4159,7 @@ export function DbBiDashboardPane({
                       />
                     </label>
                   )}
+
                   {chartDraft.chartType === 'kpi' && (
                     <>
                       <label>
@@ -2362,9 +4173,17 @@ export function DbBiDashboardPane({
                     </>
                   )}
                 </div>
+
+                {chartDraft.chartType === 'boxplot' && (
+                  <small style={{ color: 'var(--muted)', fontSize: '0.74rem' }}>
+                    箱线图按维度字段分组，自动计算 [最小值, Q1, 中位数, Q3, 最大值] 五数分布。
+                  </small>
+                )}
+
                 <datalist id="bi-ds-fields">
                   {dsFieldNames.map((fn) => <option key={fn} value={fn} />)}
                 </datalist>
+
                 <div className="db-p3-check-grid">
                   <label className="db-inline-mini-check">
                     <input type="checkbox" checked={chartDraft.showLegend !== false} onChange={(e) => setChartDraft({ ...chartDraft, showLegend: e.currentTarget.checked })} />
@@ -2374,7 +4193,34 @@ export function DbBiDashboardPane({
                     <input type="checkbox" checked={Boolean(chartDraft.showLabels)} onChange={(e) => setChartDraft({ ...chartDraft, showLabels: e.currentTarget.checked })} />
                     显示数值标签
                   </label>
+                  {chartDraft.chartType === 'pivot' && (
+                    <>
+                      <label className="db-inline-mini-check">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(chartDraft.pivotShowSubtotals)}
+                          onChange={(e) => setChartDraft({ ...chartDraft, pivotShowSubtotals: e.currentTarget.checked })}
+                        />
+                        显示行/列小计与总计
+                      </label>
+                      <label className="db-inline-mini-check">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(chartDraft.pivotColorScale)}
+                          onChange={(e) => setChartDraft({ ...chartDraft, pivotColorScale: e.currentTarget.checked })}
+                        />
+                        条件格式色阶
+                      </label>
+                    </>
+                  )}
                 </div>
+
+                <CalculatedFieldsEditor
+                  title="图表计算字段"
+                  fields={chartCalcList}
+                  inheritedFields={dsCalcInherited}
+                  onChange={(nextCalc) => setChartDraft(setChartCalculatedFields(chartDraft, nextCalc))}
+                />
               </form>
             </div>
             <footer className="rd-dialog-footer">

@@ -82,3 +82,43 @@
 - **外部实机数据库与远端协同服务未测**：未连接外部实机部署的 MySQL、MariaDB、PostgreSQL、SQL Server、Oracle、MongoDB、Redis、ClickHouse、Elasticsearch、TiDB、OceanBase（MySQL / Oracle 模式）、KingbaseES、openGauss 实例，也未连接外部实机 SMTP、WebDAV 或 S3 服务。上述引擎与远端同步链路当前通过纯 Go 零 CGO 编译、协议/方言单测及本地回环 / Mock HTTP·SSH·SFTP 夹具完成实测验证；本地 SQLite 通过真实文件读写完成验证。
 - **达梦 DM8 能力边界**：达梦 DM8（`dm`）当前仅提供建模与 DDL 支持（`modeling_only`），不含在线连接驱动与查询执行。
 - **新增远端部署脚本真机演练与系统密钥库实写未测**：PostgreSQL / MongoDB 新增 6 份 Linux 脚本当前仅通过 `bash -n` 静态语法校验，尚未在真实目标 Linux 主机执行离线安装/卸载闭环；Windows / macOS / Linux 桌面原生系统凭据库实写未在无头容器中验证。
+
+## 2026-12-16 Navicat Premium 17 100% 完全复刻验收（Wave R1 → Wave R4）
+
+本轮在 Ubuntu 24.04.5 LTS（Linux 6.18.65 `x86_64` 容器）+ `xvfb-run`（Xvfb 虚拟显示）下执行，使用 Node.js 22.23.5、Go 1.26.11（`backend` 模块工具链）、Electron 45.3.4、IPC v1 与应用版本 `0.1.19`。验收按 Wave R1 → Wave R4 四个波次依次完成独立只读复验与放行门禁，完整覆盖 Navicat Premium 17 全功能复刻契约：**231** 项 `coreMethods`（含 **167** 项 `db.*`、**4** 项 `security.*`）、**17** 项 `desktopMethods`（`electronMethods`）、**30** 项 `eventTopics`、16 引擎驱动目录、44 项数据库错误码、15 项远端应用目录与 **181** 行 `testdata/protocol.jsonl` 协议夹具，全程**零新增 npm / Go 外部依赖**。所有测试均在临时数据目录、本地 SQLite 真文件、本地回环 TCP/HTTP/SSH/SFTP（含双实例 RESP2）与脱敏夹具中完成，未接触生产主机或外部数据库集群。
+
+### 四波次放行门禁演进（Wave R1 → Wave R4）
+
+| 波次 | 复验结论与缺陷闭环 | 覆盖核心能力域 | 阶段门禁实测指标 |
+|---|---|---|---|
+| Wave R1 | **PASS**（3 P1 + 4 P2 全部闭环，0 遗留） | 高级连接与隧道/代理凭据（`rememberPassword: false` 会话内存槽、数据库黑白名单清空）、SQLite 物理还原前释放会话与连接池、右侧信息检查器、交互式命令行 Console（`F6` / `Ctrl+Shift+K`）、SQL 剖析写/DDL 拦截（`DB_PROFILE_WRITE_FORBIDDEN`）、数据网格高级编辑、`.xlsx` 超 32,767 字符截断显式告警、筛选组嵌套深度限制（8 层） | `test:contract` 12/12；`test:ui` 14/14 文件 159/159 用例；`go test -race` 23/23 含测包全绿；25 JS chunks / 101 静态 ESM 边 / 0 环；`test:core:stdio` 与 `xvfb-run` `test:e2e:local` 全通 |
+| Wave R2 | **PASS**（3 P1 + 4 P2 全部闭环，0 遗留） | 可视化表设计器与分区 DDL 智能规整（MySQL/PG/Oracle 方言 0 双重包裹）、函数/存储过程/触发器/视图/物化视图/依赖与维护、Query Builder、PostgreSQL 分区表补全索引、MongoDB / Redis 全特性（`Bitmap`/`HLL`/`Geo` 原生类型视图切换与 `MapRedisScanType` 映射、`BGSAVE`/`BGREWRITEAOF` 二次确认与只读禁用、跨实例同步覆盖确认） | `test:contract` 13/13；`test:ui` 17/17 文件 181/181 用例；`go test -race` 18/18 含测包全绿；25 JS chunks / 102 静态 ESM 边 / 0 环；`test:core:stdio` 与 `xvfb-run` `test:e2e:local` 全通 |
+| Wave R3 | **PASS**（3 P1 + 3 P2 全部闭环，0 遗留） | 14 格式流式导入导出（多工作表独立 `createTable`、多表导出单 `.sql` 全写模式原子写入）、跨库数据传输（含 Redis → Redis 跨 DB 多键/通配符传输、`toSqlFile` 外键禁用/恢复语句配对）、结构同步与数据同步（逐行白名单优先于表级开关、反向 Diff 字段高亮）、受管备份毫秒 + 8 位随机十六进制防同秒碰撞与 `db.backup.prune` 留存、数据库文档生成器 | `test:contract` 14/14；`test:ui` 20/20 文件 207/207 用例；`go test -race` 19/19 含测包全绿；25 JS chunks / 102 静态 ESM 边 / 0 环；`test:core:stdio` 与 `xvfb-run` `test:e2e:local` 全通 |
+| Wave R4 | **PASS**（2 P1 + 3 定向 P2 全部闭环，1 项低优先级非阻塞后续项已登记） | ER 建模器完全体（概念→逻辑→物理转换、模型验证器、图层分组框、8 模式多选对齐/分布、5 种形状与列级连线）、BI 多页仪表板（52,000 行 SQL 下推聚合、计算字段含 `nullif(a, b)` 与利润率模板、17 种图表与透视汇总）、服务器监控多实例对比/慢查询/在线变量/告警规则 `desktopNotify` 桌面通知、列级权限矩阵与克隆用户、Navicat 11 Blowfish & 12+ AES `.ncx` 导入导出、全窗口壳层主密码锁屏重启恢复与闲置锁定、自定义快捷键录制、独立多窗口标签分离与 Preload 早期 `'window.detachedInit'` 有界缓冲 | `test:contract` **15/15**；`test:ui` **24/24 文件 247/247 用例**；`go test -race` **20/20 测试包**全绿；**26 JS chunks / 105 静态 ESM 边 / 0 循环依赖**；严格本地 CSP；真实 `installer-core` Stdio 与 `xvfb-run` Electron E2E 全通 |
+
+### 最终收官全量实测通过项（Wave R4 收官）
+
+| 验证类型 | 命令 / 验证路径 | 实测结论 | 实测数据与说明 |
+|---|---|---|---|
+| 静态检查与零新增依赖 | `npm run typecheck`、`npm run lint`、`go -C backend vet ./...` + 依赖清单核查 | 通过 | 三项静态检查均 0 错误、0 警告；`package.json`、`apps/desktop/package.json`、`package-lock.json`、`backend/go.mod`、`backend/go.sum` 全程零新增 npm / Go 外部依赖。 |
+| 协议契约测试 | `npm run test:contract` | 通过 | **15/15** 用例全绿，覆盖 `testdata/protocol.jsonl` **181 行**夹具，严格校验 **231** 项 `coreMethods`（含 **167** 项 `db.*`、**4** 项 `security.*`）、**17** 项 `desktopMethods`（`electronMethods`）与 **30** 项 `eventTopics`。 |
+| 前端与主进程边界单测 | `npm run test:ui` | 通过 | **24/24 文件、247/247 用例**全绿，0 失败、0 超时（耗时 103.65s）。 |
+| Go 全量竞态单测 | `go -C backend test -race -count=1 ./internal/rpc/... ./internal/dbms/... ./internal/state/... ./cmd/installer-core/...` | 通过 | **20/20 测试包**全绿，0 data race。 |
+| 核心与桌面生产构建 + AST / CSP 审计 | `npm run build:core && npm run build` + TypeScript AST 全图 DFS + `dist/renderer/index.html` 核查 | 通过 | 渲染端 **26 个 JS chunks、105 条静态 ESM 边、0 个静态循环依赖**；`dist/renderer/index.html` 严格本地 CSP 完整合规（无 `unsafe-eval`/`wasm-unsafe-eval`/`blob:`/外网域名）；首屏仅预加载核心壳层资源、零预加载 DB 重包（`index-DWHSPjRW.js` 284.9 KiB、`chunk-db-bi-DI1Mygmz.js` 624.61 KiB / gzip 214.21 kB、`preload.cjs` 7.4 kB、`main.cjs` 177.3 kB）；渲染层 0 `dangerouslySetInnerHTML` / `blob:` / `createObjectURL` / `eval` / `new Function` / 外网请求 / 凭据落 `localStorage`。 |
+| 真实 Go 核心 Stdio 端到端实测 | `npm run test:core:stdio` + 真实编译版 `installer-core` Wave R1–R4 端到端 Stdio 联调 | 通过（模拟/回环与本地 SQLite 链路） | `test:core:stdio` **1/1** 通过；真实编译版 `installer-core` 实测通过 SQLite 还原会话失效、写剖析拦截、分区 DDL 规整、多表导出单 `.sql`、逐行白名单数据同步、受管备份防碰撞、BI 52,000 行 SQL 下推与 `nullif` 利润率计算（`[66.67, null, 75]`）、Navicat 11 Blowfish（350 B）与 12 AES（354 B）`.ncx` 零明文往返、以及 `security.lock.*` 状态库与 stderr 零明文验证。 |
+| 真实 Electron 桌面 E2E（Linux 容器 + Xvfb） | `LANGUAGE=zh_CN LANG=zh_CN.UTF-8 xvfb-run -a npm run test:e2e:local` + 真实 Electron R4 端到端实测 | 通过（Linux 未打包生产构建） | 验证真实 Go 核心（`0.1.19`）、15 项应用目录、隔离 preload、合成资源与旧库导入、亮暗主题切换、独立分离窗口（`window.openDetached` 5/5 送达 `window.detachedInit` 并自动拉取真实 DDL）、全窗口主密码锁屏冷启动覆盖与解锁后自动重载全量数据；全程 **0 `pageerror`、0 外网请求**，退出后无残留 `installer-core` / `electron` 进程。 |
+
+### Windows Go 核心交叉编译体积（`CGO_ENABLED=0`，Wave R4）
+
+下表记录在 Linux x64 容器中以 `CGO_ENABLED=0`（`-trimpath -ldflags "-s -w"`）交叉编译 Windows Go 核心二进制的实测原始体积，不代表已完成 Windows 安装包打包或实体机运行验证。
+
+| 目标平台 | 编译模式 | 原始二进制大小 | 备注 |
+|---|---|---:|---|
+| `windows/amd64` | `CGO_ENABLED=0` | 67,196,416 字节（**64.08 MiB**） | 纯 Go 交叉编译通过；距 Gitee 单文件 200 MiB 上限余量充裕 |
+| `windows/arm64` | `CGO_ENABLED=0` | 61,897,216 字节（**59.03 MiB**） | 纯 Go 交叉编译通过；距 Gitee 单文件 200 MiB 上限余量充裕 |
+
+### 未测边界与已知后续项（Wave R1 → Wave R4）
+
+- **真实外网生产数据库集群端到端连接未测**：尚未针对真实外网或生产环境部署的 MySQL、PostgreSQL、SQL Server（MSSQL）、Oracle、MongoDB、Redis（以及 ClickHouse、Elasticsearch、TiDB、OceanBase、KingbaseES、openGauss）集群执行实机端到端连接、权限变更、备份还原、结构/数据同步与监控实测；本轮验证全部基于本地 SQLite 真文件、本地回环 TCP/HTTP/SSH/SFTP（含双实例 RESP2）及自动化单测完成。达梦 DM8（`dm`）仍仅提供建模与 DDL 支持（`modeling_only`）。
+- **Windows 实体机 NSIS 试装与 macOS / Linux 原生打包待 CI / 目标机验证**：本轮仅在 Linux x64 容器中完成未打包生产构建的 `xvfb-run` Electron E2E 以及 Windows `amd64`/`arm64` Go 核心交叉编译；Windows 实体机 NSIS 安装包构建、试装与卸载（`npm run package:local` / `npm run test:e2e:packaged`）、macOS（Intel / Apple Silicon）DMG 打包与公证、Linux（DEB / AppImage）原生试装、发布者签名以及各系统原生凭据库实写，仍待 CI 与目标实体机验证。
+- **低优先级已知后续项（`shortcuts.ts` 编辑器快捷键覆盖）**：`apps/desktop/src/renderer/widgets/database/shortcuts.ts` 中 `execute_sql` 与 `save_query` 两项自定义快捷键虽已支持在快捷键设置弹窗中录制与持久化保存，但当前尚未接入 SQL 编辑器（`sql-editor.tsx`）与数据网格（`data-grid.tsx`）的内置按键事件覆盖（其余 9 项工作台快捷键已实时生效），已登记为低优先级非阻塞后续迭代项。

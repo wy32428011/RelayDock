@@ -34,8 +34,9 @@ const (
 	DbJobStateCancelled   = "cancelled"
 	DbJobStateInterrupted = "interrupted"
 
-	secretOwnerDbConnection = "db_connection"
-	secretOwnerDbSshTunnel  = "db_ssh_tunnel"
+	secretOwnerDbConnection   = "db_connection"
+	secretOwnerDbSshTunnel    = "db_ssh_tunnel"
+	secretSlotDbProxyPassword = "proxy_password"
 )
 
 func nowUTC() string { return time.Now().UTC().Format(time.RFC3339Nano) }
@@ -508,6 +509,7 @@ type DbConnectionSecrets struct {
 	Password       SecretPatch
 	TlsKeyPass     SecretPatch
 	HttpTunnelAuth SecretPatch
+	ProxyPassword  SecretPatch
 }
 
 const dbConnectionColumns = `id, group_id, name, engine, dialect_variant, color, env_tag,
@@ -684,6 +686,9 @@ func (s *Store) SaveDbConnection(ctx context.Context, c DbConnection, secrets Db
 	if err != nil {
 		return DbConnection{}, err
 	}
+	if err := validateDbConnectionOptionsNoProxySecret(optsStr); err != nil {
+		return DbConnection{}, err
+	}
 
 	if err := acquire(ctx, s.secretGate); err != nil {
 		return DbConnection{}, err
@@ -704,6 +709,28 @@ func (s *Store) SaveDbConnection(ctx context.Context, c DbConnection, secrets Db
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return DbConnection{}, err
 	}
+	var oldProxyRef string
+	err = tx.QueryRowContext(ctx,
+		`SELECT ref FROM secret_refs WHERE owner_kind=? AND owner_id=? AND slot=?`,
+		secretOwnerDbConnection, c.ID, secretSlotDbProxyPassword).Scan(&oldProxyRef)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return DbConnection{}, err
+	}
+
+	if secrets.ProxyPassword.Mode == SecretReplace && IsSessionSecretRef(secrets.ProxyPassword.Ref) {
+		slotRef, _, ok := s.ReadSessionSecretBySlot(secretOwnerDbConnection, c.ID, secretSlotDbProxyPassword)
+		if !ok || slotRef != secrets.ProxyPassword.Ref {
+			return DbConnection{}, rpc.Error("AUTH_REQUIRED", "会话凭据无效或已过期，请重新录入")
+		}
+	}
+	if err := ensureDistinctSecretRefs(
+		resolvedPatchRef(oldPassRef, secrets.Password),
+		resolvedPatchRef(oldTlsRef, secrets.TlsKeyPass),
+		resolvedPatchRef(oldHttpRef, secrets.HttpTunnelAuth),
+		resolvedPatchRef(oldProxyRef, secrets.ProxyPassword),
+	); err != nil {
+		return DbConnection{}, err
+	}
 
 	newPassRef, clearPassSess, err := s.applySecretPatchTx(tx, secretOwnerDbConnection, c.ID, "password", oldPassRef, secrets.Password)
 	if err != nil {
@@ -714,6 +741,10 @@ func (s *Store) SaveDbConnection(ctx context.Context, c DbConnection, secrets Db
 		return DbConnection{}, err
 	}
 	newHttpRef, clearHttpSess, err := s.applySecretPatchTx(tx, secretOwnerDbConnection, c.ID, "http_tunnel_auth", oldHttpRef, secrets.HttpTunnelAuth)
+	if err != nil {
+		return DbConnection{}, err
+	}
+	_, clearProxySess, err := s.applySecretPatchTx(tx, secretOwnerDbConnection, c.ID, secretSlotDbProxyPassword, oldProxyRef, secrets.ProxyPassword)
 	if err != nil {
 		return DbConnection{}, err
 	}
@@ -775,8 +806,130 @@ func (s *Store) SaveDbConnection(ctx context.Context, c DbConnection, secrets Db
 	if clearHttpSess {
 		s.ClearSessionSecretSlot(secretOwnerDbConnection, c.ID, "http_tunnel_auth")
 	}
+	if clearProxySess {
+		s.ClearSessionSecretSlot(secretOwnerDbConnection, c.ID, secretSlotDbProxyPassword)
+	}
 	s.populateDbConnectionSecretsLocked(&c)
 	return c, nil
+}
+
+func validateDbConnectionOptionsNoProxySecret(optsStr string) error {
+	if optsStr == "" {
+		return nil
+	}
+	var root map[string]any
+	if err := json.Unmarshal([]byte(optsStr), &root); err != nil {
+		return nil
+	}
+	for k, v := range root {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		switch lk {
+		case "proxypassword", "proxy_password", "proxysecret", "proxy_secret", "proxypass", "proxy_pass":
+			if v != nil {
+				return rpc.Error("BAD_PARAMS", "代理密码禁止以明文写入连接选项 options_json，请通过独立代理凭据槽保存")
+			}
+		case "proxy":
+			proxyObj, ok := v.(map[string]any)
+			if !ok {
+				continue
+			}
+			for pk, pv := range proxyObj {
+				lpk := strings.ToLower(strings.TrimSpace(pk))
+				switch lpk {
+				case "password", "passwd", "pass", "proxypassword", "proxy_password", "secret", "passphrase", "token", "auth", "authorization":
+					if pv != nil {
+						return rpc.Error("BAD_PARAMS", "代理密码禁止以明文写入连接选项 options_json，请通过独立代理凭据槽保存")
+					}
+				case "host", "url", "address", "endpoint":
+					if sv, ok := pv.(string); ok && (strings.Contains(sv, "@") || reProfileURICredential.MatchString(sv)) {
+						return rpc.Error("BAD_PARAMS", "代理地址禁止内嵌明文用户名或密码")
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func resolvedPatchRef(existingRef string, patch SecretPatch) string {
+	switch patch.Mode {
+	case SecretKeep:
+		return existingRef
+	case SecretReplace:
+		return patch.Ref
+	default:
+		return ""
+	}
+}
+
+func ensureDistinctSecretRefs(refs ...string) error {
+	seen := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		if ref == "" {
+			continue
+		}
+		if _, dup := seen[ref]; dup {
+			return rpc.Error("BAD_PARAMS", "同一数据库连接的不同凭据槽位不能复用同一凭据引用")
+		}
+		seen[ref] = struct{}{}
+	}
+	return nil
+}
+
+// ReadDbConnectionProxySecret resolves the per-connection proxy password for connID from
+// secret_refs (OS credential vault) or, when no vault secret is bound, from the in-memory
+// session secret slot ("db_connection", connID, "proxy_password").
+// It returns ("", false, nil) when no proxy password is configured.
+func (s *Store) ReadDbConnectionProxySecret(ctx context.Context, connID string) (string, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !validID(connID) {
+		return "", false, rpc.Error("BAD_PARAMS", "数据库连接 ID 无效")
+	}
+	if err := acquire(ctx, s.secretGate); err != nil {
+		return "", false, err
+	}
+	defer func() { <-s.secretGate }()
+	return s.readDbConnectionProxySecretLocked(ctx, connID)
+}
+
+func (s *Store) readDbConnectionProxySecretLocked(ctx context.Context, connID string) (string, bool, error) {
+	var ref string
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT ref FROM secret_refs WHERE owner_kind=? AND owner_id=? AND slot=?`,
+		secretOwnerDbConnection, connID, secretSlotDbProxyPassword).Scan(&ref)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", false, err
+	}
+	if err == nil && ref != "" {
+		val, readErr := s.readVaultSecretLocked(ref)
+		if readErr != nil {
+			return "", false, readErr
+		}
+		if val == "" {
+			return "", false, nil
+		}
+		return val, true, nil
+	}
+	if _, val, ok := s.ReadSessionSecretBySlot(secretOwnerDbConnection, connID, secretSlotDbProxyPassword); ok && val != "" {
+		return val, true, nil
+	}
+	return "", false, nil
+}
+
+// HasDbConnectionProxySecret reports whether connID currently has a usable proxy password
+// in either the OS credential vault (via secret_refs) or the in-memory session slot,
+// without exposing the secret value.
+func (s *Store) HasDbConnectionProxySecret(ctx context.Context, connID string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !validID(connID) {
+		return false
+	}
+	val, ok, err := s.ReadDbConnectionProxySecret(ctx, connID)
+	return err == nil && ok && val != ""
 }
 
 func (s *Store) TouchDbConnectionLastConnected(ctx context.Context, id string) error {

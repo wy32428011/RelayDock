@@ -1,18 +1,21 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
+import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 import {
-  Activity, AlertTriangle, Archive, ArrowRightLeft, BarChart3, BookMarked, ChevronDown, ChevronUp, Clock3, Cloud, Code2, Columns2, Command,
-  Copy, Database, Download, Eye, FileCode2, FileKey2, FolderGit2, FolderPlus, GitBranch, GitCompare, History, Key, Layers, LayoutGrid, ListTodo,
-  Lock, PanelBottom, PanelLeft, PenTool, Pin, Play, Plus, Radar, RefreshCw, RotateCcw, Search,
+  Activity, AlertTriangle, Archive, ArrowRightLeft, BarChart3, BookMarked, BookOpen, ChevronDown, ChevronUp, Clock3, Cloud, Code2, Columns2, Command,
+  Copy, Database, Download, ExternalLink, Eye, FileCode2, FileKey2, FolderGit2, FolderPlus, GitBranch, GitCompare, History, Key, Keyboard, Layers, LayoutGrid, List, ListTodo,
+  Lock, PanelBottom, PanelLeft, PanelRight, PenTool, Pin, Play, Plus, Radar, RefreshCw, RotateCcw, Search,
   Shield, Sparkles, Square, Table2, Terminal, Trash2, Upload, Users, Wrench, X,
 } from 'lucide-react';
 import type {
   DbAutomationBatch,
   DbAutomationRunEventData,
   DbBiDashboard,
+  DbCellValue,
   DbConnection,
   DbConnectionDraft,
   DbDataFilter,
+  DbDdlChangeSpec,
+  DbDdlPreview,
   DbDependencyEdge,
   DbFavorite,
   DbJobSummary,
@@ -26,15 +29,19 @@ import type {
   DbSearchHit,
   DbSessionStateEventData,
   DbSessionSummary,
+  DetachedTabPayload,
   Host,
   MenuActionId,
+  SecurityLockStatus,
+  WindowDetachedInitEventData,
 } from '@relaydock/protocol';
-import { bytesLabel, dbJobKindLabels, extractFaultCode, faultText, isActive, percent, taskLabels, timeLabel } from '../../core';
+import { bytesLabel, dbJobKindLabels, extractFaultCode, faultText, isActive, percent, requestKey, taskLabels, timeLabel } from '../../core';
 import { writeClipboardText } from '../../lib/clipboard';
 import { Badge, EmptyState, Modal, Notice, Spinner } from '../../ui';
 import { ConnectionModal } from './connection-modal';
 import { DbDataGrid } from './data-grid';
 import { DbObjectDesigner, DependenciesModal } from './designer';
+import { DbDocGeneratorModal } from './doc-generator-modal';
 import { DbExplorerSidebar } from './explorer';
 import {
   BackupRestoreModal,
@@ -42,6 +49,7 @@ import {
   ImportWizardModal,
   RemoteSqliteSyncModal,
 } from './import-export-wizard';
+import { DbInfoInspector } from './info-inspector';
 import {
   CommandPaletteModal,
   DiscoverDbModal,
@@ -54,8 +62,16 @@ import {
 } from './modals';
 import { DbMongoPane } from './mongo-pane';
 import { DbRedisPane } from './redis-pane';
+import { DbRoutineRunnerModal } from './routine-runner-modal';
+import { SecurityLockOverlay, SecurityLockSettingsModal } from './security-lock-modal';
+import { loadShortcuts, matchesShortcut, type DbShortcutBindings } from './shortcuts';
 import { DbSqlEditor } from './sql-editor';
-import { claimAutomationDesktopNotify, useDbStore } from './store';
+import {
+  claimAutomationDesktopNotify,
+  loadWorkspaceSession,
+  saveWorkspaceSession,
+  useDbStore,
+} from './store';
 import type { DbSyncTransferMode } from './sync-transfer';
 import type {
   DatabaseWorkspaceProps,
@@ -64,6 +80,7 @@ import type {
   DbEsSubTab,
   DbModelerReverseTarget,
   DbOverviewTab,
+  DbOverviewViewMode,
   DbQueryTab,
   DbTab,
   DbWorkspaceSummary,
@@ -79,12 +96,15 @@ import {
   DB_ENV_META,
   DB_MAINTAIN_ACTION_LABELS,
   DB_OBJECT_KIND_LABELS,
+  getConnectionAccentColor,
   getEngineMeta,
   makeNodeKey,
   parseRedisDbFromLabel,
+  sanitizeDefaultFileName,
 } from './utils';
 import './database.css';
 
+const DbConsolePane = lazy(() => import('./console-pane'));
 const DbSyncTransferPane = lazy(() => import('./sync-transfer').then((m) => ({ default: m.DbSyncTransferPane })));
 const DbDataGenPane = lazy(() => import('./data-gen').then((m) => ({ default: m.DbDataGenPane })));
 const DbServerMonitorPane = lazy(() => import('./monitor').then((m) => ({ default: m.DbServerMonitorPane })));
@@ -110,41 +130,727 @@ function isDesignableKind(kind: DbObjectKind): kind is DbDesignerObjectKind {
   );
 }
 
+function renderObjectKindIcon(kind: DbObjectKind, size = 14) {
+  if (kind === 'table') return <Table2 size={size} aria-hidden="true" />;
+  if (kind === 'view') return <Eye size={size} aria-hidden="true" />;
+  if (kind === 'materialized_view' || kind === 'collection') return <Layers size={size} aria-hidden="true" />;
+  if (kind === 'function' || kind === 'procedure') return <Code2 size={size} aria-hidden="true" />;
+  if (kind === 'event') return <Sparkles size={size} aria-hidden="true" />;
+  return <Database size={size} aria-hidden="true" />;
+}
+
+export function buildDetachedTabPayload(tab: DbTab): DetachedTabPayload {
+  const base: DetachedTabPayload = {
+    title: tab.title,
+    tabKind: tab.kind,
+    connectionId: tab.connectionId,
+    ...(tab.database ? { database: tab.database } : {}),
+    ...(tab.schema ? { schema: tab.schema } : {}),
+  };
+  switch (tab.kind) {
+    case 'table':
+      return { ...base, objectName: tab.table, objectKind: tab.objectKind };
+    case 'query':
+      return { ...base, ...(tab.sql ? { sql: tab.sql } : {}) };
+    case 'designer':
+      return { ...base, objectKind: tab.objectKind, ...(tab.objectName ? { objectName: tab.objectName } : {}) };
+    case 'ddl':
+      return { ...base, objectKind: tab.objectKind, objectName: tab.objectName };
+    case 'overview':
+      return { ...base, objectKind: tab.objectKind };
+    case 'redis':
+      return { ...base, redisDb: tab.redisDb };
+    case 'mongo':
+      return { ...base, ...(tab.collection ? { collection: tab.collection } : {}) };
+    case 'modeler':
+      return { ...base, ...(tab.modelId ? { modelId: tab.modelId } : {}) };
+    case 'bi_dashboard':
+      return {
+        ...base,
+        ...(tab.workspaceId ? { workspaceId: tab.workspaceId } : {}),
+        ...(tab.dashboardId ? { dashboardId: tab.dashboardId } : {}),
+      };
+    default:
+      return base;
+  }
+}
+
+export function buildTabFromDetachedPayload(
+  payload: WindowDetachedInitEventData,
+  seq: number,
+  sessionId?: string,
+): DbTab {
+  const id = `detached:${payload.windowId}:${payload.tabKind}:${seq}`;
+  const base = {
+    id,
+    title: payload.title,
+    connectionId: payload.connectionId,
+    ...(payload.database ? { database: payload.database } : {}),
+    ...(payload.schema ? { schema: payload.schema } : {}),
+  };
+
+  switch (payload.tabKind) {
+    case 'table': {
+      const objectKind =
+        payload.objectKind === 'view' || payload.objectKind === 'materialized_view'
+          ? payload.objectKind
+          : 'table';
+      return {
+        ...base,
+        kind: 'table',
+        table: payload.objectName || payload.title,
+        objectKind,
+        ...(sessionId ? { sessionId } : {}),
+      };
+    }
+    case 'query':
+      return {
+        ...base,
+        kind: 'query',
+        sql: payload.sql ?? '',
+        ...(sessionId ? { sessionId } : {}),
+      };
+    case 'console':
+      return {
+        ...base,
+        kind: 'console',
+        ...(sessionId ? { sessionId } : {}),
+      };
+    case 'redis':
+      return {
+        ...base,
+        kind: 'redis',
+        redisDb: typeof payload.redisDb === 'number' ? payload.redisDb : 0,
+        ...(sessionId ? { sessionId } : {}),
+      };
+    case 'mongo':
+      return {
+        ...base,
+        kind: 'mongo',
+        database: payload.database || 'admin',
+        ...(payload.collection ? { collection: payload.collection } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      };
+    case 'designer': {
+      const objectKind: DbDesignerObjectKind =
+        payload.objectKind && isDesignableKind(payload.objectKind) ? payload.objectKind : 'table';
+      return {
+        ...base,
+        kind: 'designer',
+        objectKind,
+        ...(payload.objectName ? { objectName: payload.objectName } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      };
+    }
+    case 'overview':
+      return {
+        ...base,
+        kind: 'overview',
+        objectKind: payload.objectKind ?? 'table',
+      };
+    case 'ddl':
+      return {
+        ...base,
+        kind: 'ddl',
+        objectKind: payload.objectKind ?? 'table',
+        objectName: payload.objectName || payload.title,
+      };
+    case 'transfer':
+    case 'schema_sync':
+    case 'data_sync':
+      return { ...base, kind: payload.tabKind };
+    case 'data_gen':
+      return { ...base, kind: 'data_gen' };
+    case 'monitor':
+      return { ...base, kind: 'monitor' };
+    case 'user_admin':
+      return { ...base, kind: 'user_admin' };
+    case 'global_search':
+      return { ...base, kind: 'global_search' };
+    case 'modeler':
+      return {
+        ...base,
+        kind: 'modeler',
+        ...(payload.modelId ? { modelId: payload.modelId } : {}),
+      };
+    case 'bi_dashboard':
+      return {
+        ...base,
+        kind: 'bi_dashboard',
+        ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
+        ...(payload.dashboardId ? { dashboardId: payload.dashboardId } : {}),
+      };
+    case 'automation':
+      return { ...base, kind: 'automation' };
+    case 'elasticsearch':
+      return { ...base, kind: 'elasticsearch' };
+    case 'workspace_sync':
+      return { ...base, kind: 'workspace_sync' };
+    default:
+      return {
+        ...base,
+        kind: 'query',
+        sql: payload.sql ?? '',
+        ...(sessionId ? { sessionId } : {}),
+      };
+  }
+}
+
+interface BatchOverviewActionState {
+  kind: 'truncate' | 'drop' | 'dump_sql';
+  connection: DbConnection;
+  sessionId?: string;
+  database?: string;
+  schema?: string;
+  objectKind: DbObjectKind;
+  names: string[];
+}
+
+function BatchOverviewActionModal({
+  api,
+  action,
+  onCancel,
+  onCompleted,
+  onJobStarted,
+}: {
+  api: DatabaseWorkspaceProps['api'];
+  action: BatchOverviewActionState;
+  onCancel: () => void;
+  onCompleted: (summary: string) => void;
+  onJobStarted: (jobId: string, job?: DbJobSummary) => void;
+}) {
+  const [confirmed, setConfirmed] = useState(false);
+  const [includeData, setIncludeData] = useState(true);
+  const [outputToken, setOutputToken] = useState('');
+  const [pickedName, setPickedName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const isDump = action.kind === 'dump_sql';
+  const isTruncate = action.kind === 'truncate';
+  const title = isDump
+    ? `批量转储 SQL（${action.names.length} 个对象）`
+    : isTruncate
+      ? `批量清空数据表（${action.names.length} 张表）`
+      : `批量删除${DB_OBJECT_KIND_LABELS[action.objectKind]}（${action.names.length} 项）`;
+
+  async function pickDumpTarget() {
+    setError('');
+    try {
+      const picked = await api.call('dialog.pick', {
+        purpose: 'dbSqlSave',
+        defaultName: sanitizeDefaultFileName(action.database || action.connection.name, '.sql', 'batch-dump'),
+      });
+      if (picked) {
+        setOutputToken(picked.token);
+        setPickedName(picked.name);
+      }
+    } catch (cause) {
+      setError(faultText(cause));
+    }
+  }
+
+  async function executeBatch() {
+    if (busy) return;
+    if (isDump) {
+      if (!outputToken) {
+        setError('请先选择本机 .sql 保存路径。');
+        return;
+      }
+      setBusy(true);
+      setError('');
+      try {
+        const res = await api.call('db.job.start', {
+          kind: 'dump_sql',
+          requestKey: requestKey(),
+          sourceConnectionId: action.connection.id,
+          ...(action.database ? { databaseName: action.database } : {}),
+          ...(action.schema ? { schemaName: action.schema } : {}),
+          objects: action.names,
+          executionLocation: 'local',
+          outputToken,
+          options: { includeData },
+          confirmed: true,
+        });
+        onJobStarted(res.jobId, res.job);
+      } catch (cause) {
+        setError(faultText(cause));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    if (!confirmed) return;
+    setBusy(true);
+    setError('');
+    let succeeded = 0;
+    const failures: string[] = [];
+    for (const name of action.names) {
+      try {
+        if (isTruncate) {
+          await api.call('db.meta.truncateTable', {
+            connectionId: action.connection.id,
+            ...(action.sessionId ? { sessionId: action.sessionId } : {}),
+            ...(action.database ? { database: action.database } : {}),
+            ...(action.schema ? { schema: action.schema } : {}),
+            name,
+            confirmed: true,
+          });
+        } else {
+          await api.call('db.meta.dropObject', {
+            connectionId: action.connection.id,
+            ...(action.sessionId ? { sessionId: action.sessionId } : {}),
+            ...(action.database ? { database: action.database } : {}),
+            ...(action.schema ? { schema: action.schema } : {}),
+            kind: action.objectKind,
+            name,
+            confirmed: true,
+          });
+        }
+        succeeded++;
+      } catch (cause) {
+        failures.push(`${name}: ${faultText(cause)}`);
+      }
+    }
+    setBusy(false);
+    if (failures.length > 0 && succeeded === 0) {
+      setError(failures.join('；'));
+      return;
+    }
+    const verb = isTruncate ? '清空' : '删除';
+    const summary = failures.length > 0
+      ? `批量${verb}部分完成：成功 ${succeeded} 项，失败 ${failures.length} 项（${failures.join('；')}）`
+      : `已批量${verb} ${succeeded} 个对象。`;
+    onCompleted(summary);
+  }
+
+  return (
+    <Modal
+      title={title}
+      description={
+        isDump
+          ? '将选中的对象批量流式转储到本机 SQL 脚本文件。'
+          : '高危批量操作不可逆，请仔细核对对象清单后再执行。'
+      }
+      onDismiss={onCancel}
+      busy={busy}
+    >
+      <div className="rd-dialog-body">
+        <Notice tone={isDump ? 'info' : 'warn'}>
+          {isDump
+            ? `连接：${action.connection.name}${action.database ? ` / ${action.database}` : ''} · 共选中 ${action.names.length} 个对象。`
+            : isTruncate
+              ? `即将对以下 ${action.names.length} 张表执行 TRUNCATE 清空操作，所有行数据将被永久清除！`
+              : `即将对以下 ${action.names.length} 个对象执行 DROP 删除操作，结构与数据均无法直接撤销！`}
+        </Notice>
+        <div className="db-batch-object-chips" aria-label="批量目标对象列表">
+          {action.names.map((name) => (
+            <code key={name} className="db-p3-stat-pill">{name}</code>
+          ))}
+        </div>
+        {isDump ? (
+          <>
+            <div className="key-picker">
+              <button type="button" className="rd-button primary" disabled={busy} onClick={() => void pickDumpTarget()}>
+                <Download size={14} aria-hidden="true" />选择 SQL 保存路径
+              </button>
+              <span>{pickedName || '尚未选择导出路径'}</span>
+            </div>
+            <label className="rd-check">
+              <input
+                type="checkbox"
+                checked={includeData}
+                disabled={busy}
+                onChange={(e) => setIncludeData(e.currentTarget.checked)}
+              />
+              同时转储表数据（INSERT 语句）
+            </label>
+          </>
+        ) : (
+          <label className="rd-check">
+            <input
+              type="checkbox"
+              aria-label="确认执行批量高危操作"
+              checked={confirmed}
+              disabled={busy}
+              onChange={(e) => setConfirmed(e.currentTarget.checked)}
+            />
+            我已核对以上 {action.names.length} 个对象名称，确认执行批量{isTruncate ? '清空' : '删除'}操作
+          </label>
+        )}
+        {error && <Notice tone="error">{error}</Notice>}
+      </div>
+      <footer className="rd-dialog-footer">
+        <button type="button" className="rd-button" data-focus-initial disabled={busy} onClick={onCancel}>取消</button>
+        <button
+          type="button"
+          className={`rd-button ${isDump ? 'primary' : 'danger'}`}
+          disabled={busy || (isDump ? !outputToken : !confirmed)}
+          onClick={() => void executeBatch()}
+        >
+          {busy && <Spinner />}
+          {isDump ? '开始批量转储 SQL' : isTruncate ? '确认批量清空' : '确认批量删除'}
+        </button>
+      </footer>
+    </Modal>
+  );
+}
+
+interface OracleObjectModalState {
+  connection: DbConnection;
+  sessionId?: string;
+  database?: string;
+  schema?: string;
+  kind: 'package' | 'synonym' | 'tablespace';
+}
+
+function OracleEnterpriseObjectModal({
+  api,
+  state,
+  onCancel,
+  onApplied,
+}: {
+  api: DatabaseWorkspaceProps['api'];
+  state: OracleObjectModalState;
+  onCancel: () => void;
+  onApplied: (summary: string) => void;
+}) {
+  const [objectName, setObjectName] = useState('');
+  const [orReplace, setOrReplace] = useState(true);
+  const [packageSpec, setPackageSpec] = useState('PROCEDURE ping;');
+  const [packageBody, setPackageBody] = useState('PROCEDURE ping IS BEGIN NULL; END;');
+  const [synonymTarget, setSynonymTarget] = useState('');
+  const [isPublic, setIsPublic] = useState(false);
+  const [definition, setDefinition] = useState("DATAFILE 'ts_data01.dbf' SIZE 50M AUTOEXTEND ON");
+  const [preview, setPreview] = useState<DbDdlPreview>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const kindLabel = DB_OBJECT_KIND_LABELS[state.kind];
+
+  function buildSpec(): DbDdlChangeSpec {
+    if (state.kind === 'package') {
+      return {
+        action: 'create_package',
+        ...(state.database ? { database: state.database } : {}),
+        ...(state.schema ? { schema: state.schema } : {}),
+        objectKind: 'package',
+        objectName: objectName.trim(),
+        orReplace,
+        packageSpec: packageSpec.trim(),
+        ...(packageBody.trim() ? { packageBody: packageBody.trim() } : {}),
+      };
+    }
+    if (state.kind === 'synonym') {
+      return {
+        action: 'create_synonym',
+        ...(state.database ? { database: state.database } : {}),
+        ...(state.schema ? { schema: state.schema } : {}),
+        objectKind: 'synonym',
+        objectName: objectName.trim(),
+        orReplace,
+        synonymTarget: synonymTarget.trim(),
+        isPublic,
+      };
+    }
+    return {
+      action: 'create_tablespace',
+      ...(state.database ? { database: state.database } : {}),
+      objectKind: 'tablespace',
+      objectName: objectName.trim(),
+      definition: definition.trim(),
+    };
+  }
+
+  async function handlePreview() {
+    if (!objectName.trim()) {
+      setError(`请填写${kindLabel}名称。`);
+      return;
+    }
+    if (state.kind === 'synonym' && !synonymTarget.trim()) {
+      setError('请填写同义词目标对象名称（synonymTarget）。');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api.call('db.meta.previewDDL', {
+        connectionId: state.connection.id,
+        ...(state.sessionId ? { sessionId: state.sessionId } : {}),
+        spec: buildSpec(),
+      });
+      setPreview(res);
+    } catch (cause) {
+      setError(faultText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleApply() {
+    if (!objectName.trim() || busy) return;
+    if (state.kind === 'synonym' && !synonymTarget.trim()) {
+      setError('请填写同义词目标对象名称（synonymTarget）。');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const spec = buildSpec();
+      const ddlPreview = preview ?? await api.call('db.meta.previewDDL', {
+        connectionId: state.connection.id,
+        ...(state.sessionId ? { sessionId: state.sessionId } : {}),
+        spec,
+      });
+      setPreview(ddlPreview);
+      const res = await api.call('db.meta.applyDDL', {
+        connectionId: state.connection.id,
+        ...(state.sessionId ? { sessionId: state.sessionId } : {}),
+        spec,
+        confirmed: true,
+        expectedSql: ddlPreview.sql,
+      });
+      onApplied(`已创建${kindLabel} ${objectName.trim()}（执行 ${res.statementsExecuted} 条语句，${res.elapsedMs} ms）。`);
+    } catch (cause) {
+      setError(faultText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      title={`新建 Oracle ${kindLabel}`}
+      description={`连接：${state.connection.name}${state.schema ? ` / ${state.schema}` : ''}`}
+      onDismiss={onCancel}
+      busy={busy}
+    >
+      <div className="rd-dialog-body">
+        <div className="rd-form">
+          <label>
+            {kindLabel}名称
+            <input
+              data-focus-initial
+              aria-label={`${kindLabel}名称`}
+              required
+              value={objectName}
+              placeholder={state.kind === 'package' ? 'PKG_FINANCE' : state.kind === 'synonym' ? 'SYN_ORDERS' : 'TS_APP_DATA'}
+              onChange={(e) => { setObjectName(e.currentTarget.value); setPreview(undefined); }}
+            />
+          </label>
+
+          {state.kind === 'package' && (
+            <>
+              <label className="rd-check">
+                <input type="checkbox" checked={orReplace} onChange={(e) => { setOrReplace(e.currentTarget.checked); setPreview(undefined); }} />
+                使用 CREATE OR REPLACE
+              </label>
+              <label>
+                包头声明 (Package Specification)
+                <textarea rows={4} className="db-cell-textarea" value={packageSpec} onChange={(e) => { setPackageSpec(e.currentTarget.value); setPreview(undefined); }} />
+              </label>
+              <label>
+                包体实现 (Package Body，可选)
+                <textarea rows={5} className="db-cell-textarea" value={packageBody} onChange={(e) => { setPackageBody(e.currentTarget.value); setPreview(undefined); }} />
+              </label>
+            </>
+          )}
+
+          {state.kind === 'synonym' && (
+            <>
+              <label>
+                目标对象 (FOR target)
+                <input
+                  aria-label="同义词目标对象"
+                  required
+                  value={synonymTarget}
+                  placeholder="HR.EMPLOYEES"
+                  onChange={(e) => { setSynonymTarget(e.currentTarget.value); setPreview(undefined); }}
+                />
+              </label>
+              <div className="db-toolbar-group">
+                <label className="rd-check">
+                  <input type="checkbox" checked={orReplace} onChange={(e) => { setOrReplace(e.currentTarget.checked); setPreview(undefined); }} />
+                  OR REPLACE
+                </label>
+                <label className="rd-check">
+                  <input type="checkbox" checked={isPublic} onChange={(e) => { setIsPublic(e.currentTarget.checked); setPreview(undefined); }} />
+                  PUBLIC 同义词
+                </label>
+              </div>
+            </>
+          )}
+
+          {state.kind === 'tablespace' && (
+            <label>
+              数据文件与存储选项定义
+              <textarea
+                aria-label="表空间定义"
+                rows={4}
+                className="db-cell-textarea"
+                value={definition}
+                onChange={(e) => { setDefinition(e.currentTarget.value); setPreview(undefined); }}
+              />
+            </label>
+          )}
+        </div>
+
+        {preview && (
+          <div>
+            <strong>DDL 预览</strong>
+            <pre className="db-ddl-pre">{preview.sql}</pre>
+          </div>
+        )}
+        {error && <Notice tone="error">{error}</Notice>}
+      </div>
+      <footer className="rd-dialog-footer">
+        <button type="button" className="rd-button" disabled={busy} onClick={onCancel}>取消</button>
+        <button type="button" className="rd-button" disabled={busy || !objectName.trim()} onClick={() => void handlePreview()}>
+          预览 DDL
+        </button>
+        <button type="button" className="rd-button primary" disabled={busy || !objectName.trim()} onClick={() => void handleApply()}>
+          {busy && <Spinner />}创建{kindLabel}
+        </button>
+      </footer>
+    </Modal>
+  );
+}
+
 function OverviewTabView({
   connection,
   tab,
   objects,
   loading,
+  viewMode,
+  selectedObjectName,
+  onViewModeChange,
+  onSelectObject,
   onRefresh,
   onOpenTable,
   onOpenMongo,
   onOpenDesigner,
   onOpenDependencies,
+  onRunRoutine,
+  onRefreshMaterializedView,
+  onCreateOracleObject,
+  onCreateMongoCollection,
   onObjectAction,
+  onBatchExport,
+  onBatchDumpSql,
+  onBatchTruncate,
+  onBatchDrop,
+  onOpenDocGenerator,
   onNewQuery,
 }: {
   connection: DbConnection;
   tab: DbOverviewTab;
   objects: DbObjectSummary[];
   loading: boolean;
+  viewMode: DbOverviewViewMode;
+  selectedObjectName?: string;
+  onViewModeChange: (mode: DbOverviewViewMode) => void;
+  onSelectObject: (obj: DbObjectSummary) => void;
   onRefresh: () => void;
   onOpenTable: (name: string, kind: 'table' | 'view' | 'materialized_view') => void;
   onOpenMongo: (collection: string) => void;
   onOpenDesigner: (kind: DbDesignerObjectKind, name?: string, isNew?: boolean) => void;
   onOpenDependencies: (name: string) => void;
+  onRunRoutine?: (kind: 'function' | 'procedure', name: string) => void;
+  onRefreshMaterializedView?: (name: string) => void;
+  onCreateOracleObject?: (kind: 'package' | 'synonym' | 'tablespace') => void;
+  onCreateMongoCollection?: () => void;
   onObjectAction: (kind: 'ddl' | 'rename' | 'truncate' | 'drop', name: string) => void;
+  onBatchExport: (names: string[]) => void;
+  onBatchDumpSql: (names: string[]) => void;
+  onBatchTruncate: (names: string[]) => void;
+  onBatchDrop: (names: string[]) => void;
+  onOpenDocGenerator?: (tables?: string[]) => void;
   onNewQuery: (sql?: string) => void;
 }) {
   const [filter, setFilter] = useState('');
+  const [checkedSet, setCheckedSet] = useState<Set<string>>(() => new Set());
+
   const filtered = useMemo(() => {
     const needle = filter.trim().toLowerCase();
     if (!needle) return objects;
     return objects.filter((o) => `${o.name} ${o.comment ?? ''} ${o.engine ?? ''}`.toLowerCase().includes(needle));
   }, [filter, objects]);
 
+  // Prune selections when object list or tab changes
+  useEffect(() => {
+    setCheckedSet((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(objects.map((o) => o.name));
+      const next = new Set<string>();
+      for (const name of prev) {
+        if (valid.has(name)) next.add(name);
+      }
+      return next.size === prev.size ? prev : next;
+    });
+  }, [objects, tab.id]);
+
+  const checkedList = useMemo(
+    () => filtered.filter((o) => checkedSet.has(o.name)).map((o) => o.name),
+    [checkedSet, filtered],
+  );
+  const allFilteredChecked = filtered.length > 0 && checkedList.length === filtered.length;
+
+  const { totalRows, totalBytes } = useMemo(() => {
+    let rows = 0;
+    let bytes = 0;
+    for (const obj of filtered) {
+      if (typeof obj.rowCountEstimate === 'number' && Number.isFinite(obj.rowCountEstimate)) {
+        rows += obj.rowCountEstimate;
+      }
+      if (typeof obj.dataBytes === 'number' && Number.isFinite(obj.dataBytes)) {
+        bytes += obj.dataBytes;
+      }
+      if (typeof obj.indexBytes === 'number' && Number.isFinite(obj.indexBytes)) {
+        bytes += obj.indexBytes;
+      }
+    }
+    return { totalRows: rows, totalBytes: bytes };
+  }, [filtered]);
+
   const canBrowseData = tab.objectKind === 'table' || tab.objectKind === 'view' || tab.objectKind === 'materialized_view';
   const isMongoColl = connection.engine === 'mongodb' && tab.objectKind === 'collection';
   const designable = connection.engine !== 'mongodb' && isDesignableKind(tab.objectKind);
+  const isRelational = getEngineMeta(connection.engine).isRelational;
+
+  function toggleChecked(name: string) {
+    setCheckedSet((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  }
+
+  function toggleSelectAll() {
+    if (allFilteredChecked) {
+      setCheckedSet(new Set());
+    } else {
+      setCheckedSet(new Set(filtered.map((o) => o.name)));
+    }
+  }
+
+  function invertSelection() {
+    setCheckedSet((prev) => {
+      const next = new Set<string>();
+      for (const obj of filtered) {
+        if (!prev.has(obj.name)) next.add(obj.name);
+      }
+      return next;
+    });
+  }
+
+  function handleDoubleClickObject(obj: DbObjectSummary) {
+    if (isMongoColl) onOpenMongo(obj.name);
+    else if (canBrowseData) onOpenTable(obj.name, tab.objectKind as 'table' | 'view' | 'materialized_view');
+    else if (designable) onOpenDesigner(tab.objectKind as DbDesignerObjectKind, obj.name, false);
+    else onObjectAction('ddl', obj.name);
+  }
 
   return (
     <div className="db-overview-pane">
@@ -154,6 +860,25 @@ function OverviewTabView({
           <Badge tone="neutral">{filtered.length} 项</Badge>
         </div>
         <div className="db-toolbar-group">
+          <div className="db-overview-view-switch" role="group" aria-label="概览视图模式">
+            {([
+              ['icons', '大图标', LayoutGrid],
+              ['list', '列表', List],
+              ['details', '详细信息', Table2],
+            ] as const).map(([mode, label, Icon]) => (
+              <button
+                key={mode}
+                type="button"
+                className={`db-seg-btn${viewMode === mode ? ' is-active' : ''}`}
+                aria-pressed={viewMode === mode}
+                title={`${label}视图`}
+                onClick={() => onViewModeChange(mode)}
+              >
+                <Icon size={12} aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
           <label className="rd-search db-inline-search">
             <Search size={13} aria-hidden="true" />
             <input aria-label="筛选对象名称" placeholder="筛选对象…" value={filter} onChange={(e) => setFilter(e.currentTarget.value)} />
@@ -166,6 +891,21 @@ function OverviewTabView({
               <PenTool size={13} aria-hidden="true" />新建{DB_OBJECT_KIND_LABELS[tab.objectKind]}
             </button>
           )}
+          {(tab.objectKind === 'package' || tab.objectKind === 'synonym' || tab.objectKind === 'tablespace') && onCreateOracleObject && (
+            <button type="button" className="db-tb-btn" disabled={connection.readOnly} onClick={() => onCreateOracleObject(tab.objectKind as 'package' | 'synonym' | 'tablespace')}>
+              <Plus size={13} aria-hidden="true" />新建{DB_OBJECT_KIND_LABELS[tab.objectKind]}
+            </button>
+          )}
+          {isMongoColl && onCreateMongoCollection && (
+            <button type="button" className="db-tb-btn is-primary" disabled={connection.readOnly} onClick={() => onCreateMongoCollection()}>
+              <Plus size={13} aria-hidden="true" />新建集合
+            </button>
+          )}
+          {isRelational && connection.engine !== 'dm' && onOpenDocGenerator && (
+            <button type="button" className="db-tb-btn" onClick={() => onOpenDocGenerator()}>
+              <BookOpen size={13} aria-hidden="true" />生成文档
+            </button>
+          )}
           {connection.engine !== 'mongodb' && (
             <button type="button" className="db-tb-btn is-primary" onClick={() => onNewQuery()}>
               <FileCode2 size={13} aria-hidden="true" />新建查询
@@ -173,6 +913,49 @@ function OverviewTabView({
           )}
         </div>
       </div>
+
+      {/* Multi-select Batch Action Bar */}
+      {checkedList.length > 0 && (
+        <div className="db-overview-batch-bar" role="region" aria-label="对象批量操作栏">
+          <div className="db-toolbar-group">
+            <Badge tone="info">已选 {checkedList.length} 项</Badge>
+            <button type="button" className="db-tb-btn" onClick={toggleSelectAll}>
+              {allFilteredChecked ? '取消全选' : '全选当前'}
+            </button>
+            <button type="button" className="db-tb-btn" onClick={invertSelection}>
+              反选
+            </button>
+            <button type="button" className="db-tb-btn" onClick={() => setCheckedSet(new Set())}>
+              清空选择
+            </button>
+          </div>
+          <div className="db-toolbar-group">
+            {isRelational && (tab.objectKind === 'table' || tab.objectKind === 'view') && (
+              <button type="button" className="db-tb-btn" onClick={() => onBatchExport(checkedList)}>
+                <Download size={12} aria-hidden="true" />批量导出
+              </button>
+            )}
+            {isRelational && connection.engine !== 'dm' && tab.objectKind === 'table' && onOpenDocGenerator && (
+              <button type="button" className="db-tb-btn" onClick={() => onOpenDocGenerator(checkedList)}>
+                <BookOpen size={12} aria-hidden="true" />生成所选表文档
+              </button>
+            )}
+            {isRelational && (
+              <button type="button" className="db-tb-btn" onClick={() => onBatchDumpSql(checkedList)}>
+                <FileCode2 size={12} aria-hidden="true" />批量转储 SQL
+              </button>
+            )}
+            {tab.objectKind === 'table' && (
+              <button type="button" className="db-tb-btn is-danger" disabled={connection.readOnly} onClick={() => onBatchTruncate(checkedList)}>
+                <Trash2 size={12} aria-hidden="true" />批量清空表
+              </button>
+            )}
+            <button type="button" className="db-tb-btn is-danger" disabled={connection.readOnly} onClick={() => onBatchDrop(checkedList)}>
+              <Trash2 size={12} aria-hidden="true" />批量删除对象
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="db-grid-scroll">
         {loading && objects.length === 0 ? (
@@ -183,74 +966,178 @@ function OverviewTabView({
               可点击刷新或通过设计器 / SQL 编辑器创建新对象。
             </EmptyState>
           </div>
+        ) : viewMode === 'icons' ? (
+          <div className="db-overview-icons-grid" role="list" aria-label="对象大图标视图">
+            {filtered.map((obj) => {
+              const checked = checkedSet.has(obj.name);
+              const selected = selectedObjectName === obj.name;
+              return (
+                <div
+                  key={obj.name}
+                  role="listitem"
+                  className={`db-overview-icon-card${selected ? ' is-selected' : ''}${checked ? ' is-checked' : ''}`}
+                  title={obj.comment || obj.name}
+                  onClick={() => onSelectObject(obj)}
+                  onDoubleClick={() => handleDoubleClickObject(obj)}
+                >
+                  <label className="db-overview-card-check" onClick={(e) => e.stopPropagation()}>
+                    <input
+                      type="checkbox"
+                      aria-label={`选择对象 ${obj.name}`}
+                      checked={checked}
+                      onChange={() => toggleChecked(obj.name)}
+                    />
+                  </label>
+                  <div className="db-overview-card-icon">{renderObjectKindIcon(obj.kind, 24)}</div>
+                  <strong className="db-overview-card-name">{obj.name}</strong>
+                  <small className="db-overview-card-meta">
+                    {obj.rowCountEstimate !== undefined ? `${obj.rowCountEstimate.toLocaleString('zh-CN')} 行` : DB_OBJECT_KIND_LABELS[obj.kind]}
+                    {obj.dataBytes !== undefined ? ` · ${bytesLabel(obj.dataBytes)}` : ''}
+                  </small>
+                </div>
+              );
+            })}
+          </div>
+        ) : viewMode === 'list' ? (
+          <div className="db-overview-list-grid" role="list" aria-label="对象列表视图">
+            {filtered.map((obj) => {
+              const checked = checkedSet.has(obj.name);
+              const selected = selectedObjectName === obj.name;
+              return (
+                <div
+                  key={obj.name}
+                  role="listitem"
+                  className={`db-overview-list-item${selected ? ' is-selected' : ''}${checked ? ' is-checked' : ''}`}
+                  title={obj.comment || obj.name}
+                  onClick={() => onSelectObject(obj)}
+                  onDoubleClick={() => handleDoubleClickObject(obj)}
+                >
+                  <input
+                    type="checkbox"
+                    aria-label={`选择对象 ${obj.name}`}
+                    checked={checked}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => toggleChecked(obj.name)}
+                  />
+                  {renderObjectKindIcon(obj.kind, 14)}
+                  <span className="db-overview-list-name">{obj.name}</span>
+                  {obj.rowCountEstimate !== undefined && (
+                    <small className="db-tree-count">{obj.rowCountEstimate.toLocaleString('zh-CN')}</small>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         ) : (
-          <table className="db-data-table db-overview-table">
+          <table className="db-data-table db-overview-table" aria-label="对象详细信息视图">
             <thead>
               <tr>
+                <th className="db-overview-check-col">
+                  <input
+                    type="checkbox"
+                    aria-label="全选对象"
+                    checked={allFilteredChecked}
+                    onChange={toggleSelectAll}
+                  />
+                </th>
                 <th>名称</th>
-                <th>存储引擎</th>
-                <th>估算行数</th>
-                <th>数据体积</th>
-                <th>字符集 / 排序规则</th>
-                <th>备注</th>
+                <th>类型</th>
+                <th>行数</th>
+                <th>数据大小</th>
+                <th>引擎</th>
+                <th>创建时间</th>
+                <th>修改时间</th>
+                <th>注释</th>
                 <th>操作</th>
               </tr>
             </thead>
             <tbody>
-              {filtered.map((obj) => (
-                <tr
-                  key={obj.name}
-                  onDoubleClick={() => {
-                    if (isMongoColl) onOpenMongo(obj.name);
-                    else if (canBrowseData) onOpenTable(obj.name, tab.objectKind as 'table' | 'view' | 'materialized_view');
-                    else if (designable) onOpenDesigner(tab.objectKind as DbDesignerObjectKind, obj.name, false);
-                    else onObjectAction('ddl', obj.name);
-                  }}
-                >
-                  <td><strong>{obj.name}</strong></td>
-                  <td>{obj.engine ?? '—'}</td>
-                  <td>{obj.rowCountEstimate !== undefined ? obj.rowCountEstimate.toLocaleString('zh-CN') : '—'}</td>
-                  <td>{obj.dataBytes !== undefined ? bytesLabel(obj.dataBytes) : '—'}</td>
-                  <td>{obj.collation ?? '—'}</td>
-                  <td>{obj.comment ?? '—'}</td>
-                  <td>
-                    <div className="db-toolbar-group">
-                      {isMongoColl && (
-                        <button type="button" className="db-tb-btn is-primary" onClick={() => onOpenMongo(obj.name)}>
-                          打开文档
-                        </button>
-                      )}
-                      {canBrowseData && (
-                        <button type="button" className="db-tb-btn is-primary" onClick={() => onOpenTable(obj.name, tab.objectKind as 'table' | 'view' | 'materialized_view')}>
-                          打开数据
-                        </button>
-                      )}
-                      {designable && (
-                        <button type="button" className="db-tb-btn" onClick={() => onOpenDesigner(tab.objectKind as DbDesignerObjectKind, obj.name, false)}>
-                          设计
-                        </button>
-                      )}
-                      {!isMongoColl && (
-                        <>
-                          <button type="button" className="db-tb-btn" onClick={() => onObjectAction('ddl', obj.name)}>DDL</button>
-                          <button type="button" className="db-tb-btn" onClick={() => onOpenDependencies(obj.name)}>
-                            <GitBranch size={12} aria-hidden="true" />依赖
+              {filtered.map((obj) => {
+                const checked = checkedSet.has(obj.name);
+                const selected = selectedObjectName === obj.name;
+                return (
+                  <tr
+                    key={obj.name}
+                    className={selected || checked ? 'is-selected' : undefined}
+                    onClick={() => onSelectObject(obj)}
+                    onDoubleClick={() => handleDoubleClickObject(obj)}
+                  >
+                    <td className="db-overview-check-col" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        aria-label={`选择对象 ${obj.name}`}
+                        checked={checked}
+                        onChange={() => toggleChecked(obj.name)}
+                      />
+                    </td>
+                    <td><strong>{obj.name}</strong></td>
+                    <td>{DB_OBJECT_KIND_LABELS[obj.kind]}</td>
+                    <td>{obj.rowCountEstimate !== undefined ? obj.rowCountEstimate.toLocaleString('zh-CN') : '—'}</td>
+                    <td>{obj.dataBytes !== undefined ? bytesLabel(obj.dataBytes) : '—'}</td>
+                    <td>{obj.engine ?? '—'}</td>
+                    <td>{obj.createdAt ? timeLabel(obj.createdAt) : '—'}</td>
+                    <td>{obj.updatedAt ? timeLabel(obj.updatedAt) : '—'}</td>
+                    <td>{obj.comment ?? '—'}</td>
+                    <td onClick={(e) => e.stopPropagation()}>
+                      <div className="db-toolbar-group">
+                        {isMongoColl && (
+                          <button type="button" className="db-tb-btn is-primary" onClick={() => onOpenMongo(obj.name)}>
+                            打开文档
                           </button>
-                        </>
-                      )}
-                      <button type="button" className="db-tb-btn" onClick={() => onObjectAction('rename', obj.name)}>重命名</button>
-                      {tab.objectKind === 'table' && (
-                        <button type="button" className="db-tb-btn is-danger" onClick={() => onObjectAction('truncate', obj.name)}>清空</button>
-                      )}
-                      <button type="button" className="db-tb-btn is-danger" onClick={() => onObjectAction('drop', obj.name)}>删除</button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                        )}
+                        {canBrowseData && (
+                          <button type="button" className="db-tb-btn is-primary" onClick={() => onOpenTable(obj.name, tab.objectKind as 'table' | 'view' | 'materialized_view')}>
+                            打开数据
+                          </button>
+                        )}
+                        {(tab.objectKind === 'function' || tab.objectKind === 'procedure') && onRunRoutine && (
+                          <button type="button" className="db-tb-btn is-primary" onClick={() => onRunRoutine(tab.objectKind as 'function' | 'procedure', obj.name)}>
+                            <Play size={12} aria-hidden="true" />运行
+                          </button>
+                        )}
+                        {tab.objectKind === 'materialized_view' && onRefreshMaterializedView && (
+                          <button type="button" className="db-tb-btn" title="刷新物化视图数据" onClick={() => onRefreshMaterializedView(obj.name)}>
+                            <RefreshCw size={12} aria-hidden="true" />刷新
+                          </button>
+                        )}
+                        {designable && (
+                          <button type="button" className="db-tb-btn" onClick={() => onOpenDesigner(tab.objectKind as DbDesignerObjectKind, obj.name, false)}>
+                            设计
+                          </button>
+                        )}
+                        {!isMongoColl && (
+                          <>
+                            <button type="button" className="db-tb-btn" onClick={() => onObjectAction('ddl', obj.name)}>DDL</button>
+                            <button type="button" className="db-tb-btn" onClick={() => onOpenDependencies(obj.name)}>
+                              <GitBranch size={12} aria-hidden="true" />依赖
+                            </button>
+                          </>
+                        )}
+                        <button type="button" className="db-tb-btn" onClick={() => onObjectAction('rename', obj.name)}>重命名</button>
+                        {tab.objectKind === 'table' && (
+                          <button type="button" className="db-tb-btn is-danger" onClick={() => onObjectAction('truncate', obj.name)}>清空</button>
+                        )}
+                        <button type="button" className="db-tb-btn is-danger" onClick={() => onObjectAction('drop', obj.name)}>删除</button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
       </div>
+
+      {/* Bottom Summary Status Bar */}
+      <footer className="db-overview-statusbar" aria-label="对象概览摘要状态栏">
+        <span>
+          对象总数：<strong>{filtered.length}</strong>
+          {filtered.length !== objects.length && ` / ${objects.length}`}
+        </span>
+        <span>已选：<strong>{checkedList.length}</strong> 项</span>
+        <span>总行数：<strong>{totalRows.toLocaleString('zh-CN')}</strong></span>
+        <span>总空间占用：<strong>{bytesLabel(totalBytes)}</strong></span>
+      </footer>
     </div>
   );
 }
@@ -261,6 +1148,10 @@ export function DatabaseWorkspace({
   visible,
   dbJobs,
   request,
+  lockStatus: externalLockStatus,
+  lockRevision,
+  onLockStatusChange,
+  onTriggerLock,
   onOpenHostTerminal,
   onOpenHostFiles,
   onFocusHostOverview,
@@ -321,21 +1212,64 @@ export function DatabaseWorkspace({
     connection: DbConnection;
     action?: 'pull' | 'push';
   }>();
+  const [batchModal, setBatchModal] = useState<BatchOverviewActionState>();
+  const [routineRunnerModal, setRoutineRunnerModal] = useState<{
+    connection: DbConnection;
+    database?: string;
+    schema?: string;
+    kind: 'function' | 'procedure';
+    name: string;
+  }>();
+  const [oracleObjectModal, setOracleObjectModal] = useState<OracleObjectModalState>();
+  const [docGenModal, setDocGenModal] = useState<{
+    connectionId?: string;
+    database?: string;
+    schema?: string;
+    tables?: string[];
+  }>();
+  const [mongoCreateCollReq, setMongoCreateCollReq] = useState<{
+    connectionId: string;
+    database: string;
+    nonce: number;
+  }>();
   const [deleteConnTarget, setDeleteConnTarget] = useState<DbConnection>();
   const [deleteConnBusy, setDeleteConnBusy] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [shortcutBindings, setShortcutBindings] = useState<DbShortcutBindings>(() => loadShortcuts());
+  const [internalLockStatus, setInternalLockStatus] = useState<SecurityLockStatus>({
+    configured: false,
+    locked: false,
+    idleTimeoutMin: 0,
+    failedAttempts: 0,
+  });
+  const isExternallyLockManaged = externalLockStatus !== undefined;
+  const lockStatus = externalLockStatus ?? internalLockStatus;
+  const updateLockStatus = useCallback((next: SecurityLockStatus) => {
+    setInternalLockStatus(next);
+    onLockStatusChange?.(next);
+  }, [onLockStatusChange]);
+  const [lockSettingsOpen, setLockSettingsOpen] = useState(false);
+  const [detachedWindowInfo, setDetachedWindowInfo] = useState<WindowDetachedInitEventData>();
   const [historySearch, setHistorySearch] = useState('');
   const [tabContextMenu, setTabContextMenu] = useState<{ x: number; y: number; tabId: string }>();
   const [globalError, setGlobalError] = useState('');
 
   const lastRequestNonce = useRef(0);
+  const lastLockRevision = useRef(lockRevision ?? 0);
   const queryCounter = useRef(1);
+  const consoleCounter = useRef(1);
   const designerCounter = useRef(1);
   const phase3TabCounter = useRef(1);
+  const detachedTabCounter = useRef(1);
   const phase4Nonce = useRef(1);
   const jumpNonce = useRef(1);
+  const hydratedSessionRef = useRef(false);
+  const isDetachedWindowRef = useRef(request?.kind === 'open_detached');
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const lockInFlightRef = useRef(false);
   const sidebarDragRef = useRef<{ startX: number; startW: number } | null>(null);
+  const rightInspectorDragRef = useRef<{ startX: number; startW: number } | null>(null);
   const dockDragRef = useRef<{ startY: number; startH: number } | null>(null);
 
   const loadWorkspaceBootstrap = useCallback(async () => {
@@ -358,8 +1292,9 @@ export function DatabaseWorkspace({
         api.call('db.automation.batch.list', {}).catch(() => ({ batches: [] as DbAutomationBatch[] })),
       ]);
       const st = useDbStore.getState();
+      const loadedConnections = connections ?? [];
       st.setGroups(groups ?? []);
-      st.setConnections(connections ?? []);
+      st.setConnections(loadedConnections);
       st.setSessions(sessions ?? []);
       st.setFavorites(favorites ?? []);
       st.setSavedQueries(savedQueries ?? []);
@@ -370,7 +1305,17 @@ export function DatabaseWorkspace({
       st.setModels(modelsRes?.models ?? []);
       st.setBiDashboards(biDashRes?.dashboards ?? []);
       st.setAutomationBatches(autoBatchRes?.batches ?? []);
-      onConnectionsChange?.(connections ?? []);
+      if (!hydratedSessionRef.current) {
+        hydratedSessionRef.current = true;
+        if (!isDetachedWindowRef.current) {
+          const validIds = new Set(loadedConnections.map((c) => c.id));
+          const persisted = loadWorkspaceSession(validIds);
+          if (persisted) {
+            useDbStore.getState().hydrateWorkspaceSession(persisted);
+          }
+        }
+      }
+      onConnectionsChange?.(loadedConnections);
     } catch (cause) {
       setGlobalError(faultText(cause));
     }
@@ -385,6 +1330,126 @@ export function DatabaseWorkspace({
   useEffect(() => {
     void loadWorkspaceBootstrap();
   }, [loadWorkspaceBootstrap]);
+
+  // Reload workspace data when App.tsx finishes unlocking the master password lock
+  useEffect(() => {
+    if (lockRevision === undefined || lockRevision === lastLockRevision.current) return;
+    lastLockRevision.current = lockRevision;
+    if (!lockStatus.locked) {
+      lastActivityAtRef.current = Date.now();
+      void loadWorkspaceBootstrap();
+    }
+  }, [loadWorkspaceBootstrap, lockRevision, lockStatus.locked]);
+
+  // Query initial application master password lock status on mount (standalone mode only; App.tsx probes when mounted in shell)
+  useEffect(() => {
+    if (isExternallyLockManaged) return;
+    let live = true;
+    void api.call('security.lock.status', {})
+      .then((res) => {
+        if (!live || !res || typeof res !== 'object') return;
+        setInternalLockStatus({
+          configured: Boolean(res.configured),
+          locked: Boolean(res.locked),
+          idleTimeoutMin: typeof res.idleTimeoutMin === 'number' && Number.isFinite(res.idleTimeoutMin) ? res.idleTimeoutMin : 0,
+          failedAttempts: typeof res.failedAttempts === 'number' && Number.isFinite(res.failedAttempts) ? res.failedAttempts : 0,
+          ...(typeof res.lockoutUntil === 'string' && res.lockoutUntil ? { lockoutUntil: res.lockoutUntil } : {}),
+        });
+      })
+      .catch(() => { /* Ignore when security.lock.* is unavailable in partial mocks */ });
+    return () => { live = false; };
+  }, [api, isExternallyLockManaged]);
+
+  const handleTriggerLock = useCallback(async () => {
+    if (!lockStatus.configured) {
+      setLockSettingsOpen(true);
+      return;
+    }
+    if (lockStatus.locked || lockInFlightRef.current) return;
+    setLockSettingsOpen(false);
+    setPaletteOpen(false);
+    setShortcutsOpen(false);
+    if (onTriggerLock) {
+      await onTriggerLock();
+      return;
+    }
+    lockInFlightRef.current = true;
+    try {
+      const res = await api.call('security.lock.lock', {});
+      if (res?.locked) {
+        updateLockStatus({ ...lockStatus, locked: true });
+        const cleared = typeof res.clearedSessionSecrets === 'number' ? res.clearedSessionSecrets : 0;
+        useDbStore.getState().pushMessage(
+          'info',
+          '安全锁屏',
+          `工作台已锁定${cleared > 0 ? `，已擦除 ${cleared} 项内存临时会话凭据` : ''}。`,
+        );
+      }
+    } catch (cause) {
+      setGlobalError(faultText(cause));
+    } finally {
+      lockInFlightRef.current = false;
+    }
+  }, [api, lockStatus, onTriggerLock, updateLockStatus]);
+
+  // Idle auto-lock tracker in standalone mode (when mounted inside App.tsx, App.tsx tracks idle globally across all tabs)
+  useEffect(() => {
+    if (isExternallyLockManaged || !lockStatus.configured || lockStatus.locked || lockStatus.idleTimeoutMin <= 0) return;
+    const timeoutMs = lockStatus.idleTimeoutMin * 60_000;
+    lastActivityAtRef.current = Date.now();
+    const touchActivity = () => {
+      lastActivityAtRef.current = Date.now();
+    };
+    window.addEventListener('pointerdown', touchActivity, { passive: true });
+    window.addEventListener('keydown', touchActivity, { passive: true });
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastActivityAtRef.current >= timeoutMs) {
+        void handleTriggerLock();
+      }
+    }, 1000);
+    return () => {
+      window.removeEventListener('pointerdown', touchActivity);
+      window.removeEventListener('keydown', touchActivity);
+      window.clearInterval(timer);
+    };
+  }, [handleTriggerLock, isExternallyLockManaged, lockStatus.configured, lockStatus.idleTimeoutMin, lockStatus.locked]);
+
+  // Persist non-sensitive workspace session state to localStorage (debounced; skipped in detached windows)
+  useEffect(() => {
+    let timer: number | undefined;
+    const unsub = useDbStore.subscribe((state, prev) => {
+      if (!hydratedSessionRef.current || isDetachedWindowRef.current) return;
+      const changed =
+        state.tabs !== prev.tabs ||
+        state.activeTabId !== prev.activeTabId ||
+        state.secondaryTabId !== prev.secondaryTabId ||
+        state.splitMode !== prev.splitMode ||
+        state.sidebarOpen !== prev.sidebarOpen ||
+        state.sidebarWidth !== prev.sidebarWidth ||
+        state.bottomDockOpen !== prev.bottomDockOpen ||
+        state.bottomDockHeight !== prev.bottomDockHeight ||
+        state.expandedNodes !== prev.expandedNodes ||
+        state.overviewViewMode !== prev.overviewViewMode ||
+        state.rightInspectorOpen !== prev.rightInspectorOpen ||
+        state.rightInspectorWidth !== prev.rightInspectorWidth;
+      if (!changed) return;
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (!isDetachedWindowRef.current) {
+          saveWorkspaceSession(useDbStore.getState());
+        }
+      }, 200);
+    });
+    return () => {
+      unsub();
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        if (hydratedSessionRef.current && !isDetachedWindowRef.current) {
+          saveWorkspaceSession(useDbStore.getState());
+        }
+      }
+    };
+  }, []);
 
   // Sync external dbJobs feed from App.tsx
   useEffect(() => {
@@ -631,7 +1696,7 @@ export function DatabaseWorkspace({
 
   const openWorkspaceSyncTab = useCallback((
     section: DbWorkspaceSyncSection = 'rdws',
-    action?: 'export_rdws' | 'import_rdws' | 'import_ncx' | 'sync',
+    action?: 'export_rdws' | 'import_rdws' | 'import_ncx' | 'export_ncx' | 'sync',
   ) => {
     const st = useDbStore.getState();
     const tabId = 'workspace_sync:main';
@@ -770,6 +1835,46 @@ export function DatabaseWorkspace({
       st.updateTab(tabId, { initialFilters, filterNonce });
     }
   }, []);
+
+  const openConsoleTab = useCallback((
+    conn?: DbConnection,
+    database?: string,
+    schema?: string,
+  ) => {
+    const st = useDbStore.getState();
+    const eligible = (c: DbConnection) => (getEngineMeta(c.engine).isRelational && c.engine !== 'dm') || c.engine === 'mongodb';
+    const targetConn = conn
+      ?? st.connections.find((c) => c.id === st.selectedNode?.connectionId && eligible(c))
+      ?? st.connections.find(eligible);
+    if (!targetConn) {
+      setConnModalState({ draft: { engine: 'mysql' } });
+      return;
+    }
+    const seq = consoleCounter.current++;
+    const dbName = database ?? targetConn.databaseName;
+    const tabId = `console:${targetConn.id}:${dbName ?? ''}:${seq}`;
+    st.openTab({
+      id: tabId,
+      kind: 'console',
+      title: `Console · ${dbName || targetConn.name}`,
+      connectionId: targetConn.id,
+      database: dbName,
+      schema,
+      sessionId: st.connSessionMap[targetConn.id],
+    });
+  }, []);
+
+  const handleNavigateToFkTarget = useCallback((
+    conn: DbConnection,
+    currentDatabase: string | undefined,
+    currentSchema: string | undefined,
+    target: { table: string; column: string; value: DbCellValue; schema?: string },
+  ) => {
+    const filter: DbDataFilter = target.value === null || target.value === undefined
+      ? { column: target.column, operator: 'is_null' }
+      : { column: target.column, operator: 'eq', value: target.value };
+    openTableTab(conn, currentDatabase, target.schema ?? currentSchema, target.table, 'table', [filter]);
+  }, [openTableTab]);
 
   const openDesignerTab = useCallback((
     conn: DbConnection,
@@ -1272,12 +2377,12 @@ export function DatabaseWorkspace({
       return;
     }
     if (action === 'export_connections') {
-      openWorkspaceSyncTab('rdws', 'export_rdws');
+      openWorkspaceSyncTab('ncx', 'export_ncx');
       return;
     }
     if (action === 'toggle_db_explorer') { st.toggleSidebar(); return; }
     if (action === 'toggle_db_bottom_dock') { st.toggleBottomDock(); return; }
-    if (action === 'toggle_db_inspector') { st.toggleInspector(); return; }
+    if (action === 'toggle_db_inspector') { st.toggleRightInspector(); return; }
     if (action === 'open_command_palette') { setPaletteOpen(true); return; }
     if (action === 'show_shortcuts') { setShortcutsOpen(true); return; }
   }, [
@@ -1293,12 +2398,61 @@ export function DatabaseWorkspace({
     openWorkspaceSyncTab,
   ]);
 
-  // Process incoming requests from App.tsx (CatalogRow, HostRoute, HostRail, DeployWorkspace, Settings, Menu)
+  const handleDetachTab = useCallback(async (tab: DbTab) => {
+    try {
+      const payload = buildDetachedTabPayload(tab);
+      const res = await api.call('window.openDetached', payload);
+      if (res?.opened) {
+        useDbStore.getState().pushMessage('info', '多窗口', `已在独立窗口 #${res.windowId} 中打开「${tab.title}」。`);
+      }
+    } catch (cause) {
+      setGlobalError(faultText(cause));
+    }
+  }, [api]);
+
+  // Process incoming requests from App.tsx (CatalogRow, HostRoute, HostRail, DeployWorkspace, Settings, Menu, Detached Window)
   useEffect(() => {
     if (!request || request.nonce === lastRequestNonce.current) return;
     lastRequestNonce.current = request.nonce;
     const st = useDbStore.getState();
-    if (request.kind === 'new_connection') {
+    if (request.kind === 'open_detached') {
+      isDetachedWindowRef.current = true;
+      setDetachedWindowInfo(request.payload);
+      document.title = `${request.payload.title} · RelayDock 独立窗口`;
+      const sid = request.payload.connectionId ? st.connSessionMap[request.payload.connectionId] : undefined;
+      const tab = buildTabFromDetachedPayload(request.payload, detachedTabCounter.current++, sid);
+      st.openTab(tab);
+      if (tab.kind === 'ddl' && !tab.ddl && tab.connectionId && tab.objectName) {
+        const tabId = tab.id;
+        void api.call('db.meta.getDDL', {
+          connectionId: tab.connectionId,
+          ...(sid ? { sessionId: sid } : {}),
+          ...(tab.database ? { database: tab.database } : {}),
+          ...(tab.schema ? { schema: tab.schema } : {}),
+          kind: tab.objectKind,
+          name: tab.objectName,
+        }).then((res) => {
+          if (res && typeof res.ddl === 'string') {
+            useDbStore.getState().updateTab(tabId, {
+              ddl: res.ddl,
+              ...(res.dialect ? { dialect: res.dialect } : {}),
+            });
+          }
+        }).catch((cause) => {
+          useDbStore.getState().pushMessage('error', tab.objectName, `加载对象 DDL 失败：${faultText(cause)}`);
+        });
+      } else if (tab.kind === 'overview' && tab.connectionId) {
+        const existingConn = st.connections.find((c) => c.id === tab.connectionId);
+        if (existingConn) {
+          void loadChildren(existingConn, tab.database, tab.schema, tab.objectKind);
+        } else {
+          void loadWorkspaceBootstrap().then(() => {
+            const found = useDbStore.getState().connections.find((c) => c.id === tab.connectionId);
+            if (found) void loadChildren(found, tab.database, tab.schema, tab.objectKind);
+          });
+        }
+      }
+    } else if (request.kind === 'new_connection') {
       setConnModalState({ draft: request.draft, warnings: request.warnings });
     } else if (request.kind === 'focus_connection') {
       const existing = st.connections.find((c) => c.id === request.connectionId);
@@ -1344,29 +2498,61 @@ export function DatabaseWorkspace({
         });
       }
     }
-  }, [connectConnection, handleMenuAction, handleRunProfile, hosts, loadWorkspaceBootstrap, openWorkspaceSyncTab, request]);
+  }, [api, connectConnection, handleMenuAction, handleRunProfile, hosts, loadChildren, loadWorkspaceBootstrap, openWorkspaceSyncTab, request]);
 
-  // Global keyboard shortcuts when DatabaseWorkspace is visible
+  // Global keyboard shortcuts when DatabaseWorkspace is visible (driven by user-customizable shortcutBindings)
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || lockStatus.locked || shortcutsOpen) return;
+    const allBoundCombos = new Set(Object.values(shortcutBindings));
     function onKeyDown(e: KeyboardEvent) {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (e.defaultPrevented) return;
+      if (matchesShortcut(e, shortcutBindings.lock_workspace)) {
+        e.preventDefault();
+        void handleTriggerLock();
+      } else if (matchesShortcut(e, shortcutBindings.command_palette)) {
         e.preventDefault();
         setPaletteOpen((v) => !v);
-      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+      } else if (
+        matchesShortcut(e, shortcutBindings.console) ||
+        (shortcutBindings.console === 'F6' && !allBoundCombos.has('Ctrl+Shift+K') && matchesShortcut(e, 'Ctrl+Shift+K'))
+      ) {
+        e.preventDefault();
+        openConsoleTab();
+      } else if (matchesShortcut(e, shortcutBindings.global_search)) {
         e.preventDefault();
         openGlobalSearchTab();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'q') {
+      } else if (
+        matchesShortcut(e, shortcutBindings.new_query) ||
+        (shortcutBindings.new_query === 'Ctrl+N' && !allBoundCombos.has('Ctrl+Q') && matchesShortcut(e, 'Ctrl+Q'))
+      ) {
         e.preventDefault();
         openNewQueryTab();
-      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'n') {
+      } else if (matchesShortcut(e, shortcutBindings.new_connection)) {
         e.preventDefault();
         setConnModalState({ draft: { engine: 'mysql' } });
+      } else if (matchesShortcut(e, shortcutBindings.toggle_sidebar)) {
+        e.preventDefault();
+        useDbStore.getState().toggleSidebar();
+      } else if (matchesShortcut(e, shortcutBindings.toggle_bottom_dock)) {
+        e.preventDefault();
+        useDbStore.getState().toggleBottomDock();
+      } else if (matchesShortcut(e, shortcutBindings.toggle_right_inspector)) {
+        e.preventDefault();
+        useDbStore.getState().toggleRightInspector();
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [openGlobalSearchTab, openNewQueryTab, visible]);
+  }, [
+    handleTriggerLock,
+    lockStatus.locked,
+    openConsoleTab,
+    openGlobalSearchTab,
+    openNewQueryTab,
+    shortcutBindings,
+    shortcutsOpen,
+    visible,
+  ]);
 
   async function handleInspectTable(conn: DbConnection, database: string | undefined, schema: string | undefined, kind: DbObjectKind, name: string) {
     try {
@@ -1524,6 +2710,23 @@ export function DatabaseWorkspace({
     window.addEventListener('pointerup', onUp);
   }
 
+  // Pointer drag resizing for Right Info Inspector
+  function startRightInspectorResize(e: ReactPointerEvent<HTMLDivElement>) {
+    e.preventDefault();
+    rightInspectorDragRef.current = { startX: e.clientX, startW: store.rightInspectorWidth };
+    const onMove = (ev: PointerEvent) => {
+      if (!rightInspectorDragRef.current) return;
+      useDbStore.getState().setRightInspectorWidth(rightInspectorDragRef.current.startW + (rightInspectorDragRef.current.startX - ev.clientX));
+    };
+    const onUp = () => {
+      rightInspectorDragRef.current = null;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
+
   // Pointer drag resizing for Bottom Dock
   function startDockResize(e: ReactPointerEvent<HTMLDivElement>) {
     e.preventDefault();
@@ -1551,10 +2754,55 @@ export function DatabaseWorkspace({
     ? activeConn
     : store.connections.find((c) => getEngineMeta(c.engine).isRelational);
 
+  const activeLiveRelationalConn = (activeConn && getEngineMeta(activeConn.engine).isRelational && !getEngineMeta(activeConn.engine).isModelingOnly)
+    ? activeConn
+    : store.connections.find((c) => {
+      const meta = getEngineMeta(c.engine);
+      return meta.isRelational && !meta.isModelingOnly;
+    });
+
+  const openDocGeneratorModal = useCallback((opts?: {
+    connectionId?: string;
+    database?: string;
+    schema?: string;
+    tables?: string[];
+  }) => {
+    const targetConn = (opts?.connectionId
+      ? store.connections.find((c) => c.id === opts.connectionId)
+      : undefined) ?? activeLiveRelationalConn ?? activeRelationalConn ?? activeConn;
+    const targetDb = opts?.database
+      ?? (activeTab?.connectionId === targetConn?.id ? activeTab?.database : undefined)
+      ?? (store.selectedNode?.connectionId === targetConn?.id ? store.selectedNode?.database : undefined)
+      ?? targetConn?.databaseName;
+    const targetSchema = opts?.schema
+      ?? (activeTab?.connectionId === targetConn?.id ? activeTab?.schema : undefined)
+      ?? (store.selectedNode?.connectionId === targetConn?.id ? store.selectedNode?.schema : undefined);
+    setDocGenModal({
+      connectionId: targetConn?.id,
+      database: targetDb,
+      schema: targetSchema,
+      tables: opts?.tables,
+    });
+  }, [
+    activeConn,
+    activeLiveRelationalConn,
+    activeRelationalConn,
+    activeTab?.connectionId,
+    activeTab?.database,
+    activeTab?.schema,
+    store.connections,
+    store.selectedNode?.connectionId,
+    store.selectedNode?.database,
+    store.selectedNode?.schema,
+  ]);
+
+  const activeConnAccent = getConnectionAccentColor(activeConn);
+
   const paletteActions = useMemo<PaletteItem[]>(() => [
     { id: 'act:new-conn', category: '新建', label: '新建数据库连接', detail: '支持 16 大关系型 / NoSQL / Elasticsearch / 国产与云原生引擎', run: () => setConnModalState({ draft: { engine: 'mysql' } }) },
     { id: 'act:new-group', category: '新建', label: '新建连接分组', run: () => setGroupModalOpen(true) },
-    { id: 'act:new-query', category: '查询', label: '新建 SQL 查询标签', detail: 'Ctrl+Q', run: () => openNewQueryTab() },
+    { id: 'act:new-query', category: '查询', label: '新建 SQL 查询标签', detail: shortcutBindings.new_query, run: () => openNewQueryTab() },
+    { id: 'act:console', category: '查询', label: '命令行界面 (Console)', detail: `${shortcutBindings.console} · 交互式 SQL / MongoDB 终端`, run: () => openConsoleTab(activeConn, activeTab?.database, activeTab?.schema) },
     { id: 'act:query-builder', category: '查询', label: '可视化查询创建工具', detail: '选表 / JOIN / 聚合 / WHERE', run: () => openNewQueryTab(activeRelationalConn, activeTab?.database, activeTab?.schema, '', undefined, false, 'builder') },
     {
       id: 'act:new-table',
@@ -1570,14 +2818,15 @@ export function DatabaseWorkspace({
     { id: 'act:schema-sync', category: '传输与同步', label: '结构同步 (Schema Diff)', detail: '外键拓扑序差异比对、破坏性保护与增量 DDL', run: () => openSyncTransferTab('schema_sync', activeRelationalConn, activeTab?.database, activeTab?.schema) },
     { id: 'act:data-sync', category: '传输与同步', label: '数据同步 (Data Diff)', detail: '分块哈希校验、行级差异样本与逐表勾选同步', run: () => openSyncTransferTab('data_sync', activeRelationalConn, activeTab?.database, activeTab?.schema) },
     { id: 'act:data-gen', category: '数据生成', label: '外键拓扑数据生成', detail: '20 种仿真生成器、样例预览与生产环境强拦截', run: () => openDataGenTab(activeRelationalConn, activeTab?.database, activeTab?.schema) },
-    { id: 'act:monitor', category: '运维监控', label: '服务器监控', detail: '实时 KPI 趋势图、活跃会话、锁阻塞链与 SFTP 联动', run: () => openMonitorTab(activeConn) },
+    { id: 'act:monitor', category: '运维监控', label: '服务器监控', detail: '实时 KPI 趋势图、活跃会话、锁阻塞链、慢查询分析与 SFTP 联动', run: () => openMonitorTab(activeConn) },
     { id: 'act:user-admin', category: '运维监控', label: '用户与权限管理 (含 Redis ACL)', detail: '用户/角色权限矩阵、脱敏 DDL 预览与密码安全通道', run: () => openUserAdminTab(activeConn) },
-    { id: 'act:global-search', category: '搜索', label: '全局对象与数据搜索', detail: 'Ctrl+Shift+F · 跨连接异步检索对象、数据与 Redis Key', run: () => openGlobalSearchTab() },
+    { id: 'act:global-search', category: '搜索', label: '全局对象与数据搜索', detail: `${shortcutBindings.global_search} · 跨连接异步检索对象、数据与 Redis Key`, run: () => openGlobalSearchTab() },
     { id: 'act:er-modeler', category: '设计建模', label: 'ER 数据建模画布', detail: '概念/逻辑/物理建模、实库/SQL 逆向、正向 DDL、双向同步与导出图件/字典', run: () => openModelerTab() },
-    { id: 'act:bi-dashboard', category: '数据分析', label: 'BI 图表与仪表板', detail: '只读数据源、13 类图表、12 列自由网格、跨图联动与离线 HTML/PDF 报告', run: () => openBiDashboardTab() },
+    { id: 'act:doc-gen', category: '设计建模', label: '生成数据库文档 (.docx/PDF/HTML/MD/XLSX)', detail: '直连实库一键生成 Word / PDF / HTML / Markdown / Excel 数据字典文档', run: () => openDocGeneratorModal() },
+    { id: 'act:bi-dashboard', category: '数据分析', label: 'BI 图表与仪表板', detail: '只读数据源、17 类图表、多页工作簿、12 列自由网格、跨图联动与离线 HTML/PDF 报告', run: () => openBiDashboardTab() },
     { id: 'act:automation', category: '自动化调度', label: '自动化批处理与定时调度', detail: '多步批处理、安全告警密钥、本机 Cron 与远端 Linux 托管定时预览下发', run: () => openAutomationTab() },
     { id: 'act:workspace-rdws', category: '协同与同步', label: '加密工作区包导出 / 导入 (.rdws)', detail: 'Argon2id + AES-256-GCM 加密工作区包导出、预演与合并导入', run: () => openWorkspaceSyncTab('rdws') },
-    { id: 'act:workspace-ncx', category: '协同与同步', label: '导入 Navicat 连接文件 (.ncx)', detail: '离线解析 Navicat XML 连接并安全解密入库系统凭据', run: () => openWorkspaceSyncTab('ncx') },
+    { id: 'act:workspace-ncx', category: '协同与同步', label: '导入 / 导出 Navicat 连接文件 (.ncx)', detail: '支持 Navicat 11 (Blowfish) 与 12+ (AES-128-CBC) 导入与导出', run: () => openWorkspaceSyncTab('ncx') },
     { id: 'act:workspace-sync', category: '协同与同步', label: '团队协同同步 (Git 目录 / WebDAV / S3)', detail: 'Git 本地目录树或 WebDAV / S3 端到端加密双向同步', run: () => openWorkspaceSyncTab('sync') },
     { id: 'act:import-wizard', category: '传输与备份', label: '数据导入向导', detail: 'CSV / Excel / JSON / XML / HTML（SQL 请用「运行 SQL 文件」）', run: () => setImportModal({ connectionId: activeConn?.id, database: activeTab?.database }) },
     { id: 'act:export-wizard', category: '传输与备份', label: '数据导出向导', detail: '多格式流式导出与方案保存', run: () => setExportModal({ connectionId: activeConn?.id, database: activeTab?.database }) },
@@ -1585,9 +2834,12 @@ export function DatabaseWorkspace({
     { id: 'act:dump-sql', category: 'SQL 任务', label: '转储 SQL 文件', detail: '流式导出结构/数据', run: () => setSqlJobModal({ mode: 'dump_sql', connectionId: activeConn?.id }) },
     { id: 'act:run-sql', category: 'SQL 任务', label: '运行 SQL 文件', detail: '流式执行大 SQL 脚本', run: () => setSqlJobModal({ mode: 'run_sql_file', connectionId: activeConn?.id }) },
     { id: 'act:toggle-split', category: '视图', label: store.splitMode === 'split-h' ? '切回单屏模式' : '切换左右分屏模式', run: () => useDbStore.getState().toggleSplitMode() },
-    { id: 'act:toggle-sidebar', category: '视图', label: store.sidebarOpen ? '收起对象资源管理器' : '展开对象资源管理器', run: () => useDbStore.getState().toggleSidebar() },
-    { id: 'act:toggle-dock', category: '视图', label: store.bottomDockOpen ? '收起底部面板' : '展开底部面板（日志/历史/任务/事务）', run: () => useDbStore.getState().toggleBottomDock() },
-    { id: 'act:shortcuts', category: '帮助', label: '查看快捷键速查表', run: () => setShortcutsOpen(true) },
+    { id: 'act:toggle-sidebar', category: '视图', label: store.sidebarOpen ? '收起对象资源管理器' : '展开对象资源管理器', detail: shortcutBindings.toggle_sidebar, run: () => useDbStore.getState().toggleSidebar() },
+    { id: 'act:toggle-right-inspector', category: '视图', label: store.rightInspectorOpen ? '收起右侧对象信息面板' : '展开右侧对象信息面板', detail: shortcutBindings.toggle_right_inspector, run: () => useDbStore.getState().toggleRightInspector() },
+    { id: 'act:toggle-dock', category: '视图', label: store.bottomDockOpen ? '收起底部面板' : '展开底部面板（日志/历史/任务/事务）', detail: shortcutBindings.toggle_bottom_dock, run: () => useDbStore.getState().toggleBottomDock() },
+    { id: 'act:lock-now', category: '安全与保护', label: '立即锁屏工作台', detail: shortcutBindings.lock_workspace, run: () => void handleTriggerLock() },
+    { id: 'act:lock-settings', category: '安全与保护', label: '应用主密码与闲置自动锁屏设置', detail: 'Argon2id 主密码保护与闲置超时自动锁定', run: () => setLockSettingsOpen(true) },
+    { id: 'act:shortcuts', category: '帮助', label: '自定义快捷键与速查表', run: () => setShortcutsOpen(true) },
     ...store.models.map((m) => ({
       id: `open-model:${m.id}`,
       category: 'ER 模型',
@@ -1629,11 +2881,14 @@ export function DatabaseWorkspace({
     activeTab?.database,
     activeTab?.schema,
     connectConnection,
+    handleTriggerLock,
     hosts,
     openAutomationTab,
     openBiDashboardTab,
+    openConsoleTab,
     openDataGenTab,
     openDesignerTab,
+    openDocGeneratorModal,
     openGlobalSearchTab,
     openModelerTab,
     openMonitorTab,
@@ -1641,11 +2896,19 @@ export function DatabaseWorkspace({
     openSyncTransferTab,
     openUserAdminTab,
     openWorkspaceSyncTab,
+    shortcutBindings.console,
+    shortcutBindings.global_search,
+    shortcutBindings.lock_workspace,
+    shortcutBindings.new_query,
+    shortcutBindings.toggle_bottom_dock,
+    shortcutBindings.toggle_right_inspector,
+    shortcutBindings.toggle_sidebar,
     store.automationBatches,
     store.biDashboards,
     store.bottomDockOpen,
     store.connections,
     store.models,
+    store.rightInspectorOpen,
     store.sidebarOpen,
     store.splitMode,
   ]);
@@ -1669,9 +2932,17 @@ export function DatabaseWorkspace({
             <button type="button" className="rd-button" onClick={() => openNewQueryTab()}>
               <FileCode2 size={15} aria-hidden="true" />新建 SQL 查询
             </button>
+            <button type="button" className="rd-button" onClick={() => openConsoleTab()}>
+              <Terminal size={15} aria-hidden="true" />命令行界面 (Console)
+            </button>
             <button type="button" className="rd-button" onClick={() => openModelerTab()}>
               <LayoutGrid size={15} aria-hidden="true" />ER 数据建模
             </button>
+            {activeLiveRelationalConn && (
+              <button type="button" className="rd-button" onClick={() => openDocGeneratorModal()}>
+                <BookOpen size={15} aria-hidden="true" />生成数据库文档
+              </button>
+            )}
             <button type="button" className="rd-button" onClick={() => openBiDashboardTab()}>
               <BarChart3 size={15} aria-hidden="true" />BI 图表与仪表板
             </button>
@@ -1758,6 +3029,10 @@ export function DatabaseWorkspace({
             defaultConnectionId={tab.connectionId || undefined}
             onOpenHostTerminal={onOpenHostTerminal}
             onOpenHostFiles={onOpenHostFiles}
+            onOpenSqlInEditor={(connId, sql) => {
+              const target = useDbStore.getState().connections.find((c) => c.id === connId);
+              if (target) openNewQueryTab(target, target.databaseName, undefined, sql);
+            }}
             onLog={(level, source, text) => useDbStore.getState().pushMessage(level, source, text)}
           />
         </Suspense>
@@ -1862,6 +3137,7 @@ export function DatabaseWorkspace({
             key={tab.id}
             api={api}
             groups={store.groups}
+            connections={store.connections}
             initialSection={tab.initialSection}
             initialAction={tab.initialAction}
             actionNonce={tab.actionNonce}
@@ -1897,12 +3173,34 @@ export function DatabaseWorkspace({
 
     if (tab.kind === 'overview') {
       const key = makeNodeKey(conn.id, tab.database, tab.schema, tab.objectKind);
+      const selectedObjName =
+        store.selectedNode?.nodeType === 'object' &&
+        store.selectedNode.connectionId === conn.id &&
+        store.selectedNode.kind === tab.objectKind
+          ? store.selectedNode.name
+          : undefined;
       return (
         <OverviewTabView
           connection={conn}
           tab={tab}
           objects={store.treeObjects[key] ?? []}
           loading={Boolean(store.treeLoading[key])}
+          viewMode={store.overviewViewMode}
+          selectedObjectName={selectedObjName}
+          onViewModeChange={store.setOverviewViewMode}
+          onSelectObject={(obj) => {
+            store.setSelectedNode({
+              nodeType: 'object',
+              connectionId: conn.id,
+              database: tab.database,
+              schema: tab.schema,
+              kind: obj.kind,
+              name: obj.name,
+            });
+            if (obj.kind === 'table' || obj.kind === 'view' || obj.kind === 'materialized_view') {
+              void handleInspectTable(conn, tab.database, tab.schema, obj.kind, obj.name);
+            }
+          }}
           onRefresh={() => void loadChildren(conn, tab.database, tab.schema, tab.objectKind)}
           onOpenTable={(name, kind) => openTableTab(conn, tab.database, tab.schema, name, kind)}
           onOpenMongo={(coll) => openMongoTab(conn, tab.database || conn.databaseName || 'admin', coll, 'documents')}
@@ -1915,6 +3213,28 @@ export function DatabaseWorkspace({
             objectKind: tab.objectKind,
             objectName: name,
           })}
+          onRunRoutine={(kind, name) => setRoutineRunnerModal({
+            connection: conn,
+            database: tab.database,
+            schema: tab.schema,
+            kind,
+            name,
+          })}
+          onRefreshMaterializedView={(name) => {
+            void handleMaintainObject(conn, 'materialized_view', name, 'refresh_mview', tab.database, tab.schema);
+          }}
+          onCreateOracleObject={(kind) => setOracleObjectModal({
+            connection: conn,
+            sessionId: sid,
+            database: tab.database,
+            schema: tab.schema,
+            kind,
+          })}
+          onCreateMongoCollection={() => {
+            const dbName = tab.database || conn.databaseName || 'admin';
+            openMongoTab(conn, dbName, undefined, 'documents');
+            setMongoCreateCollReq({ connectionId: conn.id, database: dbName, nonce: jumpNonce.current++ });
+          }}
           onObjectAction={(kind, name) => setObjectModal({
             kind,
             connectionId: conn.id,
@@ -1923,6 +3243,65 @@ export function DatabaseWorkspace({
             schema: tab.schema,
             objectKind: tab.objectKind,
             name,
+          })}
+          onBatchExport={(names) => {
+            if (names.length === 1) {
+              setExportModal({ connectionId: conn.id, database: tab.database, schema: tab.schema, table: names[0] });
+            } else {
+              const now = new Date().toISOString();
+              setExportModal({
+                connectionId: conn.id,
+                database: tab.database,
+                schema: tab.schema,
+                table: names[0],
+                initialProfile: {
+                  id: '',
+                  kind: 'export',
+                  name: `批量导出 (${names.length} 项)`,
+                  sourceConnId: conn.id,
+                  specJson: JSON.stringify({
+                    databaseName: tab.database ?? '',
+                    schemaName: tab.schema ?? '',
+                    tables: names,
+                  }),
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              });
+            }
+          }}
+          onBatchDumpSql={(names) => setBatchModal({
+            kind: 'dump_sql',
+            connection: conn,
+            sessionId: sid,
+            database: tab.database,
+            schema: tab.schema,
+            objectKind: tab.objectKind,
+            names,
+          })}
+          onBatchTruncate={(names) => setBatchModal({
+            kind: 'truncate',
+            connection: conn,
+            sessionId: sid,
+            database: tab.database,
+            schema: tab.schema,
+            objectKind: tab.objectKind,
+            names,
+          })}
+          onBatchDrop={(names) => setBatchModal({
+            kind: 'drop',
+            connection: conn,
+            sessionId: sid,
+            database: tab.database,
+            schema: tab.schema,
+            objectKind: tab.objectKind,
+            names,
+          })}
+          onOpenDocGenerator={(tables) => openDocGeneratorModal({
+            connectionId: conn.id,
+            database: tab.database ?? conn.databaseName,
+            schema: tab.schema,
+            tables,
           })}
           onNewQuery={(sql) => openNewQueryTab(conn, tab.database, tab.schema, sql)}
         />
@@ -1948,6 +3327,7 @@ export function DatabaseWorkspace({
             return opened;
           }}
           onSessionChange={(updated) => useDbStore.getState().upsertSession(updated, false)}
+          onNavigateToFkTarget={(target) => handleNavigateToFkTarget(conn, tab.database, tab.schema, target)}
           onViewDdl={() => setObjectModal({
             kind: 'ddl',
             connectionId: conn.id,
@@ -1959,6 +3339,34 @@ export function DatabaseWorkspace({
           })}
           onLog={(level, source, text) => useDbStore.getState().pushMessage(level, source, text)}
         />
+      );
+    }
+
+    if (tab.kind === 'console') {
+      return (
+        <Suspense fallback={<p className="rd-loading db-pad" role="status"><Spinner />正在加载命令行终端…</p>}>
+          <DbConsolePane
+            key={tab.id}
+            api={api}
+            connection={conn}
+            session={sess}
+            database={tab.database}
+            schema={tab.schema}
+            onEnsureSession={async (cid, db) => {
+              const opened = await ensureSession(cid ?? conn.id, db ?? tab.database, 'console');
+              useDbStore.getState().updateTab(tab.id, { sessionId: opened.sessionId });
+              return opened;
+            }}
+            onSessionChange={(updated) => useDbStore.getState().upsertSession(updated, false)}
+            onDatabaseChange={(nextDb) => {
+              useDbStore.getState().updateTab(tab.id, {
+                database: nextDb,
+                title: `Console · ${nextDb || conn.name}`,
+              });
+            }}
+            onLog={(level, source, text) => useDbStore.getState().pushMessage(level, source, text)}
+          />
+        </Suspense>
       );
     }
 
@@ -2044,15 +3452,23 @@ export function DatabaseWorkspace({
     }
 
     if (tab.kind === 'mongo') {
+      const createCollNonce = mongoCreateCollReq && mongoCreateCollReq.connectionId === conn.id && mongoCreateCollReq.database === tab.database
+        ? mongoCreateCollReq.nonce
+        : undefined;
       return (
         <DbMongoPane
           key={tab.id}
           api={api}
           connection={conn}
+          connections={store.connections}
           session={sess}
           database={tab.database}
           collection={tab.collection}
           initialSubTab={tab.initialSubTab}
+          createCollectionNonce={createCollNonce}
+          onCollectionCreated={(_name, kind) => {
+            void loadChildren(conn, tab.database, undefined, kind === 'view' ? 'view' : 'collection');
+          }}
           onEnsureSession={async () => {
             const opened = await ensureSession(conn.id, tab.database, 'data');
             useDbStore.getState().updateTab(tab.id, { sessionId: opened.sessionId });
@@ -2069,6 +3485,7 @@ export function DatabaseWorkspace({
           key={tab.id}
           api={api}
           connection={conn}
+          connections={store.connections}
           session={sess}
           initialDb={tab.redisDb}
           initialKey={tab.initialKey}
@@ -2104,6 +3521,7 @@ export function DatabaseWorkspace({
   function renderTabIcon(tab: DbTab) {
     if (tab.kind === 'table') return <Table2 size={12} aria-hidden="true" />;
     if (tab.kind === 'query') return <FileCode2 size={12} aria-hidden="true" />;
+    if (tab.kind === 'console') return <Terminal size={12} aria-hidden="true" />;
     if (tab.kind === 'designer') return <PenTool size={12} aria-hidden="true" />;
     if (tab.kind === 'mongo') return <Code2 size={12} aria-hidden="true" />;
     if (tab.kind === 'redis') return <Key size={12} aria-hidden="true" />;
@@ -2125,15 +3543,78 @@ export function DatabaseWorkspace({
   const activeSessions = Object.values(store.sessions);
   const uncommittedSessions = activeSessions.filter((s) => s.inTransaction);
 
+  const inspectorConn = store.selectedNode?.connectionId
+    ? store.connections.find((c) => c.id === store.selectedNode?.connectionId)
+    : activeConn;
+  const inspectorSessionId = inspectorConn ? store.connSessionMap[inspectorConn.id] : undefined;
+  const inspectorSession = inspectorSessionId ? store.sessions[inspectorSessionId] : undefined;
+  const inspectorLinkedHost = inspectorConn
+    ? hosts.find((h) => h.id === (inspectorConn.sshHostId ?? inspectorConn.sourceHostId))
+    : undefined;
+  const inspectorObjectSummary = useMemo(() => {
+    if (
+      !store.selectedNode ||
+      store.selectedNode.nodeType !== 'object' ||
+      !store.selectedNode.connectionId ||
+      !store.selectedNode.name ||
+      !store.selectedNode.kind
+    ) {
+      return undefined;
+    }
+    const bucketKey = makeNodeKey(
+      store.selectedNode.connectionId,
+      store.selectedNode.database,
+      store.selectedNode.schema,
+      store.selectedNode.kind,
+    );
+    return (store.treeObjects[bucketKey] ?? []).find((o) => o.name === store.selectedNode?.name);
+  }, [store.selectedNode, store.treeObjects]);
+
+  if (!isExternallyLockManaged && lockStatus.locked) {
+    return (
+      <section className="rd-widgets rd-widgets--database" aria-label="数据库工作台（已锁定）">
+        <SecurityLockOverlay
+          api={api}
+          status={lockStatus}
+          onStatusChange={updateLockStatus}
+          onUnlocked={() => {
+            lastActivityAtRef.current = Date.now();
+            updateLockStatus({ ...lockStatus, locked: false, failedAttempts: 0, lockoutUntil: undefined });
+            void loadWorkspaceBootstrap();
+          }}
+        />
+      </section>
+    );
+  }
+
   return (
-    <section className="rd-widgets rd-widgets--database" aria-label="数据库工作台">
+    <section
+      className="rd-widgets rd-widgets--database"
+      aria-label="数据库工作台"
+      style={activeConnAccent ? ({ '--db-active-conn-color': activeConnAccent } as CSSProperties) : undefined}
+    >
+      {detachedWindowInfo && (
+        <div className="db-detached-banner" role="status" aria-label="独立窗口模式指示条">
+          <ExternalLink size={13} aria-hidden="true" />
+          <strong>独立窗口模式</strong>
+          <Badge tone="info">窗口 #{detachedWindowInfo.windowId}</Badge>
+          <span className="db-detached-banner-title">{detachedWindowInfo.title}</span>
+          <small>独立会话，不会覆写主窗口标签布局</small>
+        </div>
+      )}
+
       {/* 1. Top Toolbar */}
-      <header className="db-toolbar" role="toolbar" aria-label="数据库工具栏">
+      <header
+        className={`db-toolbar${activeConnAccent ? ' has-conn-accent' : ''}`}
+        style={activeConnAccent ? { borderTopColor: activeConnAccent } : undefined}
+        role="toolbar"
+        aria-label="数据库工具栏"
+      >
         <div className="db-toolbar-group">
           <button
             type="button"
             className={`db-tb-btn${store.sidebarOpen ? ' is-active' : ''}`}
-            title="显隐对象资源管理器"
+            title={`显隐对象资源管理器 (${shortcutBindings.toggle_sidebar})`}
             aria-label="显隐对象资源管理器"
             onClick={() => store.toggleSidebar()}
           >
@@ -2192,8 +3673,16 @@ export function DatabaseWorkspace({
             <FolderPlus size={14} aria-hidden="true" /><span>新建分组</span>
           </button>
           <span className="db-tb-sep" />
-          <button type="button" className="db-tb-btn" onClick={() => openNewQueryTab()}>
+          <button type="button" className="db-tb-btn" title={`新建 SQL 查询 (${shortcutBindings.new_query})`} onClick={() => openNewQueryTab()}>
             <FileCode2 size={14} aria-hidden="true" /><span>新建查询</span>
+          </button>
+          <button
+            type="button"
+            className="db-tb-btn"
+            title={`打开交互式命令行界面 Console (${shortcutBindings.console})`}
+            onClick={() => openConsoleTab(activeConn, activeTab?.database, activeTab?.schema)}
+          >
+            <Terminal size={14} aria-hidden="true" /><span>命令行</span>
           </button>
           <button
             type="button"
@@ -2239,12 +3728,21 @@ export function DatabaseWorkspace({
           <button type="button" className="db-tb-btn" disabled={store.connections.length === 0} onClick={() => openUserAdminTab(activeConn)}>
             <Users size={14} aria-hidden="true" /><span>用户管理</span>
           </button>
-          <button type="button" className="db-tb-btn" disabled={store.connections.length === 0} title="跨连接全局搜索 (Ctrl+Shift+F)" onClick={() => openGlobalSearchTab()}>
+          <button type="button" className="db-tb-btn" disabled={store.connections.length === 0} title={`跨连接全局搜索 (${shortcutBindings.global_search})`} onClick={() => openGlobalSearchTab()}>
             <Search size={14} aria-hidden="true" /><span>全局搜索</span>
           </button>
           <span className="db-tb-sep" />
           <button type="button" className="db-tb-btn" title="ER 数据建模画布" onClick={() => openModelerTab()}>
             <LayoutGrid size={14} aria-hidden="true" /><span>ER 建模</span>
+          </button>
+          <button
+            type="button"
+            className="db-tb-btn"
+            disabled={!activeLiveRelationalConn}
+            title="从实库一键生成 Word/PDF/HTML/Markdown/Excel 数据库设计文档"
+            onClick={() => openDocGeneratorModal()}
+          >
+            <BookOpen size={14} aria-hidden="true" /><span>生成文档</span>
           </button>
           <button type="button" className="db-tb-btn" title="BI 图表与自由网格仪表板" onClick={() => openBiDashboardTab()}>
             <BarChart3 size={14} aria-hidden="true" /><span>BI 图表</span>
@@ -2276,6 +3774,15 @@ export function DatabaseWorkspace({
                 >
                   <span>ER 数据建模画布</span>
                   <LayoutGrid size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!activeLiveRelationalConn}
+                  onClick={() => { setMoreToolsOpen(false); openDocGeneratorModal(); }}
+                >
+                  <span>生成数据库文档 (.docx/PDF/HTML/MD/XLSX)</span>
+                  <BookOpen size={13} aria-hidden="true" />
                 </button>
                 <button
                   type="button"
@@ -2373,7 +3880,7 @@ export function DatabaseWorkspace({
                   role="menuitem"
                   onClick={() => { setMoreToolsOpen(false); openWorkspaceSyncTab('ncx'); }}
                 >
-                  <span>导入 Navicat 连接 (.ncx)</span>
+                  <span>导入 / 导出 Navicat 连接 (.ncx)</span>
                   <Upload size={13} aria-hidden="true" />
                 </button>
                 <button
@@ -2384,6 +3891,24 @@ export function DatabaseWorkspace({
                   <span>团队协同同步 (Git / WebDAV / S3)</span>
                   <FolderGit2 size={13} aria-hidden="true" />
                 </button>
+                <hr />
+                <div className="db-dropdown-header">安全与快捷键</div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => { setMoreToolsOpen(false); setLockSettingsOpen(true); }}
+                >
+                  <span>应用主密码与自动锁屏设置</span>
+                  <Shield size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => { setMoreToolsOpen(false); setShortcutsOpen(true); }}
+                >
+                  <span>自定义快捷键设置</span>
+                  <Keyboard size={13} aria-hidden="true" />
+                </button>
               </div>
             )}
           </div>
@@ -2392,6 +3917,11 @@ export function DatabaseWorkspace({
         <div className="db-toolbar-group">
           {activeConn && (
             <span className="db-safety-pill" title={`${activeConn.name} · ${DB_ENV_META[activeConn.envTag].label}环境`}>
+              <span
+                className="db-conn-color-dot"
+                style={activeConnAccent ? { backgroundColor: activeConnAccent } : undefined}
+                aria-hidden="true"
+              />
               {activeConn.readOnly ? <Lock size={12} aria-hidden="true" /> : <Shield size={12} aria-hidden="true" />}
               <span>{activeConn.readOnly ? '只读保护' : activeConn.safeMode ? '安全模式' : '自由模式'}</span>
               <Badge tone={DB_ENV_META[activeConn.envTag].badgeTone}>{DB_ENV_META[activeConn.envTag].label}</Badge>
@@ -2408,14 +3938,60 @@ export function DatabaseWorkspace({
           <button
             type="button"
             className={`db-tb-btn${store.bottomDockOpen ? ' is-active' : ''}`}
-            title="显隐底部日志/历史/任务/事务面板"
+            title={`显隐底部日志/历史/任务/事务面板 (${shortcutBindings.toggle_bottom_dock})`}
             onClick={() => store.toggleBottomDock()}
           >
             <PanelBottom size={14} aria-hidden="true" />
             {uncommittedSessions.length > 0 && <span className="db-tx-dot" title={`${uncommittedSessions.length} 个未提交事务`} />}
           </button>
-          <button type="button" className="db-tb-btn" onClick={() => setPaletteOpen(true)} title="打开命令面板 (Ctrl+K)">
-            <Command size={14} aria-hidden="true" /><span>命令面板</span><kbd>Ctrl+K</kbd>
+          <button
+            type="button"
+            className={`db-tb-btn${store.rightInspectorOpen ? ' is-active' : ''}`}
+            title={`显隐右侧对象信息面板 (${shortcutBindings.toggle_right_inspector})`}
+            aria-label="显隐右侧对象信息面板"
+            aria-pressed={store.rightInspectorOpen}
+            onClick={() => store.toggleRightInspector()}
+          >
+            <PanelRight size={14} aria-hidden="true" /><span>信息</span>
+          </button>
+          {lockStatus.configured && (
+            <button
+              type="button"
+              className="db-tb-btn"
+              aria-label="立即锁屏"
+              title={`立即锁屏 (${shortcutBindings.lock_workspace})`}
+              onClick={() => void handleTriggerLock()}
+            >
+              <Lock size={14} aria-hidden="true" /><span>锁屏</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className={`db-tb-btn${lockStatus.configured ? ' is-active' : ''}`}
+            aria-label="锁屏设置"
+            title={lockStatus.configured
+              ? `主密码保护已启用${lockStatus.idleTimeoutMin > 0 ? ` · 闲置 ${lockStatus.idleTimeoutMin} 分钟自动锁屏` : ''}`
+              : '配置应用主密码与闲置自动锁定'}
+            onClick={() => setLockSettingsOpen(true)}
+          >
+            <Shield size={14} aria-hidden="true" /><span>锁屏设置</span>
+          </button>
+          <button
+            type="button"
+            className="db-tb-btn"
+            aria-label="自定义快捷键"
+            title="自定义快捷键与速查表"
+            onClick={() => setShortcutsOpen(true)}
+          >
+            <Keyboard size={14} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="db-tb-btn"
+            onClick={() => setPaletteOpen(true)}
+            title={`打开命令面板 (${shortcutBindings.command_palette})`}
+          >
+            <Command size={14} aria-hidden="true" /><span>命令面板</span><kbd>{shortcutBindings.command_palette}</kbd>
           </button>
         </div>
       </header>
@@ -2427,7 +4003,7 @@ export function DatabaseWorkspace({
         </div>
       )}
 
-      {/* 2. Body: Sidebar + Splitter + Central Tab Workspace & Bottom Dock */}
+      {/* 2. Body: Sidebar + Splitter + Central Tab Workspace & Bottom Dock + Right Info Inspector */}
       <div className="db-body">
         {store.sidebarOpen && (
           <>
@@ -2483,10 +4059,29 @@ export function DatabaseWorkspace({
                 objectName: name,
               })}
               onMaintainObject={handleMaintainObject}
+              onRunRoutine={(conn, kind, name, database, schema) => setRoutineRunnerModal({
+                connection: conn,
+                database,
+                schema,
+                kind,
+                name,
+              })}
+              onCreateMongoCollection={(conn, database) => {
+                openMongoTab(conn, database, undefined, 'documents');
+                setMongoCreateCollReq({ connectionId: conn.id, database, nonce: jumpNonce.current++ });
+              }}
+              onCreateOracleObject={(conn, kind, database, schema) => setOracleObjectModal({
+                connection: conn,
+                sessionId: store.connSessionMap[conn.id],
+                database,
+                schema,
+                kind,
+              })}
               onOpenMongo={openMongoTab}
               onOpenRedisDb={(conn, redisDb, subMode) => openRedisTab(conn, redisDb, undefined, subMode)}
               onOpenEs={openEsTab}
               onOpenNewQuery={openNewQueryTab}
+              onOpenConsole={openConsoleTab}
               onOpenImportWizard={(conn, database, schema, table) => setImportModal({ connectionId: conn.id, database, schema, table })}
               onOpenExportWizard={(conn, database, schema, table) => setExportModal({ connectionId: conn.id, database, schema, table })}
               onOpenBackupRestore={(conn, database, tab, restoreMode, backupId) => setBackupModal({
@@ -2504,6 +4099,12 @@ export function DatabaseWorkspace({
               onOpenUserAdmin={(conn) => openUserAdminTab(conn)}
               onOpenGlobalSearch={(connIds) => openGlobalSearchTab(connIds)}
               onOpenModeler={openModelerTab}
+              onOpenDocGenerator={(conn, database, schema, tables) => openDocGeneratorModal({
+                connectionId: conn.id,
+                database: database ?? conn.databaseName,
+                schema,
+                tables,
+              })}
               onOpenBiDashboard={openBiDashboardTab}
               onOpenAutomation={openAutomationTab}
               onOpenWorkspaceSync={openWorkspaceSyncTab}
@@ -2557,13 +4158,14 @@ export function DatabaseWorkspace({
                   const isActivePrimary = store.activeTabId === tab.id;
                   const isActiveSecondary = store.splitMode === 'split-h' && store.secondaryTabId === tab.id;
                   const conn = store.connections.find((c) => c.id === tab.connectionId);
+                  const connColor = getConnectionAccentColor(conn);
                   return (
                     <div
                       key={tab.id}
                       role="tab"
                       aria-selected={isActivePrimary || isActiveSecondary}
-                      className={`db-tab${isActivePrimary ? ' is-active' : ''}${isActiveSecondary ? ' is-secondary' : ''}`}
-                      style={conn ? { borderTopColor: conn.color || DB_ENV_META[conn.envTag].colorHex } : undefined}
+                      className={`db-tab${isActivePrimary ? ' is-active' : ''}${isActiveSecondary ? ' is-secondary' : ''}${connColor ? ' has-conn-accent' : ''}`}
+                      style={connColor ? { borderTopColor: connColor } : undefined}
                       onClick={() => store.activateTab(tab.id)}
                       onAuxClick={(e: ReactMouseEvent) => {
                         if (e.button === 1 && !tab.pinned) {
@@ -2576,10 +4178,26 @@ export function DatabaseWorkspace({
                         setTabContextMenu({ x: Math.min(e.clientX, window.innerWidth - 200), y: Math.min(e.clientY, window.innerHeight - 220), tabId: tab.id });
                       }}
                     >
+                      {connColor && (
+                        <span
+                          className="db-tab-color-dot"
+                          style={{ backgroundColor: connColor }}
+                          aria-hidden="true"
+                        />
+                      )}
                       {tab.pinned && <Pin size={11} aria-hidden="true" className="db-pin-icon" />}
                       {renderTabIcon(tab)}
                       <span className="db-tab-title" title={tab.title}>{tab.title}</span>
                       {'dirty' in tab && tab.dirty && <span className="db-tab-dirty" aria-label="未保存">•</span>}
+                      <button
+                        type="button"
+                        className="db-tab-detach"
+                        title="在独立窗口中打开"
+                        aria-label={`在独立窗口中打开 ${tab.title}`}
+                        onClick={(e) => { e.stopPropagation(); void handleDetachTab(tab); }}
+                      >
+                        <ExternalLink size={11} aria-hidden="true" />
+                      </button>
                       {!tab.pinned && (
                         <button
                           type="button"
@@ -2858,6 +4476,36 @@ export function DatabaseWorkspace({
             )}
           </section>
         </div>
+
+        {store.rightInspectorOpen && (
+          <>
+            <div
+              className="db-v-splitter"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整对象信息面板宽度"
+              onPointerDown={startRightInspectorResize}
+            />
+            <DbInfoInspector
+              api={api}
+              width={store.rightInspectorWidth}
+              connection={inspectorConn}
+              session={inspectorSession}
+              selectedNode={store.selectedNode}
+              objectSummary={inspectorObjectSummary}
+              inspectedObject={store.inspectedObject}
+              linkedHost={inspectorLinkedHost}
+              onClose={() => store.setRightInspectorOpen(false)}
+              onEnsureSession={ensureSession}
+              onOpenTable={openTableTab}
+              onOpenDesigner={(conn, kind, name, database, schema) => openDesignerTab(conn, kind, name, database, schema, false)}
+              onOpenQueryWithSql={(conn, database, schema, sql) => openNewQueryTab(conn, database, schema, sql)}
+              onOpenHostTerminal={onOpenHostTerminal}
+              onOpenHostFiles={onOpenHostFiles}
+              onFocusHostOverview={onFocusHostOverview}
+            />
+          </>
+        )}
       </div>
 
       {/* Tab Context Menu */}
@@ -2877,6 +4525,9 @@ export function DatabaseWorkspace({
             </button>
             <button type="button" role="menuitem" onClick={() => { store.moveTabToSecondary(target.id); setTabContextMenu(undefined); }}>
               <Columns2 size={13} aria-hidden="true" />移至右侧分屏
+            </button>
+            <button type="button" role="menuitem" onClick={() => { setTabContextMenu(undefined); void handleDetachTab(target); }}>
+              <ExternalLink size={13} aria-hidden="true" />在独立窗口中打开
             </button>
             <hr />
             <button type="button" role="menuitem" onClick={() => { store.closeOtherTabs(target.id); setTabContextMenu(undefined); }}>关闭其他标签</button>
@@ -3067,6 +4718,79 @@ export function DatabaseWorkspace({
         />
       )}
 
+      {batchModal && (
+        <BatchOverviewActionModal
+          api={api}
+          action={batchModal}
+          onCancel={() => setBatchModal(undefined)}
+          onCompleted={(summaryText) => {
+            const { connection, database, schema, objectKind } = batchModal;
+            setBatchModal(undefined);
+            useDbStore.getState().pushMessage('success', connection.name, summaryText);
+            void loadChildren(connection, database, schema, objectKind);
+          }}
+          onJobStarted={(jobId, job) => {
+            setBatchModal(undefined);
+            if (job) useDbStore.getState().upsertJob(job);
+            useDbStore.getState().setBottomTab('jobs');
+            useDbStore.getState().pushMessage('info', '批量转储 SQL', `已启动批量转储任务 ${jobId}`);
+          }}
+        />
+      )}
+
+      {routineRunnerModal && (() => {
+        const sid = store.connSessionMap[routineRunnerModal.connection.id];
+        const sess = sid ? store.sessions[sid] : undefined;
+        return (
+          <DbRoutineRunnerModal
+            api={api}
+            connection={routineRunnerModal.connection}
+            session={sess}
+            database={routineRunnerModal.database}
+            schema={routineRunnerModal.schema}
+            kind={routineRunnerModal.kind}
+            name={routineRunnerModal.name}
+            onEnsureSession={async (cid, db) => ensureSession(cid ?? routineRunnerModal.connection.id, db ?? routineRunnerModal.database, 'query')}
+            onSessionChange={(updated) => useDbStore.getState().upsertSession(updated, false)}
+            onClose={() => setRoutineRunnerModal(undefined)}
+            onLog={(level, source, text) => useDbStore.getState().pushMessage(level, source, text)}
+          />
+        );
+      })()}
+
+      {oracleObjectModal && (
+        <OracleEnterpriseObjectModal
+          api={api}
+          state={oracleObjectModal}
+          onCancel={() => setOracleObjectModal(undefined)}
+          onApplied={(summaryText) => {
+            const { connection, database, schema, kind } = oracleObjectModal;
+            setOracleObjectModal(undefined);
+            useDbStore.getState().pushMessage('success', connection.name, summaryText);
+            void loadChildren(connection, database, schema, kind);
+          }}
+        />
+      )}
+
+      {docGenModal && (
+        <DbDocGeneratorModal
+          api={api}
+          connections={store.connections}
+          defaultConnectionId={docGenModal.connectionId}
+          defaultDatabase={docGenModal.database}
+          defaultSchema={docGenModal.schema}
+          defaultTables={docGenModal.tables}
+          onCancel={() => setDocGenModal(undefined)}
+          onGenerated={(summary) => {
+            useDbStore.getState().pushMessage(
+              'success',
+              '数据库文档生成',
+              `已生成 ${summary.fileName}（${summary.tableCount} 张表 / ${summary.viewCount} 个视图 / ${summary.routineCount} 个例程，${bytesLabel(summary.bytesWritten)}）`,
+            );
+          }}
+        />
+      )}
+
       {deleteConnTarget && (
         <Modal
           title={`删除数据库连接 · ${deleteConnTarget.name}`}
@@ -3098,7 +4822,37 @@ export function DatabaseWorkspace({
         />
       )}
 
-      {shortcutsOpen && <ShortcutsModal onCancel={() => setShortcutsOpen(false)} />}
+      {lockSettingsOpen && (
+        <SecurityLockSettingsModal
+          api={api}
+          status={lockStatus}
+          onCancel={() => setLockSettingsOpen(false)}
+          onConfigured={(next) => {
+            updateLockStatus(next);
+            setLockSettingsOpen(false);
+            lastActivityAtRef.current = Date.now();
+            useDbStore.getState().pushMessage(
+              'success',
+              '安全锁屏',
+              next.configured
+                ? `已保存应用主密码保护${next.idleTimeoutMin > 0 ? `（闲置 ${next.idleTimeoutMin} 分钟自动锁屏）` : '（手动锁屏模式）'}。`
+                : '已关闭应用主密码保护。',
+            );
+          }}
+          onLockNow={() => {
+            setLockSettingsOpen(false);
+            void handleTriggerLock();
+          }}
+        />
+      )}
+
+      {shortcutsOpen && (
+        <ShortcutsModal
+          bindings={shortcutBindings}
+          onChangeBindings={setShortcutBindings}
+          onCancel={() => setShortcutsOpen(false)}
+        />
+      )}
     </section>
   );
 }

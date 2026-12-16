@@ -9,14 +9,28 @@ import (
 )
 
 const (
-	defaultPlanTTL = 30 * time.Minute
-	maxCachedPlans = 64
+	defaultPlanTTL           = 30 * time.Minute
+	maxCachedPlans           = 64
+	MaxCachedDiffRowsPerPlan = 50000
 )
+
+// CachedTableDiffRows stores full paginated row diffs for a single table in a data diff plan.
+type CachedTableDiffRows struct {
+	Table          string
+	TargetTable    string
+	MatchKeys      []string
+	Columns        []string
+	ColumnMappings map[string]string
+	Direction      string
+	Rows           []DataDiffRowSample
+	Truncated      bool
+}
 
 // CachedPlan holds a completed schema or data diff plan for downstream sync jobs.
 type CachedPlan struct {
 	PlanID             string
 	Kind               string // "schema" | "data"
+	Direction          string // "source_to_target" | "target_to_source" | "bidirectional"
 	SourceConnectionID string
 	SourceDatabase     string
 	SourceSchema       string
@@ -24,7 +38,9 @@ type CachedPlan struct {
 	TargetDatabase     string
 	TargetSchema       string
 	SchemaResult       *SchemaDiffPlanResult
+	ReverseSchemaItems map[string]SchemaDiffItem
 	DataResult         *DataDiffPlanResult
+	DataRows           map[string]*CachedTableDiffRows
 	ExpiresAt          time.Time
 }
 

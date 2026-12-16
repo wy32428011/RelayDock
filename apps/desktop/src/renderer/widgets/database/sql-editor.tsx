@@ -1,18 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, BarChart3, BookMarked, BookmarkPlus, Check, ChevronDown, ChevronRight, Code2, Copy,
-  Edit3, FileDown, FileUp, GitBranch, Layers, Lock, Play, Plus, RotateCcw, Save, Search,
-  Sparkles, Square, Table2, Trash2, TreePine, Wand2, X,
+  Activity, AlertCircle, AlertTriangle, ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown,
+  BarChart3, BookMarked, BookmarkPlus, Check, CheckCircle2, ChevronDown, ChevronRight, Code2,
+  Columns3, Copy, Download, Edit3, FileDown, FileUp, GitBranch, GitCompareArrows, History,
+  Info, Layers, Lock, Pin, PinOff, Play, Plus, RotateCcw, Save, Search, Sparkles, Square,
+  Table2, Trash2, TreePine, Wand2, X,
 } from 'lucide-react';
-import { Compartment, EditorState } from '@codemirror/state';
-import { EditorView, highlightActiveLine, keymap, lineNumbers } from '@codemirror/view';
-import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
+import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/state';
+import type { Range } from '@codemirror/state';
+import { Decoration, drawSelection, EditorView, highlightActiveLine, hoverTooltip, keymap, lineNumbers } from '@codemirror/view';
+import type { DecorationSet, Tooltip } from '@codemirror/view';
+import { bracketMatching, defaultHighlightStyle, foldGutter, foldKeymap, syntaxHighlighting } from '@codemirror/language';
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
 import { autocompletion } from '@codemirror/autocomplete';
 import { MariaSQL, MySQL, PostgreSQL, SQLite, StandardSQL, sql as sqlLang } from '@codemirror/lang-sql';
 import type { SQLNamespace } from '@codemirror/lang-sql';
 import { json as jsonLang } from '@codemirror/lang-json';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { format as formatSqlLib } from 'sql-formatter';
 import type { SqlLanguage } from 'sql-formatter';
 import type {
@@ -24,10 +29,14 @@ import type {
   DbExplainNode,
   DbQueryDoneEventData,
   DbQueryExplainResult,
+  DbQueryHistoryItem,
   DbQueryNoticeEventData,
+  DbQueryProfileResult,
   DbQueryResultMeta,
   DbQuerySnippet,
   DbSessionSummary,
+  DbSqlDiagnostic,
+  DbSqlDiagnosticSeverity,
 } from '@relaydock/protocol';
 import { extractFaultCode, faultText } from '../../core';
 import { writeClipboardText } from '../../lib/clipboard';
@@ -37,23 +46,416 @@ import type { DbBiSeedFromSql } from './types';
 import {
   bindNamedSqlParams,
   cellDisplaySummary,
+  cellToPlainText,
   DB_ENV_META,
   extractCurrentStatement,
   extractNamedSqlParams,
   getEngineMeta,
   isDangerousConfirmationError,
   isLobRef,
+  sanitizeDefaultFileName,
+  serializeRowsToCsv,
+  serializeRowsToInsertSql,
+  serializeRowsToJson,
+  serializeRowsToTsv,
   type BoundSqlParamValue,
 } from './utils';
 
+type ResultExportFormat = 'csv' | 'json' | 'tsv' | 'sql';
+
 interface ResultSetState {
+  id: string;
+  runSeq: number;
+  executionId: string;
   resultIndex: number;
+  label: string;
+  executedAt: string;
+  sqlSnippet: string;
+  pinned: boolean;
   meta: DbQueryResultMeta;
   rows: DbCellValue[][];
   cursorId?: string;
   hasMore: boolean;
   totalRowsHint?: number;
   edits: Record<number, Record<number, DbCellValue>>;
+}
+
+interface MappedDiagnostic {
+  diag: DbSqlDiagnostic;
+  from: number;
+  to: number;
+}
+
+interface DiagnosticsFieldState {
+  items: MappedDiagnostic[];
+  decorations: DecorationSet;
+}
+
+export interface SideBySideDiffRow {
+  leftLineNo?: number;
+  leftText?: string;
+  leftKind: 'equal' | 'del' | 'empty';
+  rightLineNo?: number;
+  rightText?: string;
+  rightKind: 'equal' | 'add' | 'empty';
+}
+
+export interface SideBySideDiffResult {
+  rows: SideBySideDiffRow[];
+  addedCount: number;
+  removedCount: number;
+  unchangedCount: number;
+}
+
+const LINT_DEBOUNCE_MS = 450;
+const TRANSPOSE_PAGE_SIZE = 50;
+
+const setDiagnosticsEffect = StateEffect.define<DbSqlDiagnostic[]>();
+
+function diagClassForSeverity(severity: DbSqlDiagnosticSeverity): string {
+  switch (severity) {
+    case 'error':
+      return 'db-cm-diag-error';
+    case 'warning':
+      return 'db-cm-diag-warning';
+    default:
+      return 'db-cm-diag-info';
+  }
+}
+
+function severityLabel(severity: DbSqlDiagnosticSeverity): string {
+  switch (severity) {
+    case 'error':
+      return '错误';
+    case 'warning':
+      return '警告';
+    default:
+      return '提示';
+  }
+}
+
+function diagToDocRange(doc: EditorState['doc'], d: DbSqlDiagnostic): { from: number; to: number } | null {
+  if (doc.length === 0 || doc.lines === 0) return null;
+  const startLineNum = Math.min(Math.max(1, Math.floor(d.startLine || 1)), doc.lines);
+  const endLineNum = Math.min(Math.max(startLineNum, Math.floor(d.endLine || startLineNum)), doc.lines);
+  const sLine = doc.line(startLineNum);
+  const eLine = doc.line(endLineNum);
+  const startColOffset = Math.max(0, Math.floor((d.startCol || 1) - 1));
+  const endColOffset = d.endCol && d.endCol > 0 ? Math.floor(d.endCol - 1) : startColOffset + 1;
+
+  let from = Math.min(sLine.to, sLine.from + startColOffset);
+  let to = Math.min(eLine.to, eLine.from + endColOffset);
+  if (to <= from) {
+    to = Math.min(doc.length, from + 1);
+  }
+  if (to <= from && doc.length > 0) {
+    from = Math.max(0, doc.length - 1);
+    to = doc.length;
+  }
+  return from < to ? { from, to } : null;
+}
+
+const diagnosticsField = StateField.define<DiagnosticsFieldState>({
+  create() {
+    return { items: [], decorations: Decoration.none };
+  },
+  update(value, tr) {
+    let nextDiagnostics: DbSqlDiagnostic[] | undefined;
+    for (const effect of tr.effects) {
+      if (effect.is(setDiagnosticsEffect)) {
+        nextDiagnostics = effect.value;
+      }
+    }
+    if (nextDiagnostics !== undefined) {
+      const items: MappedDiagnostic[] = [];
+      for (const diag of nextDiagnostics) {
+        const range = diagToDocRange(tr.state.doc, diag);
+        if (range) {
+          items.push({ diag, from: range.from, to: range.to });
+        }
+      }
+      items.sort((a, b) => a.from - b.from || a.to - b.to);
+      const ranges: Range<Decoration>[] = items.map((item) =>
+        Decoration.mark({
+          class: diagClassForSeverity(item.diag.severity),
+          attributes: {
+            'data-diag-code': item.diag.code,
+            'data-diag-severity': item.diag.severity,
+          },
+        }).range(item.from, item.to),
+      );
+      return {
+        items,
+        decorations: Decoration.set(ranges, true),
+      };
+    }
+
+    if (tr.docChanged && value.items.length > 0) {
+      const nextItems: MappedDiagnostic[] = [];
+      for (const item of value.items) {
+        const from = tr.changes.mapPos(item.from, 1);
+        const to = tr.changes.mapPos(item.to, -1);
+        if (from < to) {
+          nextItems.push({ ...item, from, to });
+        }
+      }
+      return {
+        items: nextItems,
+        decorations: value.decorations.map(tr.changes),
+      };
+    }
+
+    return value;
+  },
+  provide: (field) => EditorView.decorations.from(field, (val) => val.decorations),
+});
+
+const diagnosticHoverTooltip = hoverTooltip((view, pos): Tooltip | null => {
+  const { items } = view.state.field(diagnosticsField);
+  const matched = items.filter((item) => pos >= item.from && pos <= item.to);
+  if (matched.length === 0) return null;
+
+  let minFrom = matched[0].from;
+  let maxTo = matched[0].to;
+  for (const item of matched) {
+    if (item.from < minFrom) minFrom = item.from;
+    if (item.to > maxTo) maxTo = item.to;
+  }
+
+  return {
+    pos: minFrom,
+    end: maxTo,
+    above: true,
+    create() {
+      const dom = document.createElement('div');
+      dom.className = 'db-cm-diag-tooltip';
+      dom.style.maxWidth = '400px';
+      dom.style.padding = '7px 10px';
+      dom.style.borderRadius = '6px';
+      dom.style.fontSize = '12px';
+      dom.style.lineHeight = '1.45';
+      dom.style.display = 'grid';
+      dom.style.gap = '6px';
+
+      for (const { diag } of matched) {
+        const block = document.createElement('div');
+        block.style.display = 'grid';
+        block.style.gap = '2px';
+
+        const header = document.createElement('div');
+        header.style.display = 'flex';
+        header.style.alignItems = 'center';
+        header.style.gap = '6px';
+        header.style.fontWeight = '600';
+
+        const sev = document.createElement('span');
+        sev.textContent = severityLabel(diag.severity);
+        sev.style.color = diag.severity === 'error'
+          ? '#ef4444'
+          : diag.severity === 'warning'
+            ? '#f59e0b'
+            : '#3b82f6';
+        header.appendChild(sev);
+
+        const code = document.createElement('code');
+        code.textContent = diag.code;
+        header.appendChild(code);
+
+        const msg = document.createElement('div');
+        msg.textContent = diag.message;
+
+        block.appendChild(header);
+        block.appendChild(msg);
+
+        if (diag.suggestion) {
+          const sug = document.createElement('div');
+          sug.style.opacity = '0.85';
+          sug.textContent = `建议：${diag.suggestion}`;
+          block.appendChild(sug);
+        }
+
+        dom.appendChild(block);
+      }
+
+      return { dom };
+    },
+  };
+});
+
+/** Pure frontend LCS side-by-side line diff with quadratic-size protection. */
+export function computeSideBySideLineDiff(leftText: string, rightText: string): SideBySideDiffResult {
+  const leftLines = leftText === '' ? [] : leftText.replace(/\r\n/g, '\n').split('\n');
+  const rightLines = rightText === '' ? [] : rightText.replace(/\r\n/g, '\n').split('\n');
+
+  type Op =
+    | { kind: 'equal'; leftLineNo: number; leftText: string; rightLineNo: number; rightText: string }
+    | { kind: 'del'; leftLineNo: number; leftText: string }
+    | { kind: 'add'; rightLineNo: number; rightText: string };
+
+  const ops: Op[] = [];
+
+  // Trim shared prefix and suffix first to speed up large SQL scripts
+  let prefix = 0;
+  const minLen = Math.min(leftLines.length, rightLines.length);
+  while (prefix < minLen && leftLines[prefix] === rightLines[prefix]) {
+    prefix++;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < leftLines.length - prefix
+    && suffix < rightLines.length - prefix
+    && leftLines[leftLines.length - 1 - suffix] === rightLines[rightLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  for (let i = 0; i < prefix; i++) {
+    ops.push({ kind: 'equal', leftLineNo: i + 1, leftText: leftLines[i], rightLineNo: i + 1, rightText: rightLines[i] });
+  }
+
+  const midLeft = leftLines.slice(prefix, leftLines.length - suffix);
+  const midRight = rightLines.slice(prefix, rightLines.length - suffix);
+  const m = midLeft.length;
+  const n = midRight.length;
+
+  if (m === 0 && n === 0) {
+    // Nothing in middle
+  } else if (m * n <= 400_000) {
+    const stride = n + 1;
+    const dp = new Int32Array((m + 1) * stride);
+    for (let i = m - 1; i >= 0; i--) {
+      const rowOffset = i * stride;
+      const nextRowOffset = (i + 1) * stride;
+      for (let j = n - 1; j >= 0; j--) {
+        if (midLeft[i] === midRight[j]) {
+          dp[rowOffset + j] = dp[nextRowOffset + j + 1] + 1;
+        } else {
+          const down = dp[nextRowOffset + j];
+          const right = dp[rowOffset + j + 1];
+          dp[rowOffset + j] = down >= right ? down : right;
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midLeft[i] === midRight[j]) {
+        ops.push({
+          kind: 'equal',
+          leftLineNo: prefix + i + 1,
+          leftText: midLeft[i],
+          rightLineNo: prefix + j + 1,
+          rightText: midRight[j],
+        });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + j + 1]) {
+        ops.push({ kind: 'del', leftLineNo: prefix + i + 1, leftText: midLeft[i] });
+        i++;
+      } else {
+        ops.push({ kind: 'add', rightLineNo: prefix + j + 1, rightText: midRight[j] });
+        j++;
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: 'del', leftLineNo: prefix + i + 1, leftText: midLeft[i] });
+      i++;
+    }
+    while (j < n) {
+      ops.push({ kind: 'add', rightLineNo: prefix + j + 1, rightText: midRight[j] });
+      j++;
+    }
+  } else {
+    // Bounded fallback for gigantic scripts
+    for (let i = 0; i < m; i++) {
+      ops.push({ kind: 'del', leftLineNo: prefix + i + 1, leftText: midLeft[i] });
+    }
+    for (let j = 0; j < n; j++) {
+      ops.push({ kind: 'add', rightLineNo: prefix + j + 1, rightText: midRight[j] });
+    }
+  }
+
+  for (let s = 0; s < suffix; s++) {
+    const li = leftLines.length - suffix + s;
+    const ri = rightLines.length - suffix + s;
+    ops.push({ kind: 'equal', leftLineNo: li + 1, leftText: leftLines[li], rightLineNo: ri + 1, rightText: rightLines[ri] });
+  }
+
+  // Pair contiguous del/add blocks side-by-side
+  const rows: SideBySideDiffRow[] = [];
+  let addedCount = 0;
+  let removedCount = 0;
+  let unchangedCount = 0;
+
+  let idx = 0;
+  while (idx < ops.length) {
+    const op = ops[idx];
+    if (op.kind === 'equal') {
+      unchangedCount++;
+      rows.push({
+        leftLineNo: op.leftLineNo,
+        leftText: op.leftText,
+        leftKind: 'equal',
+        rightLineNo: op.rightLineNo,
+        rightText: op.rightText,
+        rightKind: 'equal',
+      });
+      idx++;
+      continue;
+    }
+
+    const dels: Array<{ lineNo: number; text: string }> = [];
+    const adds: Array<{ lineNo: number; text: string }> = [];
+    while (idx < ops.length && ops[idx].kind !== 'equal') {
+      const cur = ops[idx];
+      if (cur.kind === 'del') {
+        dels.push({ lineNo: cur.leftLineNo, text: cur.leftText });
+        removedCount++;
+      } else if (cur.kind === 'add') {
+        adds.push({ lineNo: cur.rightLineNo, text: cur.rightText });
+        addedCount++;
+      }
+      idx++;
+    }
+    const pairLen = Math.max(dels.length, adds.length);
+    for (let k = 0; k < pairLen; k++) {
+      const d = dels[k];
+      const a = adds[k];
+      rows.push({
+        leftLineNo: d?.lineNo,
+        leftText: d?.text,
+        leftKind: d ? 'del' : 'empty',
+        rightLineNo: a?.lineNo,
+        rightText: a?.text,
+        rightKind: a ? 'add' : 'empty',
+      });
+    }
+  }
+
+  return { rows, addedCount, removedCount, unchangedCount };
+}
+
+function compareCellValues(a: DbCellValue, b: DbCellValue, direction: 'asc' | 'desc'): number {
+  const aNull = a === null || a === undefined;
+  const bNull = b === null || b === undefined;
+  if (aNull && bNull) return 0;
+  if (aNull) return 1;
+  if (bNull) return -1;
+
+  const mult = direction === 'asc' ? 1 : -1;
+  if (typeof a === 'number' && typeof b === 'number') {
+    return (a - b) * mult;
+  }
+  const aText = cellToPlainText(a);
+  const bText = cellToPlainText(b);
+  const aNum = aText.trim() !== '' ? Number(aText) : Number.NaN;
+  const bNum = bText.trim() !== '' ? Number(bText) : Number.NaN;
+  if (Number.isFinite(aNum) && Number.isFinite(bNum)) {
+    return (aNum - bNum) * mult;
+  }
+  return aText.localeCompare(bText, undefined, { numeric: true, sensitivity: 'base' }) * mult;
 }
 
 function isFullTableScanNode(node: DbExplainNode): boolean {
@@ -74,11 +476,34 @@ function findMaxExplainCost(nodes: DbExplainNode[]): number {
   return max;
 }
 
+function formatDurationMsFromSec(sec: number): string {
+  const ms = sec * 1000;
+  if (ms >= 100) return `${ms.toFixed(1)} ms`;
+  if (ms >= 1) return `${ms.toFixed(2)} ms`;
+  return `${ms.toFixed(3)} ms`;
+}
+
+function isKeyStatusDeltaMetric(name: string): boolean {
+  return /^(Handler_read_|Created_tmp_|Sort_|Select_|Innodb_buffer_pool_|Table_locks_)/i.test(name);
+}
+
 function ExplainPlanTreeNode({ node, depth = 0, maxCost }: { node: DbExplainNode; depth?: number; maxCost: number }) {
   const [expanded, setExpanded] = useState(true);
   const fullScan = isFullTableScanNode(node);
   const highCost = typeof node.cost === 'number' && (node.cost >= 1000 || (maxCost >= 200 && node.cost >= maxCost * 0.7));
   const hasChildren = Boolean(node.children && node.children.length > 0);
+
+  const hasSharedBuffers = (
+    node.sharedHitBlocks !== undefined
+    || node.sharedReadBlocks !== undefined
+    || node.sharedDirtiedBlocks !== undefined
+    || node.sharedWrittenBlocks !== undefined
+  );
+  const hasTempBuffers = node.tempReadBlocks !== undefined || node.tempWrittenBlocks !== undefined;
+  const bufferTotal = (node.sharedHitBlocks ?? 0) + (node.sharedReadBlocks ?? 0);
+  const hitRatioPct = hasSharedBuffers && bufferTotal > 0
+    ? ((node.sharedHitBlocks ?? 0) / bufferTotal) * 100
+    : undefined;
 
   return (
     <li className="db-explain-tree-item">
@@ -104,8 +529,27 @@ function ExplainPlanTreeNode({ node, depth = 0, maxCost }: { node: DbExplainNode
           {node.actualRows !== undefined && <span>实际行数: <code>{node.actualRows}</code></span>}
           {node.cost !== undefined && <span>成本: <code>{node.cost}</code></span>}
           {node.actualTimeMs !== undefined && <span>耗时: <code>{node.actualTimeMs} ms</code></span>}
+          {node.loops !== undefined && <span>循环次数: <code>{node.loops}</code></span>}
           {node.extra && <span className="db-muted-chip">{node.extra}</span>}
         </div>
+        {(hasSharedBuffers || hasTempBuffers || node.filter || node.rowsRemovedByFilter !== undefined) && (
+          <div
+            className="db-explain-node-meta"
+            style={{ marginTop: '4px', rowGap: '4px', flexWrap: 'wrap' }}
+          >
+            {node.sharedHitBlocks !== undefined && <span>Shared Hit: <code>{node.sharedHitBlocks}</code></span>}
+            {node.sharedReadBlocks !== undefined && <span>Shared Read: <code>{node.sharedReadBlocks}</code></span>}
+            {node.sharedDirtiedBlocks !== undefined && <span>Shared Dirtied: <code>{node.sharedDirtiedBlocks}</code></span>}
+            {node.sharedWrittenBlocks !== undefined && <span>Shared Written: <code>{node.sharedWrittenBlocks}</code></span>}
+            {hitRatioPct !== undefined && (
+              <span>缓存命中率: <code>{hitRatioPct.toFixed(1)}%</code></span>
+            )}
+            {node.tempReadBlocks !== undefined && <span>Temp Read: <code>{node.tempReadBlocks}</code></span>}
+            {node.tempWrittenBlocks !== undefined && <span>Temp Written: <code>{node.tempWrittenBlocks}</code></span>}
+            {node.filter && <span>过滤条件: <code>{node.filter}</code></span>}
+            {node.rowsRemovedByFilter !== undefined && <span>过滤移除行数: <code>{node.rowsRemovedByFilter}</code></span>}
+          </div>
+        )}
       </div>
       {hasChildren && expanded && (
         <ul className="db-explain-tree-list">
@@ -115,6 +559,1030 @@ function ExplainPlanTreeNode({ node, depth = 0, maxCost }: { node: DbExplainNode
         </ul>
       )}
     </li>
+  );
+}
+
+function ProfileResultPanel({
+  profile,
+  onCopyRaw,
+}: {
+  profile: DbQueryProfileResult;
+  onCopyRaw: (text: string) => void;
+}) {
+  const totalStageSec = useMemo(
+    () => profile.stages.reduce((sum, s) => sum + Math.max(0, s.durationSec), 0),
+    [profile.stages],
+  );
+
+  const sortedStatusDelta = useMemo(() => {
+    const entries = Object.entries(profile.statusDelta ?? {});
+    return entries.sort(([aKey], [bKey]) => {
+      const aHot = isKeyStatusDeltaMetric(aKey) ? 0 : 1;
+      const bHot = isKeyStatusDeltaMetric(bKey) ? 0 : 1;
+      if (aHot !== bHot) return aHot - bHot;
+      return aKey.localeCompare(bKey);
+    });
+  }, [profile.statusDelta]);
+
+  const maxExplainCost = useMemo(
+    () => (profile.explainNodes?.length ? findMaxExplainCost(profile.explainNodes) : 0),
+    [profile.explainNodes],
+  );
+
+  return (
+    <div
+      className="db-profile-panel"
+      aria-label="性能剖析面板"
+      style={{ display: 'grid', gap: '12px', padding: '10px', alignContent: 'start' }}
+    >
+      {/* Top Summary Metrics */}
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          gap: '10px 16px',
+          padding: '8px 10px',
+          borderRadius: '6px',
+          border: '1px solid var(--divider)',
+          background: 'var(--surface-raised)',
+          fontSize: '0.8rem',
+        }}
+      >
+        <Badge tone="info">{getEngineMeta(profile.engine).label}</Badge>
+        <span>总耗时：<strong>{profile.elapsedMs} ms</strong></span>
+        {profile.planningTimeMs !== undefined && (
+          <span>规划耗时：<strong>{profile.planningTimeMs} ms</strong></span>
+        )}
+        {profile.executionTimeMs !== undefined && (
+          <span>执行耗时：<strong>{profile.executionTimeMs} ms</strong></span>
+        )}
+        {profile.stages.length > 0 && (
+          <span className="db-muted-chip">剖析阶段：{profile.stages.length} 项</span>
+        )}
+        {sortedStatusDelta.length > 0 && (
+          <span className="db-muted-chip">状态计数器变化：{sortedStatusDelta.length} 项</span>
+        )}
+      </div>
+
+      {/* MySQL Stages Horizontal Bar Chart + Detail Table */}
+      {profile.stages.length > 0 && (
+        <section style={{ display: 'grid', gap: '8px' }} aria-label="MySQL 阶段耗时分布">
+          <strong style={{ fontSize: '0.8rem' }}>执行阶段耗时占比</strong>
+          <div style={{ display: 'grid', gap: '6px' }}>
+            {profile.stages.map((stage, idx) => {
+              const pct = totalStageSec > 0 ? (Math.max(0, stage.durationSec) / totalStageSec) * 100 : 0;
+              return (
+                <div
+                  key={`${stage.status}-${idx}`}
+                  className="db-profile-stage-bar"
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'minmax(140px, 220px) minmax(120px, 1fr) 92px 58px',
+                    alignItems: 'center',
+                    gap: '8px',
+                    fontSize: '0.76rem',
+                  }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={stage.status}>
+                    {stage.status}
+                  </span>
+                  <div
+                    style={{
+                      height: '12px',
+                      borderRadius: '4px',
+                      background: 'var(--chrome)',
+                      overflow: 'hidden',
+                      border: '1px solid var(--divider)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${Math.min(100, Math.max(pct, stage.durationSec > 0 ? 1.5 : 0))}%`,
+                        height: '100%',
+                        background: pct >= 40 ? '#ef4444' : pct >= 15 ? '#f59e0b' : 'var(--accent)',
+                        borderRadius: '3px',
+                      }}
+                    />
+                  </div>
+                  <code style={{ textAlign: 'right' }}>{formatDurationMsFromSec(stage.durationSec)}</code>
+                  <span style={{ textAlign: 'right', color: 'var(--muted)' }}>{pct.toFixed(1)}%</span>
+                </div>
+              );
+            })}
+          </div>
+
+          <div style={{ overflowX: 'auto' }}>
+            <table className="db-mini-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.75rem' }}>
+              <thead>
+                <tr>
+                  <th>状态</th>
+                  <th>耗时</th>
+                  <th>占比</th>
+                  <th>CPU User / System</th>
+                  <th>上下文切换 (自愿/非自愿)</th>
+                  <th>块 I/O (读/写)</th>
+                  <th>源码函数</th>
+                </tr>
+              </thead>
+              <tbody>
+                {profile.stages.map((stage, idx) => {
+                  const pct = totalStageSec > 0 ? (Math.max(0, stage.durationSec) / totalStageSec) * 100 : 0;
+                  const cpuText = stage.cpuUserSec !== undefined || stage.cpuSystemSec !== undefined
+                    ? `${(stage.cpuUserSec ?? 0).toFixed(6)}s / ${(stage.cpuSystemSec ?? 0).toFixed(6)}s`
+                    : '—';
+                  const ctxText = stage.contextVoluntary !== undefined || stage.contextInvoluntary !== undefined
+                    ? `${stage.contextVoluntary ?? 0} / ${stage.contextInvoluntary ?? 0}`
+                    : '—';
+                  const bioText = stage.blockOpsIn !== undefined || stage.blockOpsOut !== undefined
+                    ? `${stage.blockOpsIn ?? 0} / ${stage.blockOpsOut ?? 0}`
+                    : '—';
+                  return (
+                    <tr key={`${stage.status}-row-${idx}`}>
+                      <td>{stage.status}</td>
+                      <td><code>{formatDurationMsFromSec(stage.durationSec)}</code> ({stage.durationSec.toFixed(6)}s)</td>
+                      <td>{pct.toFixed(1)}%</td>
+                      <td><code>{cpuText}</code></td>
+                      <td><code>{ctxText}</code></td>
+                      <td><code>{bioText}</code></td>
+                      <td><code>{stage.sourceFunction || '—'}</code></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Status Delta Counter Cards */}
+      {sortedStatusDelta.length > 0 && (
+        <section style={{ display: 'grid', gap: '8px' }} aria-label="会话状态计数器差值">
+          <strong style={{ fontSize: '0.8rem' }}>关键计数器差值 (Status Delta)</strong>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))',
+              gap: '8px',
+            }}
+          >
+            {sortedStatusDelta.map(([metric, delta]) => {
+              const hot = isKeyStatusDeltaMetric(metric);
+              return (
+                <div
+                  key={metric}
+                  style={{
+                    padding: '7px 9px',
+                    borderRadius: '6px',
+                    border: hot ? '1px solid var(--accent-line)' : '1px solid var(--divider)',
+                    background: 'var(--field)',
+                    display: 'grid',
+                    gap: '2px',
+                  }}
+                >
+                  <span className="db-muted-chip" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }} title={metric}>
+                    {metric}
+                  </span>
+                  <strong style={{ fontFamily: 'var(--mono)', fontSize: '0.9rem' }}>
+                    {delta > 0 ? `+${delta}` : String(delta)}
+                  </strong>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* PG / Structured Explain Nodes with Buffers & Loops */}
+      {profile.explainNodes && profile.explainNodes.length > 0 && (
+        <section style={{ display: 'grid', gap: '8px' }} aria-label="性能剖析执行计划树">
+          <strong style={{ fontSize: '0.8rem' }}>执行计划与缓冲区 I/O 树 (EXPLAIN ANALYZE / BUFFERS)</strong>
+          <ul className="db-explain-tree-list">
+            {profile.explainNodes.map((node) => (
+              <ExplainPlanTreeNode key={node.id} node={node} maxCost={maxExplainCost} />
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* Raw Output Collapsible */}
+      {profile.rawText && (
+        <details>
+          <summary style={{ cursor: 'pointer', fontSize: '0.78rem', fontWeight: 600 }}>
+            原始剖析输出 (Raw)
+          </summary>
+          <div style={{ display: 'grid', gap: '6px', marginTop: '6px' }}>
+            <div>
+              <button
+                type="button"
+                className="db-tb-btn"
+                onClick={() => onCopyRaw(profile.rawText ?? '')}
+              >
+                <Copy size={12} aria-hidden="true" />复制原始输出
+              </button>
+            </div>
+            <pre className="db-ddl-pre">{profile.rawText}</pre>
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
+interface SqlResultGridProps {
+  resultSet: ResultSetState;
+  engine: DbEngine;
+  readOnly: boolean;
+  savingResult: boolean;
+  onTogglePin: () => void;
+  onSaveEdits: () => void;
+  onFetchMore: () => void;
+  onEditCell: (origRowIndex: number, colIndex: number, nextValue: string) => void;
+  onExportFile: (format: ResultExportFormat, rows: DbCellValue[][]) => void;
+  onCopyFormatted: (format: ResultExportFormat, rows: DbCellValue[][]) => void;
+  onGenerateChart?: (rows: DbCellValue[][]) => void;
+}
+
+function SqlResultGrid({
+  resultSet,
+  readOnly,
+  savingResult,
+  onTogglePin,
+  onSaveEdits,
+  onFetchMore,
+  onEditCell,
+  onExportFile,
+  onCopyFormatted,
+  onGenerateChart,
+}: SqlResultGridProps) {
+  const [viewMode, setViewMode] = useState<'table' | 'transpose'>('table');
+  const [searchText, setSearchText] = useState('');
+  const [sortSpec, setSortSpec] = useState<{ colIndex: number; dir: 'asc' | 'desc' } | null>(null);
+  const [exportFormat, setExportFormat] = useState<ResultExportFormat>('csv');
+  const [transposePage, setTransposePage] = useState(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  // Reset per-view pagination when search/sort/tab changes
+  useEffect(() => {
+    setTransposePage(0);
+  }, [resultSet.id, searchText, sortSpec]);
+
+  const effectiveRows = useMemo(() => {
+    return resultSet.rows.map((row, origIndex) => {
+      const rowEdit = resultSet.edits[origIndex];
+      const cells = rowEdit
+        ? row.map((val, ci) => (ci in rowEdit ? rowEdit[ci] : val))
+        : row;
+      return { origIndex, cells };
+    });
+  }, [resultSet.edits, resultSet.rows]);
+
+  const filteredAndSorted = useMemo(() => {
+    const needle = searchText.trim().toLowerCase();
+    const filtered = needle
+      ? effectiveRows.filter(({ cells }) =>
+          cells.some((val) => {
+            if (val === null || val === undefined) return 'null'.includes(needle);
+            return cellToPlainText(val).toLowerCase().includes(needle);
+          }),
+        )
+      : effectiveRows;
+
+    if (!sortSpec) return filtered;
+    const { colIndex, dir } = sortSpec;
+    return [...filtered].sort((a, b) => compareCellValues(a.cells[colIndex], b.cells[colIndex], dir));
+  }, [effectiveRows, searchText, sortSpec]);
+
+  const exportedRows = useMemo(
+    () => filteredAndSorted.map((item) => item.cells),
+    [filteredAndSorted],
+  );
+
+  const rowVirtualizer = useVirtualizer({
+    count: filteredAndSorted.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 30,
+    overscan: 12,
+    initialRect: { width: 900, height: 360 },
+  });
+
+  const virtualItems = rowVirtualizer.getVirtualItems();
+  const renderedVirtualRows = virtualItems.length > 0
+    ? virtualItems
+    : filteredAndSorted.slice(0, 80).map((_, idx) => ({
+        index: idx,
+        start: idx * 30,
+        size: 30,
+        key: idx,
+      }));
+
+  function toggleSort(colIndex: number) {
+    setSortSpec((prev) => {
+      if (!prev || prev.colIndex !== colIndex) return { colIndex, dir: 'asc' };
+      if (prev.dir === 'asc') return { colIndex, dir: 'desc' };
+      return null;
+    });
+  }
+
+  const totalTransposePages = Math.max(1, Math.ceil(filteredAndSorted.length / TRANSPOSE_PAGE_SIZE));
+  const safeTransposePage = Math.min(transposePage, totalTransposePages - 1);
+  const transposeSlice = filteredAndSorted.slice(
+    safeTransposePage * TRANSPOSE_PAGE_SIZE,
+    (safeTransposePage + 1) * TRANSPOSE_PAGE_SIZE,
+  );
+
+  const formatLabelMap: Record<ResultExportFormat, string> = {
+    csv: 'CSV',
+    json: 'JSON',
+    tsv: 'TSV',
+    sql: 'INSERT SQL',
+  };
+
+  const dirtyEditCount = Object.keys(resultSet.edits).length;
+
+  return (
+    <div className="db-res-grid-wrap">
+      <div className="db-res-grid-bar" style={{ flexWrap: 'wrap' }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+          <span>
+            {searchText.trim()
+              ? `匹配 ${filteredAndSorted.length} / ${resultSet.rows.length} 行`
+              : `共 ${resultSet.rows.length} 行`}
+          </span>
+          {resultSet.pinned && <Badge tone="info">已固定</Badge>}
+          {resultSet.meta.editable && resultSet.meta.editableTable && !readOnly && (
+            <Badge tone="good">含主键，可回写编辑 ({resultSet.meta.editableTable.table})</Badge>
+          )}
+          {sortSpec && (
+            <span className="db-muted-chip">
+              排序：{resultSet.meta.columns[sortSpec.colIndex]?.name} ({sortSpec.dir === 'asc' ? '升序' : '降序'})
+            </span>
+          )}
+        </span>
+
+        <div className="db-toolbar-group" style={{ flexWrap: 'wrap' }}>
+          <label className="rd-search db-inline-search" style={{ minWidth: '150px' }}>
+            <Search size={12} aria-hidden="true" />
+            <input
+              aria-label="结果集快速搜索"
+              placeholder="筛选结果行…"
+              value={searchText}
+              onChange={(e) => setSearchText(e.currentTarget.value)}
+            />
+            {searchText && (
+              <button
+                type="button"
+                className="db-icon-btn"
+                aria-label="清空结果集搜索"
+                onClick={() => setSearchText('')}
+              >
+                <X size={11} aria-hidden="true" />
+              </button>
+            )}
+          </label>
+
+          <div className="db-toolbar-group" role="tablist" aria-label="结果集展示模式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'table'}
+              className={`db-tb-btn${viewMode === 'table' ? ' is-active' : ''}`}
+              onClick={() => setViewMode('table')}
+              title="常规表格视图"
+            >
+              <Table2 size={13} aria-hidden="true" /><span>表格</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'transpose'}
+              className={`db-tb-btn${viewMode === 'transpose' ? ' is-active' : ''}`}
+              onClick={() => setViewMode('transpose')}
+              title="行列转置视图（宽表逐列核对）"
+            >
+              <Columns3 size={13} aria-hidden="true" /><span>转置</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className={`db-tb-btn${resultSet.pinned ? ' is-active' : ''}`}
+            onClick={onTogglePin}
+            title={resultSet.pinned ? '取消固定结果集' : '固定结果集（下次执行 SQL 时保留）'}
+          >
+            {resultSet.pinned ? <PinOff size={13} aria-hidden="true" /> : <Pin size={13} aria-hidden="true" />}
+            <span>{resultSet.pinned ? '取消固定' : '固定结果'}</span>
+          </button>
+
+          {dirtyEditCount > 0 && (
+            <button
+              type="button"
+              className="db-tb-btn is-primary"
+              disabled={savingResult}
+              onClick={onSaveEdits}
+            >
+              {savingResult ? <Spinner /> : <Save size={13} aria-hidden="true" />}
+              保存回写 ({dirtyEditCount})
+            </button>
+          )}
+          {resultSet.hasMore && resultSet.cursorId && (
+            <button type="button" className="db-tb-btn" onClick={onFetchMore}>
+              加载更多行
+            </button>
+          )}
+          {onGenerateChart && resultSet.meta.columns.length > 0 && (
+            <button
+              type="button"
+              className="db-tb-btn is-primary"
+              title="将当前 SQL 与结果集字段一键带入 BI 仪表板生成可视化图表"
+              onClick={() => onGenerateChart(exportedRows)}
+            >
+              <BarChart3 size={13} aria-hidden="true" />生成图表
+            </button>
+          )}
+
+          <select
+            aria-label="结果集导出格式"
+            className="db-tb-select"
+            value={exportFormat}
+            onChange={(e) => setExportFormat(e.currentTarget.value as ResultExportFormat)}
+          >
+            <option value="csv">CSV</option>
+            <option value="json">JSON</option>
+            <option value="tsv">TSV</option>
+            <option value="sql">INSERT SQL</option>
+          </select>
+          <button
+            type="button"
+            className="db-tb-btn"
+            onClick={() => onExportFile(exportFormat, exportedRows)}
+            title={`将当前筛选/排序后的结果集导出为 ${formatLabelMap[exportFormat]} 文件`}
+          >
+            <Download size={13} aria-hidden="true" /><span>导出文件</span>
+          </button>
+          <button
+            type="button"
+            className="db-tb-btn"
+            onClick={() => onCopyFormatted(exportFormat, exportedRows)}
+            title={`复制当前结果集为 ${formatLabelMap[exportFormat]}`}
+          >
+            <Copy size={13} aria-hidden="true" /><span>复制 {formatLabelMap[exportFormat]}</span>
+          </button>
+        </div>
+      </div>
+
+      {viewMode === 'table' ? (
+        <div className="db-grid-scroll" ref={scrollRef}>
+          <table className="db-data-table">
+            <thead>
+              <tr>
+                <th className="db-row-num-th">#</th>
+                {resultSet.meta.columns.map((col, ci) => {
+                  const isSorted = sortSpec?.colIndex === ci;
+                  return (
+                    <th
+                      key={`${col.name}-${ci}`}
+                      aria-sort={isSorted ? (sortSpec.dir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                    >
+                      <button
+                        type="button"
+                        className="db-col-header-btn"
+                        onClick={() => toggleSort(ci)}
+                        title={`按 ${col.name} 本地排序`}
+                      >
+                        <span>{col.name}</span>
+                        <small className="db-col-type">{col.dbType}</small>
+                        {isSorted ? (
+                          sortSpec.dir === 'asc'
+                            ? <ArrowUp size={11} aria-hidden="true" />
+                            : <ArrowDown size={11} aria-hidden="true" />
+                        ) : (
+                          <ArrowUpDown size={11} aria-hidden="true" style={{ opacity: 0.35 }} />
+                        )}
+                      </button>
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+            <tbody>
+              {filteredAndSorted.length === 0 ? (
+                <tr>
+                  <td colSpan={resultSet.meta.columns.length + 1} className="db-empty-cell">
+                    {searchText.trim() ? '无匹配筛选条件的结果行。' : '查询未返回任何数据行。'}
+                  </td>
+                </tr>
+              ) : (
+                <>
+                  {renderedVirtualRows[0] && renderedVirtualRows[0].start > 0 && (
+                    <tr aria-hidden="true">
+                      <td
+                        colSpan={resultSet.meta.columns.length + 1}
+                        style={{ height: renderedVirtualRows[0].start, padding: 0, border: 0 }}
+                      />
+                    </tr>
+                  )}
+                  {renderedVirtualRows.map((vRow) => {
+                    const entry = filteredAndSorted[vRow.index];
+                    if (!entry) return null;
+                    const { origIndex, cells } = entry;
+                    const isDirty = Boolean(resultSet.edits[origIndex]);
+                    return (
+                      <tr key={`${origIndex}-${vRow.index}`} data-index={vRow.index} className={isDirty ? 'is-dirty' : undefined}>
+                        <td className="db-row-num-td">{origIndex + 1}</td>
+                        {cells.map((currentVal, ci) => {
+                          const editableCell = Boolean(resultSet.meta.editable && !readOnly && !isLobRef(currentVal));
+                          return (
+                            <td key={ci}>
+                              {editableCell ? (
+                                <input
+                                  className="db-inline-res-input"
+                                  aria-label={`结果行 ${origIndex + 1} 列 ${resultSet.meta.columns[ci]?.name ?? ci}`}
+                                  value={currentVal === null ? '' : String(currentVal)}
+                                  placeholder={currentVal === null ? 'NULL' : ''}
+                                  onChange={(e) => onEditCell(origIndex, ci, e.currentTarget.value)}
+                                />
+                              ) : currentVal === null ? (
+                                <span className="db-null-tag">NULL</span>
+                              ) : (
+                                cellDisplaySummary(currentVal)
+                              )}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })}
+                  {renderedVirtualRows.length > 0 && (
+                    <tr aria-hidden="true">
+                      <td
+                        colSpan={resultSet.meta.columns.length + 1}
+                        style={{
+                          height: Math.max(
+                            0,
+                            rowVirtualizer.getTotalSize()
+                              - ((renderedVirtualRows[renderedVirtualRows.length - 1]?.start ?? 0)
+                                + (renderedVirtualRows[renderedVirtualRows.length - 1]?.size ?? 30)),
+                          ),
+                          padding: 0,
+                          border: 0,
+                        }}
+                      />
+                    </tr>
+                  )}
+                </>
+              )}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div className="db-grid-scroll" aria-label="结果集转置视图容器">
+          {totalTransposePages > 1 && (
+            <div className="db-res-grid-bar" style={{ background: 'var(--chrome)' }}>
+              <span className="db-muted-chip">
+                转置窗口：第 {safeTransposePage * TRANSPOSE_PAGE_SIZE + 1} –{' '}
+                {Math.min((safeTransposePage + 1) * TRANSPOSE_PAGE_SIZE, filteredAndSorted.length)} 行（共 {filteredAndSorted.length} 行）
+              </span>
+              <div className="db-toolbar-group">
+                <button
+                  type="button"
+                  className="db-tb-btn"
+                  disabled={safeTransposePage <= 0}
+                  onClick={() => setTransposePage((p) => Math.max(0, p - 1))}
+                >
+                  上一批行
+                </button>
+                <button
+                  type="button"
+                  className="db-tb-btn"
+                  disabled={safeTransposePage >= totalTransposePages - 1}
+                  onClick={() => setTransposePage((p) => Math.min(totalTransposePages - 1, p + 1))}
+                >
+                  下一批行
+                </button>
+              </div>
+            </div>
+          )}
+          <table className="db-data-table" aria-label="结果集转置视图">
+            <thead>
+              <tr>
+                <th>字段名</th>
+                <th>类型</th>
+                {transposeSlice.map((entry, idx) => (
+                  <th key={`row-col-${entry.origIndex}-${idx}`}>行 {entry.origIndex + 1}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {resultSet.meta.columns.length === 0 ? (
+                <tr>
+                  <td colSpan={2 + transposeSlice.length} className="db-empty-cell">无可转置的字段。</td>
+                </tr>
+              ) : (
+                resultSet.meta.columns.map((col, ci) => (
+                  <tr key={`${col.name}-tr-${ci}`}>
+                    <th>{col.name}</th>
+                    <td><small className="db-col-type">{col.dbType}</small></td>
+                    {transposeSlice.map((entry, idx) => {
+                      const cellVal = entry.cells[ci] ?? null;
+                      return (
+                        <td key={`${entry.origIndex}-${idx}-${ci}`}>
+                          {cellVal === null ? <span className="db-null-tag">NULL</span> : cellDisplaySummary(cellVal)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ResultSetCompareModal({
+  resultSets,
+  onDismiss,
+}: {
+  resultSets: ResultSetState[];
+  onDismiss: () => void;
+}) {
+  const defaultLeft = resultSets.find((r) => r.pinned)?.id ?? resultSets[0]?.id ?? '';
+  const defaultRight = resultSets.find((r) => r.id !== defaultLeft)?.id ?? resultSets[resultSets.length - 1]?.id ?? '';
+  const [leftId, setLeftId] = useState(defaultLeft);
+  const [rightId, setRightId] = useState(defaultRight);
+  const [onlyDiffs, setOnlyDiffs] = useState(false);
+
+  const leftRs = resultSets.find((r) => r.id === leftId);
+  const rightRs = resultSets.find((r) => r.id === rightId);
+
+  const comparison = useMemo(() => {
+    if (!leftRs || !rightRs) return null;
+    const leftColNames = leftRs.meta.columns.map((c) => c.name);
+    const rightColNames = rightRs.meta.columns.map((c) => c.name);
+    const allColumns = Array.from(new Set([...leftColNames, ...rightColNames]));
+    const leftIdxMap = new Map(leftColNames.map((name, i) => [name, i]));
+    const rightIdxMap = new Map(rightColNames.map((name, i) => [name, i]));
+    const maxRows = Math.max(leftRs.rows.length, rightRs.rows.length);
+
+    let diffRowCount = 0;
+    const rows: Array<{
+      rowIndex: number;
+      hasDiff: boolean;
+      cells: Array<{ col: string; leftVal: string; rightVal: string; changed: boolean }>;
+    }> = [];
+
+    const cap = Math.min(maxRows, 200);
+    for (let r = 0; r < cap; r++) {
+      let hasDiff = false;
+      const cells = allColumns.map((col) => {
+        const li = leftIdxMap.get(col);
+        const ri = rightIdxMap.get(col);
+        const lv = li !== undefined && r < leftRs.rows.length ? cellDisplaySummary(leftRs.rows[r][li]) : '—';
+        const rv = ri !== undefined && r < rightRs.rows.length ? cellDisplaySummary(rightRs.rows[r][ri]) : '—';
+        const changed = lv !== rv;
+        if (changed) hasDiff = true;
+        return { col, leftVal: lv, rightVal: rv, changed };
+      });
+      if (hasDiff) diffRowCount++;
+      rows.push({ rowIndex: r, hasDiff, cells });
+    }
+    return { allColumns, rows, diffRowCount, totalCompared: cap, truncated: maxRows > cap };
+  }, [leftRs, rightRs]);
+
+  const visibleRows = comparison
+    ? (onlyDiffs ? comparison.rows.filter((r) => r.hasDiff) : comparison.rows)
+    : [];
+
+  return (
+    <Modal
+      title="查询结果集对比"
+      description="对比已固定结果集与新查询结果的行数、列结构及单元格差异。"
+      onDismiss={onDismiss}
+      className="db-wide-modal"
+    >
+      <div className="rd-dialog-body" style={{ display: 'grid', gap: '10px' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px' }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <span>左侧结果集</span>
+            <select
+              aria-label="左侧对比结果集"
+              className="db-tb-select"
+              value={leftId}
+              onChange={(e) => setLeftId(e.currentTarget.value)}
+            >
+              {resultSets.map((rs) => (
+                <option key={rs.id} value={rs.id}>
+                  {rs.pinned ? '[已固定] ' : ''}{rs.label} ({rs.rows.length} 行 · {rs.executedAt})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <span>右侧结果集</span>
+            <select
+              aria-label="右侧对比结果集"
+              className="db-tb-select"
+              value={rightId}
+              onChange={(e) => setRightId(e.currentTarget.value)}
+            >
+              {resultSets.map((rs) => (
+                <option key={rs.id} value={rs.id}>
+                  {rs.pinned ? '[已固定] ' : ''}{rs.label} ({rs.rows.length} 行 · {rs.executedAt})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="db-inline-mini-check">
+            <input type="checkbox" checked={onlyDiffs} onChange={(e) => setOnlyDiffs(e.currentTarget.checked)} />
+            <span>仅显示差异行</span>
+          </label>
+        </div>
+
+        {leftRs && rightRs && comparison && (
+          <>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', fontSize: '0.78rem' }}>
+              <Badge tone="neutral">左侧：{leftRs.rows.length} 行 / {leftRs.meta.columns.length} 列</Badge>
+              <Badge tone="info">右侧：{rightRs.rows.length} 行 / {rightRs.meta.columns.length} 列</Badge>
+              <Badge tone={comparison.diffRowCount > 0 ? 'warn' : 'good'}>
+                差异行：{comparison.diffRowCount} / {comparison.totalCompared}
+              </Badge>
+              {comparison.truncated && <span className="db-muted-chip">仅预览前 200 行差异</span>}
+            </div>
+
+            <div style={{ maxHeight: '360px', overflow: 'auto', border: '1px solid var(--divider)', borderRadius: '6px' }}>
+              <table className="db-data-table">
+                <thead>
+                  <tr>
+                    <th className="db-row-num-th">#</th>
+                    {comparison.allColumns.map((col) => <th key={col}>{col}</th>)}
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={comparison.allColumns.length + 1} className="db-empty-cell">
+                        {onlyDiffs ? '两个结果集在比对范围内完全一致。' : '无可比对数据行。'}
+                      </td>
+                    </tr>
+                  ) : (
+                    visibleRows.map((row) => (
+                      <tr key={row.rowIndex}>
+                        <td className="db-row-num-td">{row.rowIndex + 1}</td>
+                        {row.cells.map((cell) => (
+                          <td
+                            key={cell.col}
+                            style={cell.changed ? { background: 'rgba(245, 158, 11, 0.16)', fontWeight: 600 } : undefined}
+                          >
+                            {cell.changed ? `${cell.leftVal} → ${cell.rightVal}` : cell.leftVal}
+                          </td>
+                        ))}
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </div>
+      <footer className="rd-dialog-footer">
+        <button type="button" className="rd-button primary" onClick={onDismiss}>关闭</button>
+      </footer>
+    </Modal>
+  );
+}
+
+function SqlHistoryDiffModal({
+  api,
+  connectionId,
+  currentSql,
+  onLoadToEditor,
+  onDismiss,
+}: {
+  api: Bridge;
+  connectionId: string;
+  currentSql: string;
+  onLoadToEditor: (sqlText: string) => void;
+  onDismiss: () => void;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [historyItems, setHistoryItems] = useState<DbQueryHistoryItem[]>([]);
+  const [leftKey, setLeftKey] = useState<string>('__current__');
+  const [rightKey, setRightKey] = useState<string>('');
+
+  useEffect(() => {
+    let live = true;
+    setLoading(true);
+    setLoadError('');
+    api.call('db.query.history.list', { connectionId, limit: 50 })
+      .then((items) => {
+        if (!live) return;
+        const list = Array.isArray(items) ? items : [];
+        setHistoryItems(list);
+        if (list.length > 0) {
+          setRightKey(list[0].id);
+        }
+      })
+      .catch((cause) => {
+        if (live) setLoadError(faultText(cause));
+      })
+      .finally(() => {
+        if (live) setLoading(false);
+      });
+    return () => { live = false; };
+  }, [api, connectionId]);
+
+  const resolveSql = useCallback((key: string): string => {
+    if (key === '__current__') return currentSql;
+    return historyItems.find((item) => item.id === key)?.sqlPreview ?? '';
+  }, [currentSql, historyItems]);
+
+  const leftSql = resolveSql(leftKey);
+  const rightSql = resolveSql(rightKey);
+
+  const diff = useMemo(
+    () => computeSideBySideLineDiff(leftSql, rightSql),
+    [leftSql, rightSql],
+  );
+
+  function formatHistoryOption(item: DbQueryHistoryItem): string {
+    const statusTag = item.status === 'succeeded' ? '成功' : item.status === 'failed' ? '失败' : '取消';
+    const snippet = item.sqlPreview.replace(/\s+/g, ' ').slice(0, 48);
+    return `[${item.executedAt}] (${statusTag} · ${item.elapsedMs}ms) ${snippet}`;
+  }
+
+  return (
+    <Modal
+      title="SQL 历史版本对比 (Diff)"
+      description="选择任意两条 SQL 历史记录或当前编辑器内容进行逐行 LCS 增删并排对比。"
+      onDismiss={onDismiss}
+      className="db-wide-modal"
+    >
+      <div className="rd-dialog-body" style={{ display: 'grid', gap: '10px' }}>
+        {loadError && <Notice tone="error">{loadError}</Notice>}
+        {loading ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '16px' }}>
+            <Spinner /><span>正在加载 SQL 执行历史…</span>
+          </div>
+        ) : (
+          <>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', gap: '8px', alignItems: 'end' }}>
+              <label style={{ display: 'grid', gap: '4px', fontSize: '0.78rem' }}>
+                <span>左侧版本</span>
+                <select
+                  aria-label="左侧对比 SQL"
+                  className="db-tb-select"
+                  value={leftKey}
+                  onChange={(e) => setLeftKey(e.currentTarget.value)}
+                >
+                  <option value="__current__">当前编辑器 SQL</option>
+                  {historyItems.map((item) => (
+                    <option key={item.id} value={item.id}>{formatHistoryOption(item)}</option>
+                  ))}
+                </select>
+              </label>
+
+              <button
+                type="button"
+                className="db-tb-btn"
+                title="交换左右对比版本"
+                aria-label="交换左右对比版本"
+                onClick={() => {
+                  const prevLeft = leftKey;
+                  setLeftKey(rightKey || '__current__');
+                  setRightKey(prevLeft);
+                }}
+              >
+                <ArrowLeftRight size={14} aria-hidden="true" />
+              </button>
+
+              <label style={{ display: 'grid', gap: '4px', fontSize: '0.78rem' }}>
+                <span>右侧版本</span>
+                <select
+                  aria-label="右侧对比 SQL"
+                  className="db-tb-select"
+                  value={rightKey}
+                  onChange={(e) => setRightKey(e.currentTarget.value)}
+                >
+                  {historyItems.length === 0 && <option value="">（暂无执行历史）</option>}
+                  {historyItems.map((item) => (
+                    <option key={item.id} value={item.id}>{formatHistoryOption(item)}</option>
+                  ))}
+                  <option value="__current__">当前编辑器 SQL</option>
+                </select>
+              </label>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', fontSize: '0.76rem' }}>
+              <Badge tone="good">+{diff.addedCount} 新增行</Badge>
+              <Badge tone="error">-{diff.removedCount} 删除行</Badge>
+              <Badge tone="neutral">{diff.unchangedCount} 相同行</Badge>
+            </div>
+
+            <div
+              className="db-sql-diff-grid"
+              aria-label="SQL 逐行对比视图"
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)',
+                border: '1px solid var(--divider)',
+                borderRadius: '6px',
+                overflow: 'auto',
+                maxHeight: '360px',
+                fontFamily: 'var(--mono)',
+                fontSize: '0.77rem',
+                background: 'var(--field)',
+              }}
+            >
+              {diff.rows.length === 0 ? (
+                <div style={{ gridColumn: '1 / -1', padding: '16px', textAlign: 'center', color: 'var(--muted)' }}>
+                  两侧 SQL 内容均为空。
+                </div>
+              ) : (
+                diff.rows.map((row, idx) => (
+                  <div
+                    key={idx}
+                    style={{ display: 'contents' }}
+                  >
+                    <div
+                      data-diff-side="left"
+                      data-diff-kind={row.leftKind}
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: '36px 18px minmax(0, 1fr)',
+                        padding: '2px 6px',
+                        borderBottom: '1px solid var(--divider)',
+                        borderRight: '1px solid var(--divider)',
+                        background: row.leftKind === 'del'
+                          ? 'rgba(239, 68, 68, 0.16)'
+                          : row.leftKind === 'empty'
+                            ? 'var(--chrome)'
+                            : 'transparent',
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-all',
+                      }}
+                    >
+                      <span style={{ color: 'var(--quiet)', userSelect: 'none' }}>{row.leftLineNo ?? ''}</span>
+                      <span style={{ color: row.leftKind === 'del' ? '#ef4444' : 'var(--quiet)', fontWeight: 700 }}>
+                        {row.leftKind === 'del' ? '-' : ' '}
+                      </span>
+                      <span>{row.leftText ?? ''}</span>
+                    </div>
+                    <div
+                      data-diff-side="right"
+                      data-diff-kind={row.rightKind}
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: '36px 18px minmax(0, 1fr)',
+                        padding: '2px 6px',
+                        borderBottom: '1px solid var(--divider)',
+                        background: row.rightKind === 'add'
+                          ? 'rgba(34, 197, 94, 0.16)'
+                          : row.rightKind === 'empty'
+                            ? 'var(--chrome)'
+                            : 'transparent',
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-all',
+                      }}
+                    >
+                      <span style={{ color: 'var(--quiet)', userSelect: 'none' }}>{row.rightLineNo ?? ''}</span>
+                      <span style={{ color: row.rightKind === 'add' ? '#22c55e' : 'var(--quiet)', fontWeight: 700 }}>
+                        {row.rightKind === 'add' ? '+' : ' '}
+                      </span>
+                      <span>{row.rightText ?? ''}</span>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        )}
+      </div>
+      <footer className="rd-dialog-footer">
+        <button type="button" className="rd-button" onClick={onDismiss}>关闭</button>
+        {leftKey !== '__current__' && leftSql.trim() && (
+          <button
+            type="button"
+            className="rd-button"
+            onClick={() => onLoadToEditor(leftSql)}
+          >
+            载入左侧到编辑器
+          </button>
+        )}
+        <button
+          type="button"
+          className="rd-button primary"
+          disabled={!rightSql.trim()}
+          onClick={() => onLoadToEditor(rightSql)}
+        >
+          载入到编辑器
+        </button>
+      </footer>
+    </Modal>
   );
 }
 
@@ -191,6 +1659,26 @@ const editorBaseTheme = EditorView.theme({
   '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': {
     backgroundColor: 'color-mix(in srgb, var(--accent) 28%, transparent)',
   },
+  '.cm-matchingBracket': {
+    backgroundColor: 'color-mix(in srgb, var(--accent) 22%, transparent)',
+    outline: '1px solid var(--accent-line)',
+    borderRadius: '2px',
+  },
+  '.db-cm-diag-error': {
+    textDecoration: 'underline wavy #ef4444',
+    textUnderlineOffset: '2px',
+    backgroundColor: 'rgba(239, 68, 68, 0.12)',
+  },
+  '.db-cm-diag-warning': {
+    textDecoration: 'underline wavy #f59e0b',
+    textUnderlineOffset: '2px',
+    backgroundColor: 'rgba(245, 158, 11, 0.12)',
+  },
+  '.db-cm-diag-info': {
+    textDecoration: 'underline wavy #3b82f6',
+    textUnderlineOffset: '2px',
+    backgroundColor: 'rgba(59, 130, 246, 0.10)',
+  },
 });
 
 export interface DbSqlEditorProps {
@@ -245,6 +1733,7 @@ export function DbSqlEditor({
   const onChangeSqlRef = useRef(onChangeSql);
   onChangeSqlRef.current = onChangeSql;
 
+  const [docSql, setDocSql] = useState(sql);
   const [editorMode, setEditorMode] = useState<'sql' | 'builder'>(initialMode);
   const [databases, setDatabases] = useState<string[]>([]);
   const [completionIndex, setCompletionIndex] = useState<DbCompletionIndex>();
@@ -257,7 +1746,14 @@ export function DbSqlEditor({
   const [newSnippetDesc, setNewSnippetDesc] = useState('');
   const [newSnippetBody, setNewSnippetBody] = useState('');
 
+  // Live SQL lint state
+  const [diagnostics, setDiagnostics] = useState<DbSqlDiagnostic[]>([]);
+  const [lintBusy, setLintBusy] = useState(false);
+  const [lintExpanded, setLintExpanded] = useState(true);
+  const lintSeqRef = useRef(0);
+
   const [running, setRunning] = useState(false);
+  const [profiling, setProfiling] = useState(false);
   const [activeExecId, setActiveExecId] = useState<string>();
   const [resultSets, setResultSets] = useState<ResultSetState[]>([]);
   const [notices, setNotices] = useState<DbQueryNoticeEventData[]>([]);
@@ -265,11 +1761,14 @@ export function DbSqlEditor({
   const [explainResult, setExplainResult] = useState<DbQueryExplainResult>();
   const [explainViewMode, setExplainViewMode] = useState<'tree' | 'table' | 'raw'>('tree');
   const [explainAnalyze, setExplainAnalyze] = useState(false);
+  const [profileResult, setProfileResult] = useState<DbQueryProfileResult>();
   const [activeResultTab, setActiveResultTab] = useState<string>('messages');
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
   const [txBusy, setTxBusy] = useState(false);
   const [savingResult, setSavingResult] = useState(false);
+  const [historyDiffOpen, setHistoryDiffOpen] = useState(false);
+  const [compareResultsOpen, setCompareResultsOpen] = useState(false);
 
   const [paramModal, setParamModal] = useState<{
     sqlText: string;
@@ -287,13 +1786,15 @@ export function DbSqlEditor({
 
   const activeExecIdRef = useRef<string | undefined>(undefined);
   activeExecIdRef.current = activeExecId;
+  const runSeqRef = useRef(0);
+  const lastExecutedSqlRef = useRef('');
   const executingRef = useRef(false);
   const earlyEventsRef = useRef<Map<string, Array<{ topic: string; data: unknown }>>>(new Map());
 
   const envMeta = DB_ENV_META[connection.envTag];
   const readOnly = Boolean(connection.readOnly || session?.readOnly);
 
-  // Mount CodeMirror 6 once
+  // Mount CodeMirror 6 once with folding, bracket matching, multi-cursor, and live lint decorations
   useEffect(() => {
     const container = editorHostRef.current;
     if (!container) return;
@@ -302,11 +1803,17 @@ export function DbSqlEditor({
       doc: latestSqlRef.current,
       extensions: [
         lineNumbers(),
+        foldGutter(),
         highlightActiveLine(),
         history(),
+        bracketMatching(),
+        EditorState.allowMultipleSelections.of(true),
+        drawSelection(),
         highlightSelectionMatches(),
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         autocompletion(),
+        diagnosticsField,
+        diagnosticHoverTooltip,
         editorBaseTheme,
         EditorView.contentAttributes.of({ 'aria-label': 'SQL 编辑器' }),
         langCompartmentRef.current.of(
@@ -318,11 +1825,13 @@ export function DbSqlEditor({
           ...defaultKeymap,
           ...historyKeymap,
           ...searchKeymap,
+          ...foldKeymap,
         ]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
             const next = update.state.doc.toString();
             latestSqlRef.current = next;
+            setDocSql(next);
             onChangeSqlRef.current(next);
           }
         }),
@@ -340,6 +1849,7 @@ export function DbSqlEditor({
 
   // Sync external SQL changes (e.g. from query history backfill or formatting) into CodeMirror
   useEffect(() => {
+    setDocSql(sql);
     const view = viewRef.current;
     if (!view) return;
     const currentDoc = view.state.doc.toString();
@@ -368,6 +1878,59 @@ export function DbSqlEditor({
     });
   }, [completionIndex, connection.engine, schema]);
 
+  // Real-time debounced SQL lint (450ms)
+  useEffect(() => {
+    const syncCmDiagnostics = (nextList: DbSqlDiagnostic[]) => {
+      const view = viewRef.current;
+      if (!view) return;
+      if (nextList.length === 0 && view.state.field(diagnosticsField).items.length === 0) return;
+      view.dispatch({ effects: setDiagnosticsEffect.of(nextList) });
+    };
+
+    const trimmed = docSql.trim();
+    if (!trimmed) {
+      lintSeqRef.current++;
+      setDiagnostics((prev) => (prev.length === 0 ? prev : []));
+      setLintBusy(false);
+      syncCmDiagnostics([]);
+      return;
+    }
+
+    let live = true;
+    const seq = ++lintSeqRef.current;
+    const timer = window.setTimeout(() => {
+      if (!live) return;
+      setLintBusy(true);
+      api.call('db.query.lint', {
+        engine: connection.engine,
+        sql: docSql,
+        ...(database ? { database } : {}),
+        connectionId: connection.id,
+      })
+        .then((res) => {
+          if (!live || seq !== lintSeqRef.current) return;
+          const list = Array.isArray(res?.diagnostics) ? res.diagnostics : [];
+          setDiagnostics((prev) => (prev.length === 0 && list.length === 0 ? prev : list));
+          syncCmDiagnostics(list);
+        })
+        .catch(() => {
+          if (!live || seq !== lintSeqRef.current) return;
+          setDiagnostics((prev) => (prev.length === 0 ? prev : []));
+          syncCmDiagnostics([]);
+        })
+        .finally(() => {
+          if (live && seq === lintSeqRef.current) {
+            setLintBusy(false);
+          }
+        });
+    }, LINT_DEBOUNCE_MS);
+
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [api, connection.engine, connection.id, database, docSql]);
+
   // Load databases & completion index for current connection
   useEffect(() => {
     let live = true;
@@ -393,13 +1956,35 @@ export function DbSqlEditor({
   const applyQueryEvent = useCallback((topic: string, data: unknown) => {
     if (topic === 'db.query.meta') {
       const meta = data as DbQueryResultMeta;
+      const currentRunSeq = runSeqRef.current;
+      const rsId = `r${currentRunSeq}:${meta.executionId}:${meta.resultIndex}`;
+      const clock = new Date().toTimeString().slice(0, 8);
+      const snippet = lastExecutedSqlRef.current.replace(/\s+/g, ' ').slice(0, 48);
       setResultSets((prev) => {
-        const exists = prev.some((r) => r.resultIndex === meta.resultIndex);
-        if (exists) return prev.map((r) => (r.resultIndex === meta.resultIndex ? { ...r, meta } : r));
-        return [...prev, { resultIndex: meta.resultIndex, meta, rows: [], hasMore: false, edits: {} }];
+        const exists = prev.some((r) => r.id === rsId);
+        if (exists) {
+          return prev.map((r) => (r.id === rsId ? { ...r, meta } : r));
+        }
+        return [
+          ...prev,
+          {
+            id: rsId,
+            runSeq: currentRunSeq,
+            executionId: meta.executionId,
+            resultIndex: meta.resultIndex,
+            label: `结果 ${meta.resultIndex + 1}`,
+            executedAt: clock,
+            sqlSnippet: snippet,
+            pinned: false,
+            meta,
+            rows: [],
+            hasMore: false,
+            edits: {},
+          },
+        ];
       });
       if (meta.hasRows) {
-        setActiveResultTab(`res-${meta.resultIndex}`);
+        setActiveResultTab(`res-${rsId}`);
       }
     } else if (topic === 'db.query.chunk') {
       const chunk = data as {
@@ -410,8 +1995,9 @@ export function DbSqlEditor({
         hasMore: boolean;
         totalRowsHint?: number;
       };
+      const targetId = `r${runSeqRef.current}:${chunk.executionId}:${chunk.resultIndex}`;
       setResultSets((prev) => prev.map((rs) => (
-        rs.resultIndex === chunk.resultIndex
+        rs.id === targetId
           ? {
               ...rs,
               rows: [...rs.rows, ...chunk.rows],
@@ -491,16 +2077,32 @@ export function DbSqlEditor({
     return mode === 'current' ? extractCurrentStatement(full, full.length) : full.trim();
   }
 
+  function jumpToDiagnostic(diag: DbSqlDiagnostic) {
+    const view = viewRef.current;
+    if (!view) return;
+    const range = diagToDocRange(view.state.doc, diag);
+    if (!range) return;
+    view.dispatch({
+      selection: { anchor: range.from, head: range.to },
+      scrollIntoView: true,
+    });
+    view.focus();
+  }
+
   const executeSql = useCallback(async (sqlText: string, confirmedDangerous = false) => {
     const trimmed = sqlText.trim();
     if (!trimmed) {
       setError('请先输入要执行的 SQL 语句。');
       return;
     }
-    // Close any previous cursors
+    // Close cursors only for UNPINNED result sets; preserve pinned result sets!
     for (const rs of resultSetsRef.current) {
-      if (rs.cursorId) void api.call('db.query.closeCursor', { cursorId: rs.cursorId }).catch(() => {});
+      if (!rs.pinned && rs.cursorId) {
+        void api.call('db.query.closeCursor', { cursorId: rs.cursorId }).catch(() => {});
+      }
     }
+    runSeqRef.current += 1;
+    lastExecutedSqlRef.current = trimmed;
     earlyEventsRef.current.clear();
     executingRef.current = true;
     activeExecIdRef.current = undefined;
@@ -508,7 +2110,7 @@ export function DbSqlEditor({
     setRunning(true);
     setError('');
     setFeedback('');
-    setResultSets([]);
+    setResultSets((prev) => prev.filter((rs) => rs.pinned));
     setNotices([]);
     setDoneInfo(undefined);
 
@@ -546,7 +2148,7 @@ export function DbSqlEditor({
       executingRef.current = false;
       setRunning(false);
       const code = extractFaultCode(cause);
-      if (!confirmedDangerous && isDangerousConfirmationError(code)) {
+      if (!confirmedDangerous && (isDangerousConfirmationError(code) || code === 'DANGEROUS_SQL_CONFIRMATION_REQUIRED')) {
         setDangerConfirm({
           sqlText: trimmed,
           reasons: [faultText(cause)],
@@ -612,6 +2214,35 @@ export function DbSqlEditor({
     }
   }
 
+  async function runProfile() {
+    const targetSql = getSelectedOrAllSql('current');
+    if (!targetSql) {
+      setError('请先输入要剖析的 SQL 语句。');
+      return;
+    }
+    setProfiling(true);
+    setError('');
+    try {
+      const activeSession = session ?? await onEnsureSession(connection.id, database);
+      const res = await api.call('db.query.profile', {
+        sessionId: activeSession.sessionId,
+        sql: targetSql,
+        analyze: true,
+      });
+      setProfileResult(res);
+      setActiveResultTab('profile');
+      setFeedback(`性能剖析完成，总耗时 ${res.elapsedMs} ms。`);
+      onLog?.('info', connection.name, `已完成性能剖析（总耗时 ${res.elapsedMs} ms）`);
+    } catch (cause) {
+      const msg = faultText(cause);
+      setError(msg);
+      setActiveResultTab('messages');
+      onLog?.('error', connection.name, msg);
+    } finally {
+      setProfiling(false);
+    }
+  }
+
   async function formatEditorSql() {
     const full = viewRef.current ? viewRef.current.state.doc.toString() : latestSqlRef.current;
     if (!full.trim()) return;
@@ -670,7 +2301,7 @@ export function DbSqlEditor({
     try {
       const chunk = await api.call('db.query.fetchMore', { cursorId: rs.cursorId, maxRows: 500 });
       setResultSets((prev) => prev.map((item) => (
-        item.resultIndex === rs.resultIndex
+        item.id === rs.id
           ? { ...item, rows: [...item.rows, ...chunk.rows], hasMore: chunk.hasMore }
           : item
       )));
@@ -705,7 +2336,7 @@ export function DbSqlEditor({
         confirmed: true,
       });
       setResultSets((prev) => prev.map((item) => {
-        if (item.resultIndex !== rs.resultIndex) return item;
+        if (item.id !== rs.id) return item;
         const nextRows = item.rows.map((row, ri) => {
           const rowEdit = item.edits[ri];
           return rowEdit ? row.map((val, ci) => (ci in rowEdit ? rowEdit[ci] : val)) : row;
@@ -717,6 +2348,67 @@ export function DbSqlEditor({
       setError(faultText(cause));
     } finally {
       setSavingResult(false);
+    }
+  }
+
+  function serializeResultSet(rs: ResultSetState, format: ResultExportFormat, rows: DbCellValue[][]): string {
+    const colNames = rs.meta.columns.map((c) => c.name);
+    switch (format) {
+      case 'csv':
+        return serializeRowsToCsv(colNames, rows);
+      case 'json':
+        return serializeRowsToJson(colNames, rows);
+      case 'tsv':
+        return serializeRowsToTsv(colNames, rows);
+      case 'sql': {
+        const tbl = rs.meta.editableTable?.table || 'query_result';
+        return serializeRowsToInsertSql(tbl, colNames, rows, connection.engine);
+      }
+    }
+  }
+
+  async function handleExportResultSetFile(rs: ResultSetState, format: ResultExportFormat, rows: DbCellValue[][]) {
+    const extMap: Record<ResultExportFormat, string> = {
+      csv: '.csv',
+      json: '.json',
+      tsv: '.tsv',
+      sql: '.sql',
+    };
+    try {
+      const stem = rs.meta.editableTable?.table || `query-result-${rs.resultIndex + 1}`;
+      const defaultName = sanitizeDefaultFileName(stem, extMap[format], 'query-result');
+      const picked = await api.call('dialog.pick', { purpose: 'export', defaultName });
+      if (!picked) return;
+      const content = serializeResultSet(rs, format, rows);
+      await api.call('dialog.export', { token: picked.token, text: content });
+      setFeedback(`已导出 ${rows.length} 行结果至 ${picked.name}。`);
+      onLog?.('success', connection.name, `已导出结果集（${format.toUpperCase()}，${rows.length} 行）至 ${picked.name}`);
+    } catch (cause) {
+      setError(faultText(cause));
+    }
+  }
+
+  function handleCopyResultSetFormatted(rs: ResultSetState, format: ResultExportFormat, rows: DbCellValue[][]) {
+    const content = serializeResultSet(rs, format, rows);
+    void writeClipboardText(api, content).then(() => {
+      setFeedback(`已复制结果集（${format.toUpperCase()}，${rows.length} 行）。`);
+    });
+  }
+
+  function togglePinResultSet(rsId: string) {
+    setResultSets((prev) => prev.map((item) => (
+      item.id === rsId ? { ...item, pinned: !item.pinned } : item
+    )));
+  }
+
+  function closeResultSet(rsId: string) {
+    const target = resultSetsRef.current.find((r) => r.id === rsId);
+    if (target?.cursorId) {
+      void api.call('db.query.closeCursor', { cursorId: target.cursorId }).catch(() => {});
+    }
+    setResultSets((prev) => prev.filter((item) => item.id !== rsId));
+    if (activeResultTab === `res-${rsId}`) {
+      setActiveResultTab('messages');
     }
   }
 
@@ -845,7 +2537,19 @@ export function DbSqlEditor({
     });
   }, [connection.engine, snippetFilter, snippets]);
 
-  const activeResultSet = resultSets.find((rs) => `res-${rs.resultIndex}` === activeResultTab);
+  const diagCounts = useMemo(() => {
+    let errors = 0;
+    let warnings = 0;
+    let infos = 0;
+    for (const d of diagnostics) {
+      if (d.severity === 'error') errors++;
+      else if (d.severity === 'warning') warnings++;
+      else infos++;
+    }
+    return { errors, warnings, infos };
+  }, [diagnostics]);
+
+  const activeResultSet = resultSets.find((rs) => `res-${rs.id}` === activeResultTab);
   const maxExplainCost = useMemo(
     () => (explainResult?.planNodes?.length ? findMaxExplainCost(explainResult.planNodes) : 0),
     [explainResult?.planNodes],
@@ -930,8 +2634,26 @@ export function DbSqlEditor({
             <input type="checkbox" checked={explainAnalyze} onChange={(e) => setExplainAnalyze(e.currentTarget.checked)} />
             <span>ANALYZE</span>
           </label>
+          <button
+            type="button"
+            className="db-tb-btn"
+            disabled={running || profiling}
+            onClick={() => void runProfile()}
+            title="深度性能剖析 (MySQL Profile / PG EXPLAIN ANALYZE BUFFERS)"
+          >
+            {profiling ? <Spinner /> : <Activity size={14} aria-hidden="true" />}
+            <span>性能剖析</span>
+          </button>
           <button type="button" className="db-tb-btn" onClick={() => void formatEditorSql()} title="格式化 SQL">
             <Wand2 size={14} aria-hidden="true" /><span>格式化</span>
+          </button>
+          <button
+            type="button"
+            className="db-tb-btn"
+            onClick={() => setHistoryDiffOpen(true)}
+            title="对比 SQL 执行历史差异"
+          >
+            <History size={14} aria-hidden="true" /><span>历史对比</span>
           </button>
           <span className="db-tb-sep" />
           <select
@@ -998,35 +2720,213 @@ export function DbSqlEditor({
 
       <div className="db-sql-workspace">
         <div className="db-sql-main">
-          <div className="db-cm-container" ref={editorHostRef} hidden={editorMode !== 'sql'} />
-          {editorMode === 'builder' && (
-            <VisualQueryBuilder
-              engine={connection.engine}
-              completionIndex={completionIndex}
-              onCopySql={(genSql) => void writeClipboardText(api, genSql).then(() => setFeedback('已复制生成的 SQL。'))}
-              onApplySql={(genSql, runNow) => {
-                onChangeSql(genSql);
-                setEditorMode('sql');
-                setFeedback('已将可视化查询回填至 SQL 编辑器。');
-                if (runNow) triggerRunSql(genSql);
-              }}
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              minHeight: 0,
+              minWidth: 0,
+              overflow: 'hidden',
+            }}
+          >
+            <div
+              className="db-cm-container"
+              ref={editorHostRef}
+              hidden={editorMode !== 'sql'}
+              style={{ flex: '1 1 0', minHeight: 0 }}
             />
-          )}
+            {editorMode === 'builder' && (
+              <VisualQueryBuilder
+                engine={connection.engine}
+                completionIndex={completionIndex}
+                onCopySql={(genSql) => void writeClipboardText(api, genSql).then(() => setFeedback('已复制生成的 SQL。'))}
+                onApplySql={(genSql, runNow) => {
+                  onChangeSql(genSql);
+                  setEditorMode('sql');
+                  setFeedback('已将可视化查询回填至 SQL 编辑器。');
+                  if (runNow) triggerRunSql(genSql);
+                }}
+              />
+            )}
+
+            {/* Real-time SQL Lint Status Bar & Clickable Diagnostics List */}
+            {editorMode === 'sql' && (
+              <div
+                className="db-sql-lint-bar"
+                aria-label="SQL 实时诊断栏"
+                style={{
+                  borderTop: '1px solid var(--divider)',
+                  borderBottom: '1px solid var(--divider)',
+                  background: 'var(--chrome)',
+                  fontSize: '0.75rem',
+                  flexShrink: 0,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                    padding: '4px 10px',
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    {lintBusy ? (
+                      <span>正在进行实时 SQL 诊断…</span>
+                    ) : diagnostics.length === 0 ? (
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--muted)' }}>
+                        <CheckCircle2 size={12} aria-hidden="true" />
+                        <span>SQL 语法与安全检查通过</span>
+                      </span>
+                    ) : (
+                      <>
+                        {diagCounts.errors > 0 && (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', color: '#ef4444', fontWeight: 600 }}>
+                            <AlertCircle size={12} aria-hidden="true" />{diagCounts.errors} 错误
+                          </span>
+                        )}
+                        {diagCounts.warnings > 0 && (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', color: '#f59e0b', fontWeight: 600 }}>
+                            <AlertTriangle size={12} aria-hidden="true" />{diagCounts.warnings} 警告
+                          </span>
+                        )}
+                        {diagCounts.infos > 0 && (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', color: '#3b82f6', fontWeight: 600 }}>
+                            <Info size={12} aria-hidden="true" />{diagCounts.infos} 提示
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </span>
+
+                  {diagnostics.length > 0 && (
+                    <button
+                      type="button"
+                      className="db-tb-btn"
+                      onClick={() => setLintExpanded((v) => !v)}
+                    >
+                      {lintExpanded ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+                      <span>{lintExpanded ? '收起诊断' : `展开诊断 (${diagnostics.length})`}</span>
+                    </button>
+                  )}
+                </div>
+
+                {diagnostics.length > 0 && lintExpanded && (
+                  <ul
+                    aria-label="SQL 实时诊断列表"
+                    style={{
+                      listStyle: 'none',
+                      margin: 0,
+                      padding: '0 8px 6px',
+                      display: 'grid',
+                      gap: '3px',
+                      maxHeight: '112px',
+                      overflowY: 'auto',
+                    }}
+                  >
+                    {diagnostics.map((d, idx) => (
+                      <li key={`${d.code}-${d.startLine}-${d.startCol}-${idx}`}>
+                        <button
+                          type="button"
+                          onClick={() => jumpToDiagnostic(d)}
+                          style={{
+                            width: '100%',
+                            display: 'flex',
+                            alignItems: 'baseline',
+                            gap: '8px',
+                            textAlign: 'left',
+                            padding: '3px 6px',
+                            border: '1px solid transparent',
+                            borderRadius: '4px',
+                            background: 'var(--surface)',
+                            color: 'var(--text)',
+                            cursor: 'pointer',
+                            fontSize: '0.74rem',
+                          }}
+                          title="点击跳转到编辑器对应行列"
+                        >
+                          <Badge tone={d.severity === 'error' ? 'error' : d.severity === 'warning' ? 'warn' : 'info'}>
+                            {severityLabel(d.severity)}
+                          </Badge>
+                          <code style={{ color: 'var(--muted)', whiteSpace: 'nowrap' }}>
+                            L{d.startLine}:{d.startCol}
+                          </code>
+                          <code style={{ whiteSpace: 'nowrap' }}>{d.code}</code>
+                          <span>{d.message}</span>
+                          {d.suggestion && (
+                            <span style={{ color: 'var(--muted)' }}>（建议：{d.suggestion}）</span>
+                          )}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="db-results-panel">
-            <div className="db-results-tabs" role="tablist" aria-label="查询结果标签">
-              {resultSets.map((rs) => (
-                <button
-                  key={rs.resultIndex}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeResultTab === `res-${rs.resultIndex}`}
-                  className={`db-res-tab${activeResultTab === `res-${rs.resultIndex}` ? ' is-active' : ''}`}
-                  onClick={() => setActiveResultTab(`res-${rs.resultIndex}`)}
-                >
-                  结果 {rs.resultIndex + 1} ({rs.rows.length}{rs.hasMore ? '+' : ''})
-                </button>
-              ))}
+            <div className="db-results-tabs" role="tablist" aria-label="查询结果标签" style={{ flexWrap: 'wrap' }}>
+              {resultSets.map((rs) => {
+                const tabId = `res-${rs.id}`;
+                const isActive = activeResultTab === tabId;
+                return (
+                  <div
+                    key={rs.id}
+                    className={`db-res-tab${isActive ? ' is-active' : ''}${rs.pinned ? ' db-result-pinned' : ''}`}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      padding: '0 4px 0 0',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => setActiveResultTab(tabId)}
+                      style={{
+                        border: 0,
+                        background: 'transparent',
+                        color: 'inherit',
+                        font: 'inherit',
+                        cursor: 'pointer',
+                        padding: '3px 6px 3px 9px',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                      }}
+                    >
+                      {rs.pinned && <Pin size={11} aria-hidden="true" />}
+                      <span>
+                        {rs.label} ({rs.rows.length}{rs.hasMore ? '+' : ''})
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="db-icon-btn"
+                      aria-label={rs.pinned ? `取消固定 ${rs.label}` : `固定 ${rs.label}`}
+                      title={rs.pinned ? '取消固定此结果集' : '固定此结果集'}
+                      onClick={() => togglePinResultSet(rs.id)}
+                    >
+                      {rs.pinned ? <PinOff size={11} aria-hidden="true" /> : <Pin size={11} aria-hidden="true" />}
+                    </button>
+                    {rs.pinned && (
+                      <button
+                        type="button"
+                        className="db-icon-btn"
+                        aria-label={`关闭 ${rs.label}`}
+                        title="关闭此已固定结果集"
+                        onClick={() => closeResultSet(rs.id)}
+                      >
+                        <X size={11} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
               <button
                 type="button"
                 role="tab"
@@ -1045,6 +2945,28 @@ export function DbSqlEditor({
                   onClick={() => setActiveResultTab('explain')}
                 >
                   执行计划 (EXPLAIN)
+                </button>
+              )}
+              {profileResult && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeResultTab === 'profile'}
+                  className={`db-res-tab${activeResultTab === 'profile' ? ' is-active' : ''}`}
+                  onClick={() => setActiveResultTab('profile')}
+                >
+                  性能剖析 (Profile)
+                </button>
+              )}
+              {resultSets.length >= 2 && (
+                <button
+                  type="button"
+                  className="db-tb-btn"
+                  style={{ marginInlineStart: 'auto' }}
+                  onClick={() => setCompareResultsOpen(true)}
+                  title="对比已固定与新查询结果集"
+                >
+                  <GitCompareArrows size={12} aria-hidden="true" /><span>对比结果集</span>
                 </button>
               )}
             </div>
@@ -1154,111 +3076,42 @@ export function DbSqlEditor({
                 </div>
               )}
 
+              {activeResultTab === 'profile' && profileResult && (
+                <ProfileResultPanel
+                  profile={profileResult}
+                  onCopyRaw={(raw) => void writeClipboardText(api, raw).then(() => setFeedback('已复制性能剖析原始输出。'))}
+                />
+              )}
+
               {activeResultSet && (
-                <div className="db-res-grid-wrap">
-                  <div className="db-res-grid-bar">
-                    <span>
-                      共 {activeResultSet.rows.length} 行
-                      {activeResultSet.meta.editable && activeResultSet.meta.editableTable && !readOnly && (
-                        <> · <Badge tone="good">含主键，可回写编辑 ({activeResultSet.meta.editableTable.table})</Badge></>
-                      )}
-                    </span>
-                    <div className="db-toolbar-group">
-                      {Object.keys(activeResultSet.edits).length > 0 && (
-                        <button
-                          type="button"
-                          className="db-tb-btn is-primary"
-                          disabled={savingResult}
-                          onClick={() => void saveResultEdits(activeResultSet)}
-                        >
-                          {savingResult ? <Spinner /> : <Save size={13} aria-hidden="true" />}
-                          保存回写 ({Object.keys(activeResultSet.edits).length})
-                        </button>
-                      )}
-                      {activeResultSet.hasMore && activeResultSet.cursorId && (
-                        <button type="button" className="db-tb-btn" onClick={() => void fetchMoreRows(activeResultSet)}>
-                          加载更多行
-                        </button>
-                      )}
-                      {onGenerateChart && activeResultSet.meta.columns.length > 0 && (
-                        <button
-                          type="button"
-                          className="db-tb-btn is-primary"
-                          title="将当前 SQL 与结果集字段一键带入 BI 仪表板生成可视化图表"
-                          onClick={() => onGenerateChart({
-                            connectionId: connection.id,
-                            database,
-                            schema,
-                            sql: (latestSqlRef.current || sql).trim(),
-                            columns: activeResultSet.meta.columns,
-                            rows: activeResultSet.rows,
-                            title: `${connection.name}${database ? ` / ${database}` : ''} · SQL 结果图表`,
-                          })}
-                        >
-                          <BarChart3 size={13} aria-hidden="true" />生成图表
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="db-tb-btn"
-                        onClick={() => {
-                          const header = activeResultSet.meta.columns.map((c) => c.name).join('\t');
-                          const body = activeResultSet.rows.map((r) => r.map((v) => (v === null ? 'NULL' : String(isLobRef(v) ? v.preview : v))).join('\t')).join('\n');
-                          void writeClipboardText(api, `${header}\n${body}`).then(() => setFeedback('已复制结果集（TSV）。'));
-                        }}
-                      >
-                        <Copy size={13} aria-hidden="true" />复制 TSV
-                      </button>
-                    </div>
-                  </div>
-                  <div className="db-grid-scroll">
-                    <table className="db-data-table">
-                      <thead>
-                        <tr>
-                          <th className="db-row-num-th">#</th>
-                          {activeResultSet.meta.columns.map((col, ci) => (
-                            <th key={`${col.name}-${ci}`}>{col.name} <small className="db-col-type">{col.dbType}</small></th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {activeResultSet.rows.map((row, ri) => (
-                          <tr key={ri} className={activeResultSet.edits[ri] ? 'is-dirty' : undefined}>
-                            <td className="db-row-num-td">{ri + 1}</td>
-                            {row.map((val, ci) => {
-                              const currentVal = activeResultSet.edits[ri] && ci in activeResultSet.edits[ri] ? activeResultSet.edits[ri][ci] : val;
-                              const editableCell = Boolean(activeResultSet.meta.editable && !readOnly && !isLobRef(currentVal));
-                              return (
-                                <td key={ci}>
-                                  {editableCell ? (
-                                    <input
-                                      className="db-inline-res-input"
-                                      aria-label={`结果行 ${ri + 1} 列 ${activeResultSet.meta.columns[ci]?.name ?? ci}`}
-                                      value={currentVal === null ? '' : String(currentVal)}
-                                      placeholder={currentVal === null ? 'NULL' : ''}
-                                      onChange={(e) => {
-                                        const nextVal = e.currentTarget.value;
-                                        setResultSets((prev) => prev.map((item) => {
-                                          if (item.resultIndex !== activeResultSet.resultIndex) return item;
-                                          const rowEdits = { ...(item.edits[ri] ?? {}), [ci]: nextVal };
-                                          return { ...item, edits: { ...item.edits, [ri]: rowEdits } };
-                                        }));
-                                      }}
-                                    />
-                                  ) : currentVal === null ? (
-                                    <span className="db-null-tag">NULL</span>
-                                  ) : (
-                                    cellDisplaySummary(currentVal)
-                                  )}
-                                </td>
-                              );
-                            })}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
+                <SqlResultGrid
+                  key={activeResultSet.id}
+                  resultSet={activeResultSet}
+                  engine={connection.engine}
+                  readOnly={readOnly}
+                  savingResult={savingResult}
+                  onTogglePin={() => togglePinResultSet(activeResultSet.id)}
+                  onSaveEdits={() => void saveResultEdits(activeResultSet)}
+                  onFetchMore={() => void fetchMoreRows(activeResultSet)}
+                  onEditCell={(origRowIndex, colIndex, nextVal) => {
+                    setResultSets((prev) => prev.map((item) => {
+                      if (item.id !== activeResultSet.id) return item;
+                      const rowEdits = { ...(item.edits[origRowIndex] ?? {}), [colIndex]: nextVal };
+                      return { ...item, edits: { ...item.edits, [origRowIndex]: rowEdits } };
+                    }));
+                  }}
+                  onExportFile={(fmt, rows) => void handleExportResultSetFile(activeResultSet, fmt, rows)}
+                  onCopyFormatted={(fmt, rows) => handleCopyResultSetFormatted(activeResultSet, fmt, rows)}
+                  onGenerateChart={onGenerateChart ? (rows) => onGenerateChart({
+                    connectionId: connection.id,
+                    database,
+                    schema,
+                    sql: (latestSqlRef.current || sql).trim(),
+                    columns: activeResultSet.meta.columns,
+                    rows,
+                    title: `${connection.name}${database ? ` / ${database}` : ''} · SQL 结果图表`,
+                  }) : undefined}
+                />
               )}
             </div>
           </div>
@@ -1333,6 +3186,29 @@ export function DbSqlEditor({
           </aside>
         )}
       </div>
+
+      {/* SQL History Diff Modal */}
+      {historyDiffOpen && (
+        <SqlHistoryDiffModal
+          api={api}
+          connectionId={connection.id}
+          currentSql={viewRef.current ? viewRef.current.state.doc.toString() : latestSqlRef.current}
+          onLoadToEditor={(nextSql) => {
+            onChangeSql(nextSql);
+            setHistoryDiffOpen(false);
+            setFeedback('已将所选历史 SQL 载入编辑器。');
+          }}
+          onDismiss={() => setHistoryDiffOpen(false)}
+        />
+      )}
+
+      {/* Pinned / Multiple Result Set Compare Modal */}
+      {compareResultsOpen && resultSets.length >= 2 && (
+        <ResultSetCompareModal
+          resultSets={resultSets}
+          onDismiss={() => setCompareResultsOpen(false)}
+        />
+      )}
 
       {/* Parameterized Query Binding Modal */}
       {paramModal && (

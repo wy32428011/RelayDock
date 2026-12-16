@@ -306,3 +306,118 @@ func TestBIWorkspacesQueriesLocalFileAggregationsAndOfflineReport(t *testing.T) 
 		t.Fatalf("expected ExportReport to reject SVG containing <script>")
 	}
 }
+
+func TestBICalcFieldNullifAndProfitRateTemplate(t *testing.T) {
+	// 1. Direct expression evaluation: exact built-in frontend template for profit_rate.
+	expr, err := bi.CompileCalcExpr("round((revenue - cost) / nullif(revenue, 0) * 100, 2)")
+	if err != nil {
+		t.Fatalf("CompileCalcExpr(profit_rate) failed: %v", err)
+	}
+	colIdx := map[string]int{"revenue": 0, "cost": 1}
+
+	if got := expr.Eval([]any{300.0, 100.0}, colIdx); got != float64(66.67) {
+		t.Fatalf("expected profit_rate=66.67 for revenue=300 cost=100, got %#v", got)
+	}
+	if got := expr.Eval([]any{200.0, 50.0}, colIdx); got != float64(75) {
+		t.Fatalf("expected profit_rate=75 for revenue=200 cost=50, got %#v", got)
+	}
+	if got := expr.Eval([]any{0.0, 50.0}, colIdx); got != nil {
+		t.Fatalf("expected profit_rate=nil when revenue==0, got %#v", got)
+	}
+	if got := expr.Eval([]any{int64(0), int64(20)}, colIdx); got != nil {
+		t.Fatalf("expected profit_rate=nil when int64 revenue==0, got %#v", got)
+	}
+
+	// 2. String and null semantics of nullif(a, b).
+	strExpr, err := bi.CompileCalcExpr("nullif(tag, 'N/A')")
+	if err != nil {
+		t.Fatalf("CompileCalcExpr(nullif string) failed: %v", err)
+	}
+	strCols := map[string]int{"tag": 0}
+	if got := strExpr.Eval([]any{"N/A"}, strCols); got != nil {
+		t.Fatalf("expected nullif('N/A', 'N/A') == nil, got %#v", got)
+	}
+	if got := strExpr.Eval([]any{"VIP"}, strCols); got != "VIP" {
+		t.Fatalf("expected nullif('VIP', 'N/A') == 'VIP', got %#v", got)
+	}
+	if got := strExpr.Eval([]any{nil}, strCols); got != nil {
+		t.Fatalf("expected nullif(nil, 'N/A') == nil, got %#v", got)
+	}
+	nullBExpr, err := bi.CompileCalcExpr("nullif(revenue, null)")
+	if err != nil {
+		t.Fatalf("CompileCalcExpr(nullif null) failed: %v", err)
+	}
+	if got := nullBExpr.Eval([]any{123.0, 0.0}, colIdx); got != float64(123) {
+		t.Fatalf("expected nullif(123, null) == 123, got %#v", got)
+	}
+
+	// 3. Arity enforcement (must be exactly 2 arguments).
+	for _, bad := range []string{"nullif(revenue)", "nullif(revenue, 0, 1)", "nullif()"} {
+		_, cErr := bi.CompileCalcExpr(bad)
+		var f *rpc.Fault
+		if !errors.As(cErr, &f) || f.Code != "BAD_PARAMS" {
+			t.Fatalf("expected BAD_PARAMS for %q, got %v", bad, cErr)
+		}
+	}
+
+	// 4. End-to-end QueryDatasource against real SQLite with positive-revenue and zero-revenue rows.
+	ctx := context.Background()
+	svc, st, workDir := setupBIEnv(t)
+	dbPath := filepath.Join(workDir, "bi_nullif.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE pnl (id INTEGER PRIMARY KEY, dept TEXT NOT NULL, revenue REAL NOT NULL, cost REAL NOT NULL);`,
+		`INSERT INTO pnl (id, dept, revenue, cost) VALUES (1, 'A', 300.0, 100.0), (2, 'B', 0.0, 40.0), (3, 'C', 200.0, 50.0);`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = db.Close()
+
+	conn, err := st.SaveDbConnection(ctx, state.DbConnection{
+		Name:          "BI Nullif SQLite",
+		Engine:        "sqlite",
+		EnvTag:        "dev",
+		FilePath:      dbPath,
+		AuthMode:      "none",
+		TransportMode: "direct",
+		TlsMode:       "disabled",
+	}, state.DbConnectionSecrets{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := svc.QueryDatasource(ctx, bi.DatasourceQueryParams{
+		ConnectionID: conn.ID,
+		SourceType:   "db_query",
+		SQL:          "SELECT dept, revenue, cost FROM pnl ORDER BY id",
+		CalculatedFields: []bi.Field{
+			{
+				Name:       "profit_rate",
+				DataType:   "decimal",
+				Role:       "measure",
+				Expression: "round((revenue - cost) / nullif(revenue, 0) * 100, 2)",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("QueryDatasource with profit_rate nullif template failed: %v", err)
+	}
+	if len(res.Rows) != 3 || len(res.Columns) != 4 || res.Columns[3].Name != "profit_rate" {
+		t.Fatalf("unexpected columns/rows: cols=%+v rows=%+v", res.Columns, res.Rows)
+	}
+	if res.Rows[0][3] != float64(66.67) {
+		t.Fatalf("dept A expected profit_rate=66.67, got %#v", res.Rows[0][3])
+	}
+	if res.Rows[1][3] != nil {
+		t.Fatalf("dept B (revenue=0) expected profit_rate=nil, got %#v", res.Rows[1][3])
+	}
+	if res.Rows[2][3] != float64(75) {
+		t.Fatalf("dept C expected profit_rate=75, got %#v", res.Rows[2][3])
+	}
+}
+

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   AlertTriangle, Check, Command, Container, Copy, Database, Download, FileCode2,
-  FolderPlus, Play, Radar, Search, Server, Trash2, Upload,
+  FolderPlus, Keyboard, Play, Radar, RotateCcw, Search, Server, Trash2, Upload,
 } from 'lucide-react';
 import type {
   Bridge,
@@ -17,6 +17,18 @@ import type {
 import { endpoint, faultText, requestKey } from '../../core';
 import { writeClipboardText } from '../../lib/clipboard';
 import { Badge, EmptyState, Modal, Notice, Spinner } from '../../ui';
+import {
+  DB_SHORTCUT_ACTIONS,
+  findShortcutConflicts,
+  formatKeyCombo,
+  getShortcutConflictMap,
+  isValidShortcutCombo,
+  loadShortcuts,
+  resetShortcuts,
+  saveShortcuts,
+  type DbShortcutActionId,
+  type DbShortcutBindings,
+} from './shortcuts';
 import { DB_OBJECT_KIND_LABELS, getEngineMeta, sanitizeDefaultFileName } from './utils';
 
 export function DiscoverDbModal({
@@ -183,6 +195,11 @@ export function SqlJobModal({
   const [token, setToken] = useState(initialToken ?? '');
   const [pickedName, setPickedName] = useState(initialPickedName ?? '');
   const [includeData, setIncludeData] = useState(true);
+  const [includeViews, setIncludeViews] = useState(true);
+  const [includeRoutines, setIncludeRoutines] = useState(true);
+  const [includeTriggers, setIncludeTriggers] = useState(true);
+  const [includeEvents, setIncludeEvents] = useState(true);
+  const [includeSequences, setIncludeSequences] = useState(true);
   const [continueOnError, setContinueOnError] = useState(false);
   const [validation, setValidation] = useState<{ ok: boolean; summary: string; warnings?: string[]; destructive?: boolean }>();
   const [busy, setBusy] = useState(false);
@@ -224,7 +241,26 @@ export function SqlJobModal({
       ...(executionLocation === 'local'
         ? (isDump ? { outputToken: token } : { sourceToken: token })
         : { remoteHostId, remotePath: remotePath.trim(), overwriteConfirmed }),
-      ...(isDump ? { options: { includeData } } : { continueOnError }),
+      ...(isDump
+        ? {
+            options: {
+              includeData,
+              includeViews,
+              includeRoutines,
+              includeTriggers,
+              includeEvents,
+              includeSequences,
+            },
+            backupOptions: {
+              includeData,
+              includeViews,
+              includeRoutines,
+              includeTriggers,
+              includeEvents,
+              includeSequences,
+            },
+          }
+        : { continueOnError }),
       confirmed: true,
     };
   }
@@ -284,7 +320,7 @@ export function SqlJobModal({
     <Modal
       title={isDump ? '转储 SQL 文件' : '运行 SQL 文件'}
       description={isDump
-        ? '通过持久化后台任务流式导出结构与数据为 .sql 文件，支持进度追踪、取消与日志复查。'
+        ? '通过持久化后台任务流式导出表结构、数据及视图/例程/触发器/事件/序列为 .sql 文件，支持进度追踪、取消与日志复查。'
         : '通过持久化后台任务流式分句执行超大 .sql 脚本，避免占用主线程与内存溢出。'}
       onDismiss={onCancel}
       busy={busy}
@@ -350,10 +386,35 @@ export function SqlJobModal({
           )}
 
           {isDump ? (
-            <label className="rd-check">
-              <input type="checkbox" checked={includeData} disabled={busy} onChange={(e) => setIncludeData(e.currentTarget.checked)} />
-              同时转储表结构与数据（取消勾选则仅转储 DDL 结构）
-            </label>
+            <div className="db-subform">
+              <label className="rd-check">
+                <input type="checkbox" checked={includeData} disabled={busy} onChange={(e) => setIncludeData(e.currentTarget.checked)} />
+                同时转储表结构与数据（取消勾选则仅转储 DDL 结构）
+              </label>
+              <span className="db-field-label">全对象转储范围</span>
+              <div className="db-inline-checks">
+                <label className="rd-check">
+                  <input type="checkbox" aria-label="转储包含视图" checked={includeViews} disabled={busy} onChange={(e) => setIncludeViews(e.currentTarget.checked)} />
+                  视图 (Views)
+                </label>
+                <label className="rd-check">
+                  <input type="checkbox" aria-label="转储包含函数与存储过程" checked={includeRoutines} disabled={busy} onChange={(e) => setIncludeRoutines(e.currentTarget.checked)} />
+                  函数与存储过程 (Routines)
+                </label>
+                <label className="rd-check">
+                  <input type="checkbox" aria-label="转储包含触发器" checked={includeTriggers} disabled={busy} onChange={(e) => setIncludeTriggers(e.currentTarget.checked)} />
+                  触发器 (Triggers)
+                </label>
+                <label className="rd-check">
+                  <input type="checkbox" aria-label="转储包含事件" checked={includeEvents} disabled={busy} onChange={(e) => setIncludeEvents(e.currentTarget.checked)} />
+                  事件 (Events)
+                </label>
+                <label className="rd-check">
+                  <input type="checkbox" aria-label="转储包含序列" checked={includeSequences} disabled={busy} onChange={(e) => setIncludeSequences(e.currentTarget.checked)} />
+                  序列 (Sequences)
+                </label>
+              </div>
+            </div>
           ) : (
             <label className="rd-check">
               <input type="checkbox" checked={continueOnError} disabled={busy} onChange={(e) => setContinueOnError(e.currentTarget.checked)} />
@@ -770,32 +831,195 @@ export function CommandPaletteModal({
   );
 }
 
-export function ShortcutsModal({ onCancel }: { onCancel: () => void }) {
-  const shortcuts: ReadonlyArray<[string, string]> = [
+export interface ShortcutsModalProps {
+  bindings?: DbShortcutBindings;
+  onChangeBindings?: (next: DbShortcutBindings) => void;
+  onCancel: () => void;
+}
+
+export function ShortcutsModal({ bindings, onChangeBindings, onCancel }: ShortcutsModalProps) {
+  const [localBindings, setLocalBindings] = useState<DbShortcutBindings>(() => bindings ?? loadShortcuts());
+  const [recordingId, setRecordingId] = useState<DbShortcutActionId | null>(null);
+  const [feedback, setFeedback] = useState<{ tone: 'info' | 'warn' | 'good'; text: string }>();
+
+  useEffect(() => {
+    if (bindings) setLocalBindings(bindings);
+  }, [bindings]);
+
+  const conflictMap = useMemo(() => getShortcutConflictMap(localBindings), [localBindings]);
+  const totalConflictActions = Object.keys(conflictMap).length;
+
+  useEffect(() => {
+    if (!recordingId) return;
+    const activeId: DbShortcutActionId = recordingId;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Control' || e.key === 'Shift' || e.key === 'Alt' || e.key === 'Meta') {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        setRecordingId(null);
+        setFeedback({ tone: 'info', text: '已取消本次按键录制。' });
+        return;
+      }
+      const combo = formatKeyCombo(e);
+      if (!combo || !isValidShortcutCombo(combo)) {
+        setFeedback({
+          tone: 'warn',
+          text: '请按下带 Ctrl / Alt 修饰键的组合键或功能键 (F1–F12)，按 Esc 取消录制。',
+        });
+        return;
+      }
+
+      const targetAction = DB_SHORTCUT_ACTIONS.find((a) => a.id === activeId);
+      const conflicts = findShortcutConflicts(localBindings, activeId, combo);
+      const next: DbShortcutBindings = {
+        ...localBindings,
+        [activeId]: combo,
+      };
+      setLocalBindings(next);
+      saveShortcuts(next);
+      onChangeBindings?.(next);
+      setRecordingId(null);
+
+      if (conflicts.length > 0) {
+        const names = conflicts.map((c) => c.label).join('、');
+        setFeedback({
+          tone: 'warn',
+          text: `快捷键冲突告警：「${targetAction?.label ?? activeId}」的组合键 ${combo} 与「${names}」重复，建议重新录制或恢复默认。`,
+        });
+      } else {
+        setFeedback({
+          tone: 'good',
+          text: `已将「${targetAction?.label ?? activeId}」更新为 ${combo}。`,
+        });
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [localBindings, onChangeBindings, recordingId]);
+
+  function handleResetSingle(actionId: DbShortcutActionId) {
+    const def = DB_SHORTCUT_ACTIONS.find((a) => a.id === actionId);
+    if (!def) return;
+    const next: DbShortcutBindings = {
+      ...localBindings,
+      [actionId]: def.defaultCombo,
+    };
+    setLocalBindings(next);
+    saveShortcuts(next);
+    onChangeBindings?.(next);
+    setRecordingId(null);
+    setFeedback({ tone: 'info', text: `已将「${def.label}」恢复默认快捷键 ${def.defaultCombo}。` });
+  }
+
+  function handleResetAll() {
+    const defaults = resetShortcuts();
+    setLocalBindings(defaults);
+    onChangeBindings?.(defaults);
+    setRecordingId(null);
+    setFeedback({ tone: 'good', text: '已将全部工作台快捷键重置为默认配置。' });
+  }
+
+  const fixedReferences: ReadonlyArray<[string, string]> = [
     ['Ctrl + 1 / 2 / 3', '切换 主机工作台 / 终端 / 数据库模式'],
-    ['Ctrl + K', '打开数据库命令面板'],
-    ['Ctrl + Shift + F', '打开全局对象与数据搜索'],
-    ['Ctrl + Q', '在当前连接新建 SQL 查询标签'],
-    ['Ctrl + R / Ctrl + Enter', '在 SQL 编辑器运行全部或已选 SQL'],
+    ['F6 / Ctrl + Shift + K', '默认兼容打开交互式终端组合键'],
     ['Ctrl + Shift + R', '仅运行光标所在当前 SQL 语句'],
-    ['Ctrl + S', '提交当前数据网格暂存修改 / 保存当前查询'],
     ['F5', '刷新当前对象树或数据网格'],
     ['鼠标中键点击标签', '关闭未固定的工作区标签页'],
   ];
+
   return (
-    <Modal title="工作台快捷键速查" description="在 macOS 上可使用 Command 替代 Ctrl。" onDismiss={onCancel}>
+    <Modal
+      title="工作台快捷键自定义与速查"
+      description="点击任意动作的按键徽标即可录制新的快捷键（在 macOS 上可使用 Command 替代 Ctrl）；配置仅保存非敏感按键映射。"
+      onDismiss={() => {
+        setRecordingId(null);
+        onCancel();
+      }}
+      className="db-shortcuts-modal"
+    >
       <div className="rd-dialog-body">
-        <dl className="review-data">
-          {shortcuts.map(([keys, desc]) => (
-            <div key={keys}>
-              <dt><kbd>{keys}</kbd></dt>
-              <dd>{desc}</dd>
-            </div>
-          ))}
-        </dl>
+        {feedback && <Notice tone={feedback.tone}>{feedback.text}</Notice>}
+        {totalConflictActions > 0 && (
+          <Notice tone="warn">
+            当前存在 {totalConflictActions} 项冲突快捷键绑定，请修改高亮项或恢复默认以确保准确触发。
+          </Notice>
+        )}
+
+        <div className="db-shortcuts-list" role="list" aria-label="可自定义快捷键列表">
+          {DB_SHORTCUT_ACTIONS.map((item) => {
+            const combo = localBindings[item.id] || item.defaultCombo;
+            const isRecording = recordingId === item.id;
+            const conflicts = conflictMap[item.id] ?? [];
+            const isModified = combo !== item.defaultCombo;
+            return (
+              <div
+                key={item.id}
+                role="listitem"
+                className={`db-shortcut-row${isRecording ? ' is-recording' : ''}${conflicts.length > 0 ? ' is-conflict' : ''}`}
+              >
+                <div className="db-shortcut-info">
+                  <div className="db-shortcut-title">
+                    <Keyboard size={13} aria-hidden="true" />
+                    <strong>{item.label}</strong>
+                    <Badge tone="neutral">{item.category}</Badge>
+                    {conflicts.length > 0 && (
+                      <Badge tone="warn">与「{conflicts.map((c) => c.label).join('、')}」冲突</Badge>
+                    )}
+                  </div>
+                  <small>{item.description}</small>
+                </div>
+
+                <div className="db-shortcut-controls">
+                  <button
+                    type="button"
+                    className={`db-shortcut-key-btn${isRecording ? ' is-recording' : ''}`}
+                    aria-label={`录制快捷键：${item.label}`}
+                    aria-pressed={isRecording}
+                    onClick={() => {
+                      setFeedback(undefined);
+                      setRecordingId((prev) => (prev === item.id ? null : item.id));
+                    }}
+                  >
+                    {isRecording ? '请按下组合键…' : <kbd>{combo}</kbd>}
+                  </button>
+                  <button
+                    type="button"
+                    className="db-tb-btn"
+                    aria-label={`恢复默认：${item.label}`}
+                    disabled={!isModified}
+                    onClick={() => handleResetSingle(item.id)}
+                  >
+                    <RotateCcw size={12} aria-hidden="true" />恢复默认
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="db-shortcut-ref-section">
+          <h4>固定与编辑器内置快捷键</h4>
+          <dl className="review-data">
+            {fixedReferences.map(([keys, desc]) => (
+              <div key={keys}>
+                <dt><kbd>{keys}</kbd></dt>
+                <dd>{desc}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
       </div>
       <footer className="rd-dialog-footer">
-        <button type="button" className="rd-button primary" data-focus-initial onClick={onCancel}>关闭</button>
+        <button type="button" className="rd-button" onClick={handleResetAll}>
+          <RotateCcw size={14} aria-hidden="true" />全部重置默认
+        </button>
+        <button type="button" className="rd-button primary" data-focus-initial onClick={onCancel}>
+          关闭
+        </button>
       </footer>
     </Modal>
   );

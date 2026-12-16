@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -68,7 +69,35 @@ func (d *redisDriver) Engine() string             { return "redis" }
 func (d *redisDriver) Capabilities() Capabilities { return redisCapabilities }
 func (d *redisDriver) Dialect() Dialect           { return redisDialect{} }
 
-func buildRedisClient(cfg ResolvedConfig, dbNum int, poolSize int) *redis.Client {
+func redisMode(cfg ResolvedConfig) string {
+	if cfg.Options.Redis == nil {
+		return "standalone"
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Options.Redis.Mode)) {
+	case "sentinel":
+		return "sentinel"
+	case "cluster":
+		return "cluster"
+	default:
+		return "standalone"
+	}
+}
+
+func cleanRedisAddrs(addrs []string, fallback string) []string {
+	out := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		a = strings.TrimSpace(a)
+		if a != "" {
+			out = append(out, a)
+		}
+	}
+	if len(out) == 0 && fallback != "" {
+		out = append(out, fallback)
+	}
+	return out
+}
+
+func buildRedisClient(cfg ResolvedConfig, dbNum int, poolSize int) redis.UniversalClient {
 	host := strings.TrimSpace(cfg.Host)
 	if host == "" {
 		host = "127.0.0.1"
@@ -77,6 +106,7 @@ func buildRedisClient(cfg ResolvedConfig, dbNum int, poolSize int) *redis.Client
 	if port <= 0 {
 		port = 6379
 	}
+	defaultAddr := net.JoinHostPort(host, strconv.Itoa(port))
 	timeout := 15 * time.Second
 	if cfg.TimeoutSeconds > 0 {
 		timeout = time.Duration(cfg.TimeoutSeconds) * time.Second
@@ -84,36 +114,95 @@ func buildRedisClient(cfg ResolvedConfig, dbNum int, poolSize int) *redis.Client
 	if cfg.Options.Redis != nil && cfg.Options.Redis.ConnectTimeoutSeconds > 0 {
 		timeout = time.Duration(cfg.Options.Redis.ConnectTimeoutSeconds) * time.Second
 	}
-	opts := &redis.Options{
-		Addr:            net.JoinHostPort(host, strconv.Itoa(port)),
-		Username:        cfg.Username,
-		Password:        cfg.Password,
-		DB:              dbNum,
-		PoolSize:        poolSize,
-		DialTimeout:     timeout,
-		ReadTimeout:     timeout,
-		WriteTimeout:    timeout,
-		MaxRetries:      1,
-		DisableIdentity: true,
-	}
+	proto := 2
 	if cfg.Options.Redis != nil && (cfg.Options.Redis.ProtocolVersion == 2 || cfg.Options.Redis.ProtocolVersion == 3) {
-		opts.Protocol = cfg.Options.Redis.ProtocolVersion
-	} else {
-		opts.Protocol = 2
+		proto = cfg.Options.Redis.ProtocolVersion
 	}
+	var dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	if cfg.Dialer != nil && cfg.Dialer.DialContext != nil {
-		dialFn := cfg.Dialer.DialContext
-		opts.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialFn(ctx, network, addr)
+		d := cfg.Dialer.DialContext
+		dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return d(ctx, network, addr)
 		}
 	}
+	var tlsCfg *tls.Config
 	if cfg.Dialer != nil && cfg.Dialer.TLSConfig != nil && !strings.EqualFold(cfg.TLSMode, "disabled") && cfg.TLSMode != "" {
-		opts.TLSConfig = cfg.Dialer.TLSConfig.Clone()
+		tlsCfg = cfg.Dialer.TLSConfig.Clone()
 	}
-	return redis.NewClient(opts)
+
+	switch redisMode(cfg) {
+	case "sentinel":
+		masterName := "mymaster"
+		var sentinelAddrs []string
+		if cfg.Options.Redis != nil {
+			if m := strings.TrimSpace(cfg.Options.Redis.SentinelMaster); m != "" {
+				masterName = m
+			}
+			sentinelAddrs = cfg.Options.Redis.SentinelAddresses
+		}
+		fopts := &redis.FailoverOptions{
+			MasterName:      masterName,
+			SentinelAddrs:   cleanRedisAddrs(sentinelAddrs, defaultAddr),
+			Username:        cfg.Username,
+			Password:        cfg.Password,
+			DB:              dbNum,
+			PoolSize:        poolSize,
+			DialTimeout:     timeout,
+			ReadTimeout:     timeout,
+			WriteTimeout:    timeout,
+			MaxRetries:      1,
+			Protocol:        proto,
+			DisableIdentity: true,
+			Dialer:          dialFn,
+			TLSConfig:       tlsCfg,
+		}
+		return redis.NewFailoverClient(fopts)
+
+	case "cluster":
+		var clusterAddrs []string
+		if cfg.Options.Redis != nil {
+			clusterAddrs = cfg.Options.Redis.ClusterAddresses
+		}
+		copts := &redis.ClusterOptions{
+			Addrs:           cleanRedisAddrs(clusterAddrs, defaultAddr),
+			Username:        cfg.Username,
+			Password:        cfg.Password,
+			PoolSize:        poolSize,
+			DialTimeout:     timeout,
+			ReadTimeout:     timeout,
+			WriteTimeout:    timeout,
+			MaxRetries:      1,
+			Protocol:        proto,
+			DisableIdentity: true,
+			Dialer:          dialFn,
+			TLSConfig:       tlsCfg,
+		}
+		return redis.NewClusterClient(copts)
+
+	default:
+		opts := &redis.Options{
+			Addr:            defaultAddr,
+			Username:        cfg.Username,
+			Password:        cfg.Password,
+			DB:              dbNum,
+			PoolSize:        poolSize,
+			DialTimeout:     timeout,
+			ReadTimeout:     timeout,
+			WriteTimeout:    timeout,
+			MaxRetries:      1,
+			Protocol:        proto,
+			DisableIdentity: true,
+			Dialer:          dialFn,
+			TLSConfig:       tlsCfg,
+		}
+		return redis.NewClient(opts)
+	}
 }
 
 func resolveRedisDB(cfg ResolvedConfig) int {
+	if redisMode(cfg) == "cluster" {
+		return 0
+	}
 	if cfg.DatabaseName != "" {
 		s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cfg.DatabaseName)), "db")
 		if n, err := strconv.Atoi(s); err == nil && n >= 0 {
@@ -126,7 +215,7 @@ func resolveRedisDB(cfg ResolvedConfig) int {
 	return 0
 }
 
-func probeRedisClient(ctx context.Context, cfg ResolvedConfig, dbNum int, poolSize int) (*redis.Client, string, error) {
+func probeRedisClient(ctx context.Context, cfg ResolvedConfig, dbNum int, poolSize int) (redis.UniversalClient, string, error) {
 	cli := buildRedisClient(cfg, dbNum, poolSize)
 	if err := cli.Ping(ctx).Err(); err != nil {
 		// Preferred TLS fallback if server speaks plain RESP
@@ -163,7 +252,7 @@ func (d *redisDriver) OpenPool(ctx context.Context, cfg ResolvedConfig) (Pool, e
 	if err != nil {
 		return nil, err
 	}
-	exec := &redisKV{cfg: cfg, clients: map[int]*redis.Client{dbNum: cli}, curDB: dbNum}
+	exec := &redisKV{cfg: cfg, clients: map[int]redis.UniversalClient{dbNum: cli}, curDB: dbNum}
 	return &redisPool{
 		cfg:     cfg,
 		version: version,
@@ -178,7 +267,7 @@ func (d *redisDriver) OpenPinned(ctx context.Context, cfg ResolvedConfig) (Pinne
 	if err != nil {
 		return nil, err
 	}
-	exec := &redisKV{cfg: cfg, clients: map[int]*redis.Client{dbNum: cli}, curDB: dbNum}
+	exec := &redisKV{cfg: cfg, clients: map[int]redis.UniversalClient{dbNum: cli}, curDB: dbNum}
 	var closeDialer func()
 	if cfg.Dialer != nil {
 		closeDialer = cfg.Dialer.Close
@@ -250,6 +339,9 @@ func (c *redisPinned) UseDatabase(ctx context.Context, database, _ string) error
 	if err != nil || n < 0 || n > 1024 {
 		return rpc.Error("BAD_PARAMS", "Redis 逻辑库编号无效（应为 0–1024 或 db0..db15）")
 	}
+	if redisMode(c.cfg) == "cluster" && n != 0 {
+		return rpc.Error("DB_ENGINE_UNSUPPORTED", "Redis Cluster 模式仅支持逻辑库 db0")
+	}
 	cli := c.kv.clientFor(n)
 	if err := cli.Ping(ctx).Err(); err != nil {
 		return classifyRedisErr(err)
@@ -298,7 +390,7 @@ type redisKV struct {
 	cfg     ResolvedConfig
 	mu      sync.Mutex
 	curDB   int
-	clients map[int]*redis.Client
+	clients map[int]redis.UniversalClient
 	subs    map[string]*redisPubSubEntry
 }
 
@@ -314,7 +406,10 @@ func (r *redisKV) setCurrentDB(db int) {
 	r.mu.Unlock()
 }
 
-func (r *redisKV) clientFor(db int) *redis.Client {
+func (r *redisKV) clientFor(db int) redis.UniversalClient {
+	if redisMode(r.cfg) == "cluster" {
+		db = 0
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if cli, ok := r.clients[db]; ok {
@@ -325,7 +420,10 @@ func (r *redisKV) clientFor(db int) *redis.Client {
 	return cli
 }
 
-func (r *redisKV) resolveClient(db *int) (*redis.Client, int) {
+func (r *redisKV) resolveClient(db *int) (redis.UniversalClient, int) {
+	if redisMode(r.cfg) == "cluster" {
+		return r.clientFor(0), 0
+	}
 	d := r.currentDB()
 	if db != nil && *db >= 0 {
 		d = *db
@@ -521,8 +619,8 @@ func (r *redisKV) ScanKeys(ctx context.Context, db *int, pattern, keyType, curso
 	var keys []string
 	var nextCur uint64
 	var err error
-	if keyType != "" && keyType != "none" && keyType != "unknown" {
-		keys, nextCur, err = cli.ScanType(ctx, cur, pattern, int64(count), keyType).Result()
+	if nativeType := MapRedisScanType(keyType); nativeType != "" {
+		keys, nextCur, err = cli.ScanType(ctx, cur, pattern, int64(count), nativeType).Result()
 	} else {
 		keys, nextCur, err = cli.Scan(ctx, cur, pattern, int64(count)).Result()
 	}
@@ -621,6 +719,27 @@ func (r *redisKV) GetKey(ctx context.Context, db *int, key, cursor, match string
 		}
 		ln := int64(len(raw))
 		val.Length = &ln
+		// Detect HyperLogLog ("HYLL" magic header, >= 16 bytes)
+		if len(raw) >= 16 && string(raw[:4]) == "HYLL" {
+			if hllCnt, pErr := cli.PFCount(ctx, key).Result(); pErr == nil {
+				val.Type = "hll"
+				val.HLLCount = &hllCnt
+				val.Length = &hllCnt
+			}
+		}
+		// Compute bitmap stats (server BITCOUNT preferred when available, fallback to local popcount)
+		if val.Type != "hll" {
+			bitLen := int64(len(raw)) * 8
+			bitCnt := countBitsInBytes(raw)
+			if srvBC, bErr := cli.BitCount(ctx, key, nil).Result(); bErr == nil {
+				bitCnt = srvBC
+			}
+			val.BitCount = &bitCnt
+			val.BitLength = &bitLen
+			if samples := sampleBitsFromBytes(raw, 256); len(samples) > 0 {
+				val.BitSamples = samples
+			}
+		}
 		isBin := !utf8.Valid(raw) || slices.Contains(raw, 0)
 		val.StringBinary = isBin
 		if isBin {
@@ -686,7 +805,7 @@ func (r *redisKV) GetKey(ctx context.Context, db *int, key, cursor, match string
 		val.Cursor = strconv.FormatUint(nextCur, 10)
 		val.HasMore = nextCur != 0
 
-	case "zset":
+	case "zset", "geo":
 		if ln, err := cli.ZCard(ctx, key).Result(); err == nil {
 			val.Length = &ln
 		}
@@ -695,13 +814,21 @@ func (r *redisKV) GetKey(ctx context.Context, db *int, key, cursor, match string
 			return RedisKeyValue{}, classifyRedisErr(err)
 		}
 		members := make([]RedisZSetMember, 0, len(pairs)/2)
+		memberNames := make([]string, 0, len(pairs)/2)
 		for i := 0; i+1 < len(pairs); i += 2 {
 			sc, _ := strconv.ParseFloat(pairs[i+1], 64)
 			members = append(members, RedisZSetMember{Member: pairs[i], Score: sc})
+			memberNames = append(memberNames, pairs[i])
 		}
 		val.ZSetMembers = members
 		val.Cursor = strconv.FormatUint(nextCur, 10)
 		val.HasMore = nextCur != 0
+		if len(memberNames) > 0 && (kt == "geo" || looksLikeRedisGeoZSet(members)) {
+			if geoMembers := fetchRedisGeoMembers(ctx, cli, key, memberNames); len(geoMembers) > 0 {
+				val.Type = "geo"
+				val.GeoMembers = geoMembers
+			}
+		}
 
 	case "stream":
 		if ln, err := cli.XLen(ctx, key).Result(); err == nil {
@@ -728,6 +855,27 @@ func (r *redisKV) GetKey(ctx context.Context, db *int, key, cursor, match string
 			val.Cursor = entries[len(entries)-1].ID
 			val.HasMore = true
 		}
+
+	case "json":
+		rawRes, jErr := cli.Do(ctx, "JSON.GET", key, "$").Result()
+		if jErr != nil {
+			rawRes, jErr = cli.Do(ctx, "JSON.GET", key).Result()
+		}
+		if jErr != nil {
+			if isRedisJSONUnsupportedErr(jErr) {
+				return RedisKeyValue{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "当前 Redis 服务器未加载 RedisJSON (ReJSON) 模块，无法读取 JSON 类型键")
+			}
+			return RedisKeyValue{}, classifyRedisErr(jErr)
+		}
+		jsonStr := fmt.Sprint(rawRes)
+		if b, ok := rawRes.([]byte); ok {
+			jsonStr = string(b)
+		} else if s, ok := rawRes.(string); ok {
+			jsonStr = s
+		}
+		val.JSONValue = jsonStr
+		ln := int64(len(jsonStr))
+		val.Length = &ln
 	}
 
 	return val, nil
@@ -856,6 +1004,95 @@ func (r *redisKV) MutateKey(ctx context.Context, spec RedisMutateSpec, readOnly 
 		if err := cli.XDel(ctx, spec.Key, spec.StreamID).Err(); err != nil {
 			return nil, classifyRedisErr(err)
 		}
+	case "bit_set":
+		if spec.BitOffset == nil || *spec.BitOffset < 0 {
+			return nil, rpc.Error("BAD_PARAMS", "Bitmap 设置位需要提供非负位偏移量（bitOffset）")
+		}
+		if spec.BitValue == nil || (*spec.BitValue != 0 && *spec.BitValue != 1) {
+			return nil, rpc.Error("BAD_PARAMS", "Bitmap 位值（bitValue）只能为 0 或 1")
+		}
+		if err := cli.SetBit(ctx, spec.Key, *spec.BitOffset, *spec.BitValue).Err(); err != nil {
+			return nil, classifyRedisErr(err)
+		}
+	case "hll_add":
+		members := make([]any, 0, max(len(spec.Members), 1))
+		for _, m := range spec.Members {
+			members = append(members, m)
+		}
+		if len(members) == 0 && spec.Value != "" {
+			members = append(members, spec.Value)
+		}
+		if len(members) == 0 {
+			return nil, rpc.Error("BAD_PARAMS", "HyperLogLog PFADD 需要提供至少一个元素（members 或 value）")
+		}
+		if err := cli.PFAdd(ctx, spec.Key, members...).Err(); err != nil {
+			return nil, classifyRedisErr(err)
+		}
+	case "geo_add":
+		if spec.Longitude == nil || *spec.Longitude < -180 || *spec.Longitude > 180 {
+			return nil, rpc.Error("BAD_PARAMS", "Geo 经度（longitude）必须在 -180 到 180 之间")
+		}
+		if spec.Latitude == nil || *spec.Latitude < -90 || *spec.Latitude > 90 {
+			return nil, rpc.Error("BAD_PARAMS", "Geo 纬度（latitude）必须在 -90 到 90 之间")
+		}
+		member := firstNonEmpty(spec.Value, spec.Field)
+		if member == "" && len(spec.Members) > 0 {
+			member = strings.TrimSpace(spec.Members[0])
+		}
+		if member == "" {
+			return nil, rpc.Error("BAD_PARAMS", "Geo 添加位置需要提供成员名称")
+		}
+		if err := cli.GeoAdd(ctx, spec.Key, &redis.GeoLocation{
+			Name:      member,
+			Longitude: *spec.Longitude,
+			Latitude:  *spec.Latitude,
+		}).Err(); err != nil {
+			return nil, classifyRedisErr(err)
+		}
+	case "geo_rem":
+		members := make([]any, 0, max(len(spec.Members), 1))
+		for _, m := range spec.Members {
+			if strings.TrimSpace(m) != "" {
+				members = append(members, m)
+			}
+		}
+		if len(members) == 0 {
+			if m := firstNonEmpty(spec.Value, spec.Field); m != "" {
+				members = append(members, m)
+			}
+		}
+		if len(members) == 0 {
+			return nil, rpc.Error("BAD_PARAMS", "Geo 移除成员需要提供成员名称")
+		}
+		if err := cli.ZRem(ctx, spec.Key, members...).Err(); err != nil {
+			return nil, classifyRedisErr(err)
+		}
+	case "json_set":
+		jPath := strings.TrimSpace(spec.JSONPath)
+		if jPath == "" {
+			jPath = "$"
+		}
+		jVal := strings.TrimSpace(spec.Value)
+		if jVal == "" || !json.Valid([]byte(jVal)) {
+			return nil, rpc.Error("BAD_PARAMS", "JSON.SET 需要提供合法的 JSON 值")
+		}
+		if err := cli.Do(ctx, "JSON.SET", spec.Key, jPath, jVal).Err(); err != nil {
+			if isRedisJSONUnsupportedErr(err) {
+				return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "当前 Redis 服务器未加载 RedisJSON (ReJSON) 模块，不支持 JSON.SET")
+			}
+			return nil, classifyRedisErr(err)
+		}
+	case "json_del":
+		jPath := strings.TrimSpace(spec.JSONPath)
+		if jPath == "" {
+			jPath = "$"
+		}
+		if err := cli.Do(ctx, "JSON.DEL", spec.Key, jPath).Err(); err != nil {
+			if isRedisJSONUnsupportedErr(err) {
+				return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "当前 Redis 服务器未加载 RedisJSON (ReJSON) 模块，不支持 JSON.DEL")
+			}
+			return nil, classifyRedisErr(err)
+		}
 	default:
 		return nil, rpc.Error("BAD_PARAMS", "不支持的 Redis 键操作")
 	}
@@ -863,6 +1100,28 @@ func (r *redisKV) MutateKey(ctx context.Context, spec RedisMutateSpec, readOnly 
 	updated, err := r.GetKey(ctx, spec.DB, spec.Key, "0", "*", 100, nil, nil)
 	if err != nil {
 		return nil, nil
+	}
+	switch spec.Action {
+	case "bit_set":
+		updated.Type = "bitmap"
+	case "hll_add":
+		updated.Type = "hll"
+		if updated.HLLCount == nil {
+			if cnt, pErr := cli.PFCount(ctx, spec.Key).Result(); pErr == nil {
+				updated.HLLCount = &cnt
+			}
+		}
+	case "geo_add", "geo_rem":
+		if len(updated.ZSetMembers) > 0 {
+			updated.Type = "geo"
+			if len(updated.GeoMembers) == 0 {
+				names := make([]string, len(updated.ZSetMembers))
+				for i, zm := range updated.ZSetMembers {
+					names[i] = zm.Member
+				}
+				updated.GeoMembers = fetchRedisGeoMembers(ctx, cli, spec.Key, names)
+			}
+		}
 	}
 	return &updated, nil
 }
@@ -1162,12 +1421,29 @@ func (i *redisIntrospector) BuildCompletionIndex(_ context.Context, connID, data
 
 func normalizeRedisType(t string) string {
 	switch strings.ToLower(strings.TrimSpace(t)) {
-	case "string", "hash", "list", "set", "zset", "stream", "none":
+	case "string", "hash", "list", "set", "zset", "stream", "bitmap", "hll", "geo", "none":
 		return strings.ToLower(strings.TrimSpace(t))
 	case "rejson-rl", "json":
 		return "json"
 	default:
 		return "unknown"
+	}
+}
+
+// MapRedisScanType maps RelayDock logical key types (including bitmap/hll/geo/json)
+// to native Redis wire TYPE names accepted by `SCAN ... TYPE <type>`.
+func MapRedisScanType(keyType string) string {
+	switch strings.ToLower(strings.TrimSpace(keyType)) {
+	case "", "none", "unknown":
+		return ""
+	case "bitmap", "hll":
+		return "string"
+	case "geo":
+		return "zset"
+	case "json", "rejson-rl":
+		return "ReJSON-RL"
+	default:
+		return strings.ToLower(strings.TrimSpace(keyType))
 	}
 }
 

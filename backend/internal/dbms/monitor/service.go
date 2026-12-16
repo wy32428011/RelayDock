@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 	"sync"
@@ -56,6 +57,12 @@ type Service struct {
 	mu   sync.Mutex
 	subs map[string]*subscription
 	wg   sync.WaitGroup
+
+	alertMu        sync.Mutex
+	alertLastFired map[string]time.Time
+	webhookSem     chan struct{}
+	webhookClient  *http.Client
+	nowFn          func() time.Time
 }
 
 // New creates a monitor.Service.
@@ -65,12 +72,17 @@ func New(store *state.Store, resolve ConnResolver, emitter *session.SafeEmitter)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
-		store:   store,
-		resolve: resolve,
-		emitter: emitter,
-		lifeCtx: ctx,
-		lifeEnd: cancel,
-		subs:    make(map[string]*subscription),
+		store:          store,
+		resolve:        resolve,
+		emitter:        emitter,
+		lifeCtx:        ctx,
+		lifeEnd:        cancel,
+		subs:           make(map[string]*subscription),
+		alertLastFired: make(map[string]time.Time),
+		webhookSem:     make(chan struct{}, 8),
+		webhookClient: &http.Client{
+			Timeout: 5 * time.Second,
+		},
 	}
 }
 
@@ -252,6 +264,7 @@ func (s *Service) runLoop(ctx context.Context, sub *subscription, conn driver.Pi
 			Seq:       sub.seq.Add(1),
 			Data:      metrics,
 		})
+		s.evaluateAlerts(reqCtx, sub, metrics)
 	}
 
 	// Push an immediate baseline snapshot so UI populates right away.

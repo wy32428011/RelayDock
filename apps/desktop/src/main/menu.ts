@@ -80,7 +80,7 @@ export function buildMenuTemplate(
     { type: 'separator' },
     actionItem('切换对象资源管理器', 'toggle_db_explorer'),
     actionItem('切换底部日志与任务面板', 'toggle_db_bottom_dock'),
-    actionItem('切换对象速览面板', 'toggle_db_inspector'),
+    actionItem('切换右侧信息面板', 'toggle_db_inspector'),
     { type: 'separator' },
     actionItem('命令面板', 'open_command_palette'),
   ];

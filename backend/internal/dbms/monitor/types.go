@@ -157,3 +157,64 @@ type LocksResult struct {
 	Locks       []LockInfo `json:"locks"`
 	CollectedAt string     `json:"collectedAt"`
 }
+
+// SlowQueryDigest mirrors DbSlowQueryDigest in packages/protocol/index.ts.
+type SlowQueryDigest struct {
+	DigestSQL       string   `json:"digestSql"`
+	SampleSQL       string   `json:"sampleSql,omitempty"`
+	Count           int64    `json:"count"`
+	TotalTimeMs     float64  `json:"totalTimeMs"`
+	AvgTimeMs       float64  `json:"avgTimeMs"`
+	MaxTimeMs       float64  `json:"maxTimeMs"`
+	RowsExaminedAvg *float64 `json:"rowsExaminedAvg,omitempty"`
+	RowsSentAvg     *float64 `json:"rowsSentAvg,omitempty"`
+	Schema          string   `json:"schema,omitempty"`
+	LastSeenAt      string   `json:"lastSeenAt,omitempty"`
+}
+
+// SlowQueriesParams mirrors DbMonitorSlowQueriesParams.
+type SlowQueriesParams struct {
+	ConnectionID  string  `json:"connectionId"`
+	Limit         int     `json:"limit,omitempty"`
+	MinDurationMs float64 `json:"minDurationMs,omitempty"`
+}
+
+// SlowQueriesResult mirrors DbMonitorSlowQueriesResult.
+type SlowQueriesResult struct {
+	Items       []SlowQueryDigest `json:"items"`
+	Source      string            `json:"source"`
+	CollectedAt string            `json:"collectedAt"`
+}
+
+// SetVariableParams mirrors DbMonitorSetVariableParams in packages/protocol/index.ts.
+type SetVariableParams struct {
+	ConnectionID string `json:"connectionId"`
+	Name         string `json:"name"`
+	Value        string `json:"value"`
+	Scope        string `json:"scope,omitempty"` // "global" | "session" | "system"
+	Persist      bool   `json:"persist,omitempty"`
+	Confirmed    bool   `json:"confirmed,omitempty"`
+}
+
+// SetVariableResult mirrors DbMonitorSetVariableResult in packages/protocol/index.ts.
+type SetVariableResult struct {
+	OK            bool     `json:"ok"`
+	Name          string   `json:"name"`
+	PreviousValue string   `json:"previousValue,omitempty"`
+	NewValue      string   `json:"newValue"`
+	ExecutedSQL   string   `json:"executedSql"`
+	Warnings      []string `json:"warnings,omitempty"`
+}
+
+// AlertEventData mirrors DbMonitorAlertEventData in packages/protocol/index.ts.
+type AlertEventData struct {
+	RuleID       string  `json:"ruleId"`
+	RuleName     string  `json:"ruleName"`
+	ConnectionID string  `json:"connectionId"`
+	Metric       string  `json:"metric"`
+	Value        float64 `json:"value"`
+	Threshold    float64 `json:"threshold"`
+	Operator     string  `json:"operator"`
+	Message      string  `json:"message"`
+	TriggeredAt  string  `json:"triggeredAt"`
+}

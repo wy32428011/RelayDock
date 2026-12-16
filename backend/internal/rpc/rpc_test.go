@@ -54,7 +54,16 @@ func TestSharedProtocolFixture(t *testing.T) {
 					"db-model-reverse-1", "db-model-ddl-1", "db-bi-query-1",
 					"db-auto-run-1", "db-auto-remote-preview-1",
 					"db-ws-export-1", "db-ws-import-prev-1", "db-ws-ncx-prev-1", "db-ws-sync-run-1",
-					"db-es-health-1", "db-es-search-1", "db-driver-catalog-1":
+					"db-es-health-1", "db-es-search-1", "db-driver-catalog-1",
+					"db-query-lint-1", "db-query-profile-1", "db-console-exec-1", "db-monitor-slow-1", "db-conn-presets-1",
+					"db-routine-exec-1",
+					"db-mongo-create-1", "db-mongo-diff-1", "db-mongo-transfer-1", "db-mongo-backup-1", "db-mongo-restore-1",
+					"db-redis-mem-1", "db-redis-snap-1", "db-redis-keysync-1",
+					"db-diff-rows-1", "db-backup-prune-1", "db-doc-gen-1",
+					"db-model-validate-1", "db-model-convert-1",
+					"db-monitor-setvar-1", "db-monitor-alert-list-1", "db-monitor-alert-save-1", "db-monitor-alert-del-1",
+					"db-ws-export-ncx-1",
+					"sec-lock-status-1", "sec-lock-config-1", "sec-lock-lock-1", "sec-lock-unlock-1":
 				default:
 					t.Fatalf("unexpected ok response id %q", r.ID)
 				}
@@ -84,7 +93,7 @@ func TestSharedProtocolFixture(t *testing.T) {
 		}
 		count++
 	}
-	if scanner.Err() != nil || count != 123 {
+	if scanner.Err() != nil || count != 181 {
 		t.Fatal(count, scanner.Err())
 	}
 }

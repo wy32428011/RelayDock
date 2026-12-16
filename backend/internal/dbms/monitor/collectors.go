@@ -164,7 +164,98 @@ func collectMySQLMetrics(ctx context.Context, conn driver.PinnedConn, out Metric
 	if tx, ok := parseInt64MapOK(status, "Bytes_sent"); ok {
 		out.Extra["bytesSent"] = tx
 	}
+
+	// Replication lag (MySQL 8.0.22+ SHOW REPLICA STATUS, fallback to legacy SHOW SLAVE STATUS)
+	if lag, repExtra := collectMySQLReplicationLag(ctx, conn); lag != nil {
+		out.ReplicationLagSec = lag
+		for k, v := range repExtra {
+			out.Extra[k] = v
+		}
+	} else {
+		for k, v := range repExtra {
+			out.Extra[k] = v
+		}
+	}
 	return out, nil
+}
+
+func collectMySQLReplicationLag(ctx context.Context, conn driver.PinnedConn) (*float64, map[string]any) {
+	for _, stmt := range []string{"SHOW REPLICA STATUS", "SHOW SLAVE STATUS"} {
+		st, err := conn.Query(ctx, stmt)
+		if err != nil {
+			continue
+		}
+		cols := st.Columns()
+		var rows [][]any
+		for st.Next() {
+			if r, rErr := st.ScanRow(nil); rErr == nil {
+				rows = append(rows, r)
+			}
+		}
+		_ = st.Close()
+		if len(rows) > 0 {
+			return parseMySQLReplicationRows(cols, rows)
+		}
+		return nil, nil
+	}
+	return nil, nil
+}
+
+func parseMySQLReplicationRows(cols []driver.QueryColumn, rows [][]any) (*float64, map[string]any) {
+	if len(rows) == 0 || len(cols) == 0 {
+		return nil, nil
+	}
+	extra := map[string]any{}
+	row := rows[0]
+	var lagPtr *float64
+	for i, c := range cols {
+		if i >= len(row) || row[i] == nil {
+			continue
+		}
+		lc := strings.ToLower(strings.TrimSpace(c.Name))
+		switch lc {
+		case "seconds_behind_source", "seconds_behind_master":
+			if f, ok := parseFloatAny(row[i]); ok && f >= 0 {
+				v := math.Round(f*1000) / 1000
+				lagPtr = &v
+			}
+		case "replica_io_running", "slave_io_running":
+			extra["replicaIORunning"] = fmtVal(row[i])
+		case "replica_sql_running", "slave_sql_running":
+			extra["replicaSQLRunning"] = fmtVal(row[i])
+		}
+	}
+	return lagPtr, extra
+}
+
+func parseFloatAny(v any) (float64, bool) {
+	switch x := v.(type) {
+	case nil:
+		return 0, false
+	case int:
+		return float64(x), true
+	case int32:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case float32:
+		return float64(x), true
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return 0, false
+		}
+		return x, true
+	default:
+		s := strings.TrimSpace(fmtVal(x))
+		if s == "" || strings.EqualFold(s, "null") {
+			return 0, false
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	}
 }
 
 func collectPostgresMetrics(ctx context.Context, conn driver.PinnedConn, out MetricsEventData, now time.Time, prev *sampleState) (MetricsEventData, error) {
@@ -206,6 +297,13 @@ func collectPostgresMetrics(ctx context.Context, conn driver.PinnedConn, out Met
 	if dbRows, err := queryRows(ctx, conn, `SELECT COALESCE(pg_database_size(current_database()), 0)`); err == nil && len(dbRows) > 0 && len(dbRows[0]) > 0 {
 		sz := toInt64Val(dbRows[0][0])
 		out.MemoryUsedBytes = &sz
+	}
+	// Replication lag on standby replicas via pg_last_xact_replay_timestamp()
+	if repRows, err := queryRows(ctx, conn, `SELECT CASE WHEN pg_is_in_recovery() THEN EXTRACT(EPOCH FROM (now() - pg_last_xact_replay_timestamp())) ELSE NULL END`); err == nil && len(repRows) > 0 && len(repRows[0]) > 0 {
+		if lag, ok := parseFloatAny(repRows[0][0]); ok && lag >= 0 {
+			v := math.Round(lag*1000) / 1000
+			out.ReplicationLagSec = &v
+		}
 	}
 	return out, nil
 }
