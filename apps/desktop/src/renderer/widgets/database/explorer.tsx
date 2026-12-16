@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import {
-  Activity, Archive, ArrowRightLeft, BarChart3, Bookmark, ChevronDown, ChevronRight, Clock3, CloudDownload, CloudUpload, Code2,
-  Columns3, Copy, Database, Download, Edit3, Eye, FileBox, FileCode2, FileText, Folder,
+  Activity, Archive, ArrowRightLeft, BarChart3, Bookmark, ChevronDown, ChevronRight, Clock3, Cloud, CloudDownload, CloudUpload, Code2,
+  Columns3, Copy, Database, Download, Edit3, Eye, FileBox, FileCode2, FileKey2, FileText, Folder, FolderGit2,
   FolderTree, GitBranch, GitCompare, Hash, Key, KeyRound, Layers, LayoutGrid, Link2, ListChecks, Lock, Minimize2, PenTool,
   Play, Plug, PlugZap, Plus, Radio, RefreshCw, RotateCcw, Search, Server, Shield, Sparkles,
   Star, Table2, Terminal, Trash2, Upload, Users, Wrench, Zap,
@@ -29,14 +29,20 @@ import type {
 import { dbMaintainActions } from '@relaydock/protocol';
 import { bytesLabel, timeLabel } from '../../core';
 import { Badge, Spinner } from '../../ui';
-import type { DbDesignerObjectKind, DbModelerReverseTarget, DbRoadmapTool, DbSidebarTab, DbTreeSelection } from './types';
+import type {
+  DbDesignerObjectKind,
+  DbEsSubTab,
+  DbModelerReverseTarget,
+  DbSidebarTab,
+  DbTreeSelection,
+  DbWorkspaceSyncSection,
+} from './types';
 import {
   DB_ENV_META,
   DB_MAINTAIN_ACTION_LABELS,
   DB_MODEL_TYPE_LABELS,
   DB_OBJECT_KIND_LABELS,
   DB_PROFILE_KIND_LABELS,
-  DB_ROADMAP_TOOLS,
   getEngineMeta,
   makeNodeKey,
   parseRemoteBackupPath,
@@ -104,6 +110,7 @@ export interface DbExplorerSidebarProps {
   onConnect: (conn: DbConnection) => Promise<void>;
   onDisconnect: (conn: DbConnection) => Promise<void>;
   onLoadChildren: (conn: DbConnection, database?: string, schema?: string, kind?: DbObjectKind) => Promise<void>;
+  onLoadEsIndices: (conn: DbConnection) => Promise<void>;
   onLoadBackups: (conn: DbConnection, database?: string) => Promise<void>;
   onInspectTable: (conn: DbConnection, database: string | undefined, schema: string | undefined, kind: DbObjectKind, name: string) => Promise<void>;
   onOpenOverview: (conn: DbConnection, database: string | undefined, schema: string | undefined, kind: DbObjectKind) => void;
@@ -113,6 +120,7 @@ export interface DbExplorerSidebarProps {
   onMaintainObject: (conn: DbConnection, objectKind: DbObjectKind, objectName: string, action: DbMaintainAction, database?: string, schema?: string) => Promise<void>;
   onOpenMongo: (conn: DbConnection, database: string, collection?: string, subTab?: 'documents' | 'aggregate' | 'indexes' | 'gridfs') => void;
   onOpenRedisDb: (conn: DbConnection, redisDb: number, subMode?: 'browse' | 'cli' | 'info' | 'pubsub') => void;
+  onOpenEs: (conn: DbConnection, index?: string, subTab?: DbEsSubTab) => void;
   onOpenNewQuery: (conn: DbConnection, database?: string, schema?: string, initialSql?: string, savedQuery?: DbSavedQuery, snippetsOpen?: boolean, initialMode?: 'sql' | 'builder') => void;
   onOpenImportWizard: (conn: DbConnection, database?: string, schema?: string, table?: string) => void;
   onOpenExportWizard: (conn: DbConnection, database?: string, schema?: string, table?: string) => void;
@@ -127,6 +135,7 @@ export interface DbExplorerSidebarProps {
   onOpenModeler: (opts?: { modelId?: string; reverseTarget?: Omit<DbModelerReverseTarget, 'nonce'> }) => void;
   onOpenBiDashboard: (opts?: { workspaceId?: string; dashboardId?: string }) => void;
   onOpenAutomation: (batchId?: string) => void;
+  onOpenWorkspaceSync: (section?: DbWorkspaceSyncSection) => void;
   onRunProfile: (profile: DbProfile) => void;
   onDeleteProfile: (id: string) => Promise<void>;
   onEditConnection: (conn: DbConnection) => void;
@@ -142,7 +151,6 @@ export interface DbExplorerSidebarProps {
   onOpenHostTerminal: (hostId: string) => void;
   onOpenHostFiles: (hostId: string, configPath?: string) => void;
   onFocusHostOverview: (hostId: string) => void;
-  onOpenRoadmapTool: (tool: DbRoadmapTool) => void;
 }
 
 export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
@@ -499,8 +507,11 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
     const envMeta = DB_ENV_META[conn.envTag];
     const linkedHost = conn.sshHostId ? hostById.get(conn.sshHostId) : conn.sourceHostId ? hostById.get(conn.sourceHostId) : undefined;
     const dbListKey = makeNodeKey(conn.id, undefined, undefined, 'database');
+    const esIdxListKey = makeNodeKey(conn.id, undefined, undefined, 'index');
     const databases = treeObjects[dbListKey] ?? [];
+    const esIndices = (treeObjects[esIdxListKey] ?? []).filter((o) => !needle || o.name.toLowerCase().includes(needle));
     const loadingDbs = Boolean(treeLoading[dbListKey]);
+    const loadingEs = Boolean(treeLoading[esIdxListKey]);
     const isSelected = selectedNode?.nodeType === 'connection' && selectedNode.connectionId === conn.id;
     const isRemoteSqlite = conn.engine === 'sqlite' && conn.transportMode === 'relaydock_host' && Boolean(conn.remoteFilePath);
 
@@ -515,8 +526,21 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
           }}
           onClick={() => {
             props.onSelectNode({ nodeType: 'connection', connectionId: conn.id });
+            if (conn.engine === 'elasticsearch') {
+              props.onOpenEs(conn, undefined, 'health');
+            }
           }}
           onDoubleClick={() => {
+            if (conn.engine === 'elasticsearch') {
+              props.onOpenEs(conn, undefined, 'health');
+              props.onToggleNode(connKey);
+              if (!expanded) void props.onLoadEsIndices(conn);
+              return;
+            }
+            if (conn.engine === 'dm') {
+              props.onToggleNode(connKey);
+              return;
+            }
             if (!isOnline) {
               void props.onConnect(conn);
             } else {
@@ -536,6 +560,15 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
             className="db-tree-chevron"
             onClick={(e) => {
               e.stopPropagation();
+              if (conn.engine === 'elasticsearch') {
+                props.onToggleNode(connKey);
+                if (!expanded) void props.onLoadEsIndices(conn);
+                return;
+              }
+              if (conn.engine === 'dm') {
+                props.onToggleNode(connKey);
+                return;
+              }
               if (!isOnline && !expanded) {
                 void props.onConnect(conn);
               } else {
@@ -568,7 +601,59 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
 
         {expanded && (
           <ul role="group" className="db-tree-children">
-            {!isOnline ? (
+            {conn.engine === 'elasticsearch' ? (
+              <>
+                <li key={`${conn.id}::es::console`} role="treeitem">
+                  <button
+                    type="button"
+                    className="db-tree-row"
+                    style={{ paddingInlineStart: `${12 + (depth + 1) * 14}px` }}
+                    onClick={() => props.onOpenEs(conn, undefined, 'health')}
+                  >
+                    <Activity size={12} aria-hidden="true" />
+                    <span className="db-tree-label">集群健康与 REST 控制台</span>
+                  </button>
+                </li>
+                {loadingEs && (
+                  <li className="db-tree-empty" style={{ paddingInlineStart: `${24 + depth * 14}px` }}>
+                    <Spinner /> 正在加载索引列表…
+                  </li>
+                )}
+                {esIndices.map((idxObj) => {
+                  const idxSelected = selectedNode?.nodeType === 'object' && selectedNode.connectionId === conn.id && selectedNode.kind === 'index' && selectedNode.name === idxObj.name;
+                  return (
+                    <li key={`${conn.id}::es::idx::${idxObj.name}`} role="treeitem">
+                      <button
+                        type="button"
+                        className={`db-tree-row${idxSelected ? ' is-selected' : ''}`}
+                        style={{ paddingInlineStart: `${12 + (depth + 1) * 14}px` }}
+                        onClick={() => {
+                          props.onSelectNode({ nodeType: 'object', connectionId: conn.id, kind: 'index', name: idxObj.name });
+                          props.onOpenEs(conn, idxObj.name, 'indices');
+                        }}
+                      >
+                        <Search size={12} aria-hidden="true" />
+                        <span className="db-tree-label" title={idxObj.name}>{idxObj.name}</span>
+                        {idxObj.rowCountEstimate !== undefined && <small className="db-tree-count">{idxObj.rowCountEstimate}</small>}
+                      </button>
+                    </li>
+                  );
+                })}
+                {!loadingEs && esIndices.length === 0 && (
+                  <li className="db-tree-empty" style={{ paddingInlineStart: `${24 + depth * 14}px` }}>
+                    <button type="button" className="db-inline-link" onClick={() => void props.onLoadEsIndices(conn)}>
+                      刷新索引列表…
+                    </button>
+                  </li>
+                )}
+              </>
+            ) : conn.engine === 'dm' ? (
+              <li className="db-tree-empty" style={{ paddingInlineStart: `${24 + depth * 14}px` }}>
+                <button type="button" className="db-inline-link" onClick={() => props.onOpenModeler()}>
+                  建模与 DDL 支持 · 打开 ER 建模画布…
+                </button>
+              </li>
+            ) : !isOnline ? (
               <li className="db-tree-empty" style={{ paddingInlineStart: `${24 + depth * 14}px` }}>
                 <button type="button" className="db-inline-link" onClick={() => void props.onConnect(conn)}>点击建立连接…</button>
               </li>
@@ -599,7 +684,18 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                   const dbOpen = Boolean(expandedNodes[dbKey]);
                   const schemaKey = makeNodeKey(conn.id, dbObj.name, undefined, 'schema');
                   const schemas = treeObjects[schemaKey] ?? [];
-                  const defaultSchema = conn.engine === 'mssql' ? (conn.options?.mssql?.schema || 'dbo') : conn.engine === 'oracle' ? (conn.options?.oracle?.schema || conn.username || 'PUBLIC') : 'public';
+                  const defaultSchema =
+                    conn.engine === 'mssql'
+                      ? (conn.options?.mssql?.schema || 'dbo')
+                      : conn.engine === 'oracle'
+                        ? (conn.options?.oracle?.schema || conn.username || 'PUBLIC')
+                        : conn.engine === 'oceanbase_oracle'
+                          ? (conn.options?.oceanbaseOracle?.schema || conn.username || 'SYS')
+                          : conn.engine === 'kingbase'
+                            ? (conn.options?.kingbase?.schema || 'public')
+                            : conn.engine === 'opengauss'
+                              ? (conn.options?.opengauss?.schema || 'public')
+                              : 'public';
                   return (
                     <li key={dbKey} role="treeitem" aria-expanded={dbOpen}>
                       <button
@@ -972,19 +1068,40 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
           </div>
 
           <div className="db-profile-section">
-            <h4>后续阶段路线图工具</h4>
+            <div className="db-profile-section-head">
+              <h4>工作区协同与同步</h4>
+              <button type="button" className="db-tb-btn" onClick={() => props.onOpenWorkspaceSync('rdws')}>
+                <Cloud size={11} aria-hidden="true" />打开协同
+              </button>
+            </div>
             <ul className="db-simple-list">
-              {DB_ROADMAP_TOOLS.slice(0, 6).map((tool) => (
-                <li key={tool.id} className="db-simple-row">
-                  <button type="button" className="db-simple-main" onClick={() => props.onOpenRoadmapTool(tool)}>
-                    <Wrench size={13} aria-hidden="true" />
-                    <div>
-                      <strong>{tool.label}</strong>
-                      <small>{tool.phase} 规划 · 待启用</small>
-                    </div>
-                  </button>
-                </li>
-              ))}
+              <li className="db-simple-row">
+                <button type="button" className="db-simple-main" onClick={() => props.onOpenWorkspaceSync('rdws')}>
+                  <FileKey2 size={13} aria-hidden="true" />
+                  <div>
+                    <strong>加密工作区包 (.rdws)</strong>
+                    <small>Argon2id + AES-256-GCM 导出与预演合并导入</small>
+                  </div>
+                </button>
+              </li>
+              <li className="db-simple-row">
+                <button type="button" className="db-simple-main" onClick={() => props.onOpenWorkspaceSync('ncx')}>
+                  <Upload size={13} aria-hidden="true" />
+                  <div>
+                    <strong>导入 Navicat 连接 (.ncx)</strong>
+                    <small>离线解析连接拓扑并安全入库系统凭据</small>
+                  </div>
+                </button>
+              </li>
+              <li className="db-simple-row">
+                <button type="button" className="db-simple-main" onClick={() => props.onOpenWorkspaceSync('sync')}>
+                  <FolderGit2 size={13} aria-hidden="true" />
+                  <div>
+                    <strong>团队协同同步 (Git / WebDAV / S3)</strong>
+                    <small>确定性目录树或端到端加密远端推拉</small>
+                  </div>
+                </button>
+              </li>
             </ul>
           </div>
         </div>
@@ -1145,6 +1262,24 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                       <Archive size={13} aria-hidden="true" />备份与还原…
                     </button>
                   </>
+                ) : conn.engine === 'elasticsearch' ? (
+                  <>
+                    <button type="button" role="menuitem" onClick={() => { props.onOpenEs(conn, undefined, 'health'); setMenu(undefined); }}>
+                      <Activity size={13} aria-hidden="true" />打开集群健康概览
+                    </button>
+                    <button type="button" role="menuitem" onClick={() => { props.onOpenEs(conn, undefined, 'indices'); setMenu(undefined); }}>
+                      <Database size={13} aria-hidden="true" />索引与映射管理
+                    </button>
+                    <button type="button" role="menuitem" onClick={() => { props.onOpenEs(conn, undefined, 'search'); setMenu(undefined); }}>
+                      <Search size={13} aria-hidden="true" />DSL 检索控制台
+                    </button>
+                    <button type="button" role="menuitem" onClick={() => { props.onOpenEs(conn, undefined, 'rest'); setMenu(undefined); }}>
+                      <Terminal size={13} aria-hidden="true" />REST 控制台
+                    </button>
+                    <button type="button" role="menuitem" onClick={() => { void props.onLoadEsIndices(conn); setMenu(undefined); }}>
+                      <RefreshCw size={13} aria-hidden="true" />刷新索引列表
+                    </button>
+                  </>
                 ) : (
                   <>
                     <button type="button" role="menuitem" onClick={() => { props.onOpenRedisDb(conn, conn.options?.redis?.db ?? 0, 'browse'); setMenu(undefined); }}>
@@ -1155,16 +1290,20 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                     </button>
                   </>
                 )}
-                <hr />
-                <button type="button" role="menuitem" onClick={() => { props.onOpenMonitor(conn); setMenu(undefined); }}>
-                  <Activity size={13} aria-hidden="true" />服务器监控
-                </button>
-                <button type="button" role="menuitem" onClick={() => { props.onOpenUserAdmin(conn); setMenu(undefined); }}>
-                  <Users size={13} aria-hidden="true" />{conn.engine === 'redis' ? 'Redis ACL 管理' : '用户与权限管理'}
-                </button>
-                <button type="button" role="menuitem" onClick={() => { props.onOpenGlobalSearch([conn.id]); setMenu(undefined); }}>
-                  <Search size={13} aria-hidden="true" />在此连接中全局搜索…
-                </button>
+                {conn.engine !== 'elasticsearch' && conn.engine !== 'dm' && (
+                  <>
+                    <hr />
+                    <button type="button" role="menuitem" onClick={() => { props.onOpenMonitor(conn); setMenu(undefined); }}>
+                      <Activity size={13} aria-hidden="true" />服务器监控
+                    </button>
+                    <button type="button" role="menuitem" onClick={() => { props.onOpenUserAdmin(conn); setMenu(undefined); }}>
+                      <Users size={13} aria-hidden="true" />{conn.engine === 'redis' ? 'Redis ACL 管理' : '用户与权限管理'}
+                    </button>
+                    <button type="button" role="menuitem" onClick={() => { props.onOpenGlobalSearch([conn.id]); setMenu(undefined); }}>
+                      <Search size={13} aria-hidden="true" />在此连接中全局搜索…
+                    </button>
+                  </>
+                )}
                 {linkedHost && (
                   <>
                     <hr />

@@ -28,6 +28,9 @@ const transferMethods = new Set<keyof CoreMethods>([
   'db.model.reverseEngineer',
   'db.bi.exportReport',
   'db.automation.remoteDeployApply',
+  'db.workspace.exportEncrypted',
+  'db.workspace.importApply',
+  'db.workspace.syncRun',
 ]);
 
 export function isTransferMethod(method: keyof CoreMethods): boolean {

@@ -24,6 +24,10 @@ func mapCatalogAppToEngine(appID string) (engine, display string, ok bool) {
 		return "redis", "Redis", true
 	case "postgresql", "postgres":
 		return "postgresql", "PostgreSQL", true
+	case "mongodb", "mongo":
+		return "mongodb", "MongoDB", true
+	case "elasticsearch", "es":
+		return "elasticsearch", "Elasticsearch", true
 	default:
 		return "", "", false
 	}
@@ -53,7 +57,7 @@ func (s *Service) fromHostApp(ctx context.Context, hostID, appID string, portOve
 	}
 	engine, display, ok := mapCatalogAppToEngine(appID)
 	if !ok {
-		return fromHostAppResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", fmt.Sprintf("应用 %s 当前不支持作为数据库工作台连接（支持 mysql、mariadb、redis、postgresql）", appID))
+		return fromHostAppResult{}, rpc.Error("DB_ENGINE_UNSUPPORTED", fmt.Sprintf("应用 %s 当前不支持作为数据库工作台连接（支持 mysql、mariadb、redis、postgresql、mongodb、elasticsearch）", appID))
 	}
 
 	var warnings []string
@@ -97,7 +101,7 @@ func (s *Service) fromHostApp(ctx context.Context, hostID, appID string, portOve
 
 	authMode := "password"
 	tlsMode := "preferred"
-	if engine == "redis" {
+	if engine == "redis" || engine == "elasticsearch" || engine == "clickhouse" {
 		tlsMode = "disabled"
 	}
 
@@ -280,7 +284,7 @@ func parseDockerDBLine(host state.Host, line string) (discoveredDatabase, bool) 
 	}
 
 	tlsMode := "preferred"
-	if engine == "redis" {
+	if engine == "redis" || engine == "elasticsearch" || engine == "clickhouse" {
 		tlsMode = "disabled"
 	}
 	return discoveredDatabase{
@@ -324,6 +328,18 @@ func classifyDockerImage(image string) (engine, display string, defaultPort int)
 		repo = repo[:idx]
 	}
 	switch {
+	case strings.Contains(repo, "tidb"):
+		return "tidb", "TiDB", 4000
+	case strings.Contains(repo, "oceanbase"):
+		return "oceanbase_mysql", "OceanBase", 2881
+	case strings.Contains(repo, "clickhouse"):
+		return "clickhouse", "ClickHouse", 8123
+	case strings.Contains(repo, "elasticsearch") || strings.Contains(repo, "opensearch"):
+		return "elasticsearch", "Elasticsearch", 9200
+	case strings.Contains(repo, "kingbase"):
+		return "kingbase", "KingbaseES", 54321
+	case strings.Contains(repo, "opengauss"):
+		return "opengauss", "openGauss", 5432
 	case strings.Contains(repo, "mariadb"):
 		return "mariadb", "MariaDB", 3306
 	case strings.Contains(repo, "mysql") || strings.Contains(repo, "percona"):

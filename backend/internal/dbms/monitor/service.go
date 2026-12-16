@@ -82,7 +82,7 @@ func newID(prefix string) string {
 
 // CapabilitiesForEngine returns the declared monitor capabilities for a database engine.
 func CapabilitiesForEngine(engine string) Capabilities {
-	switch strings.ToLower(strings.TrimSpace(engine)) {
+	switch driver.BaseSQLFamily(engine) {
 	case "mysql", "mariadb":
 		return Capabilities{
 			RealtimeMetrics: true,
@@ -135,6 +135,17 @@ func CapabilitiesForEngine(engine string) Capabilities {
 			KillConnection:  true,
 			Variables:       true,
 			Locks:           true,
+			Replication:     false,
+			SlowQueries:     false,
+		}
+	case "clickhouse":
+		return Capabilities{
+			RealtimeMetrics: true,
+			ProcessList:     true,
+			KillQuery:       true,
+			KillConnection:  false,
+			Variables:       true,
+			Locks:           false,
 			Replication:     false,
 			SlowQueries:     false,
 		}

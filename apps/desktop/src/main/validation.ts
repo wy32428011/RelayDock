@@ -20,6 +20,7 @@ import {
   dbEnvTags,
   dbErCardinalities,
   dbErNotations,
+  dbEsMethods,
   dbJobKinds,
   dbMaintainActions,
   dbModelDictionaryFormats,
@@ -31,6 +32,9 @@ import {
   dbSearchScopes,
   dbTlsModes,
   dbTransportModes,
+  dbWorkspaceConflictPolicies,
+  dbWorkspaceSyncDirections,
+  dbWorkspaceSyncModes,
   dialogBinaryFormats,
   dialogPdfPageSizes,
   dialogPurposes,
@@ -488,6 +492,66 @@ const dbMongoOptions = shape({}, {
   connectTimeoutSeconds: num(1, 3600),
 });
 
+const dbTiDbOptions = shape({}, {
+  charset: str(128),
+  collation: str(128),
+  timezone: str(128),
+  connectTimeoutSeconds: num(1, 3600),
+});
+
+const dbOceanBaseMySqlOptions = shape({}, {
+  tenant: dbNoCtrlStr(256),
+  cluster: dbNoCtrlStr(256),
+  charset: str(128),
+  timezone: str(128),
+  connectTimeoutSeconds: num(1, 3600),
+});
+
+const dbOceanBaseOracleOptions = shape({}, {
+  tenant: dbNoCtrlStr(256),
+  cluster: dbNoCtrlStr(256),
+  serviceName: str(256),
+  schema: str(256),
+  connectTimeoutSeconds: num(1, 3600),
+});
+
+const dbKingbaseOptions = shape({}, {
+  schema: str(256),
+  searchPath: str(1024),
+  compatibleMode: oneOf(['pg', 'oracle']),
+  applicationName: str(256),
+  connectTimeoutSeconds: num(1, 3600),
+});
+
+const dbOpenGaussOptions = shape({}, {
+  schema: str(256),
+  searchPath: str(1024),
+  compatibleMode: oneOf(['pg', 'oracle']),
+  applicationName: str(256),
+  connectTimeoutSeconds: num(1, 3600),
+});
+
+const dbClickHouseOptions = shape({}, {
+  httpScheme: oneOf(['http', 'https']),
+  compress: bool,
+  maxExecutionTimeSec: num(0, 86_400),
+  connectTimeoutSeconds: num(1, 3600),
+});
+
+const dbDmOptions = shape({}, {
+  schema: str(256),
+  compatibleMode: oneOf(['dm', 'oracle', 'mysql']),
+  connectTimeoutSeconds: num(1, 3600),
+});
+
+const dbElasticsearchOptions = shape({}, {
+  scheme: oneOf(['http', 'https']),
+  apiKeyMode: bool,
+  indexPattern: dbNoCtrlStr(512),
+  requestTimeoutSec: num(1, 3600),
+  connectTimeoutSeconds: num(1, 3600),
+});
+
 const dbEngineOptions = shape({}, {
   mysql: dbMySqlOptions,
   mariadb: dbMySqlOptions,
@@ -497,6 +561,14 @@ const dbEngineOptions = shape({}, {
   mssql: dbMssqlOptions,
   oracle: dbOracleOptions,
   mongodb: dbMongoOptions,
+  tidb: dbTiDbOptions,
+  oceanbaseMysql: dbOceanBaseMySqlOptions,
+  oceanbaseOracle: dbOceanBaseOracleOptions,
+  kingbase: dbKingbaseOptions,
+  opengauss: dbOpenGaussOptions,
+  clickhouse: dbClickHouseOptions,
+  dm: dbDmOptions,
+  elasticsearch: dbElasticsearchOptions,
   useGlobalProxy: bool,
   keepAliveSeconds: num(0, 86400),
   databaseWhitelist: arr(str(256, 1), 512),
@@ -1637,6 +1709,111 @@ const dbAutomationRemoteDeployOptionalFields: Fields = {
   scriptName: dbAutomationScriptName,
 };
 
+const dbWorkspaceConflictPolicy = oneOf(dbWorkspaceConflictPolicies);
+const dbWorkspaceSyncMode = oneOf(dbWorkspaceSyncModes);
+const dbWorkspaceSyncDirection = oneOf(dbWorkspaceSyncDirections);
+const dbWorkspaceSecret = dbNoCtrlStr(4096);
+const dbUriCredentialRe = /[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/iu;
+
+const dbWorkspaceExportScope = shape({}, {
+  groups: bool,
+  connections: bool,
+  savedQueries: bool,
+  snippets: bool,
+  favorites: bool,
+  profiles: bool,
+  models: bool,
+  bi: bool,
+  automation: bool,
+});
+
+const dbWorkspaceSyncUrl: Rule = (value, budget) => {
+  if (!dbNoCtrlStr(2048)(value, budget) || typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed === '') return true;
+  if (/[\s\\?#]/u.test(trimmed)) return false;
+  const candidate = trimmed.includes('://') ? trimmed : `https://${trimmed}`;
+  const schemeEnd = candidate.indexOf('://');
+  if (schemeEnd <= 0) return false;
+  const afterScheme = candidate.slice(schemeEnd + 3);
+  const slashIndex = afterScheme.indexOf('/');
+  const authority = slashIndex >= 0 ? afterScheme.slice(0, slashIndex) : afterScheme;
+  if (!authority || authority.includes('@')) return false;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.port !== '') {
+      const portNum = Number(parsed.port);
+      if (!Number.isSafeInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+    }
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      parsed.hostname !== '' &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      parsed.search === '' &&
+      parsed.hash === '';
+  } catch {
+    return false;
+  }
+};
+
+const dbWorkspaceWebdavUser: Rule = (value, budget) =>
+  dbNoCtrlStr(256)(value, budget) && typeof value === 'string' && !dbUriCredentialRe.test(value);
+
+const dbWorkspaceS3Token = (max: number): Rule => (value, budget) => {
+  if (!dbNoCtrlStr(max)(value, budget) || typeof value !== 'string') return false;
+  return !/[/\\?#@ \t]/u.test(value.trim());
+};
+
+const dbWorkspaceS3Prefix: Rule = (value, budget) =>
+  dbNoCtrlStr(1024)(value, budget) && typeof value === 'string' && !/[\\?#]/u.test(value) && !dbUriCredentialRe.test(value);
+
+const dbWorkspaceS3AccessKey: Rule = (value, budget) => {
+  if (!dbNoCtrlStr(256)(value, budget) || typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return !/[ \t]/u.test(trimmed) && !dbUriCredentialRe.test(trimmed);
+};
+
+// Strictly forbid any password/token/secret/passphrase fields and raw gitDir paths inside sync config;
+// secrets pass via top-level authSecret/passphrase and Git sync directories pass exclusively via top-level dirToken.
+const dbWorkspaceSyncConfigDraft = shape({
+  mode: dbWorkspaceSyncMode,
+}, {
+  webdavUrl: dbWorkspaceSyncUrl,
+  webdavUser: dbWorkspaceWebdavUser,
+  s3Endpoint: dbWorkspaceSyncUrl,
+  s3Region: dbWorkspaceS3Token(128),
+  s3Bucket: dbWorkspaceS3Token(256),
+  s3Prefix: dbWorkspaceS3Prefix,
+  s3AccessKey: dbWorkspaceS3AccessKey,
+  encryptRemote: bool,
+  includeSecrets: bool,
+});
+
+const dbWorkspaceSyncConfigSaveShape = shape({
+  config: dbWorkspaceSyncConfigDraft,
+}, {
+  dirToken: token,
+  authSecret: dbWorkspaceSecret,
+  clearAuthSecret: bool,
+  passphrase: dbWorkspaceSecret,
+  clearPassphrase: bool,
+});
+
+const dbEsMethod = oneOf(dbEsMethods);
+const dbEsIndexName: Rule = (value, budget) =>
+  dbNonBlankStr(512)(value, budget) &&
+  typeof value === 'string' &&
+  !/[\s/\\?#]/u.test(value) &&
+  !value.includes('..');
+
+const dbEsRequestPath: Rule = (value, budget) => {
+  if (!dbNonBlankStr(4096)(value, budget) || typeof value !== 'string') return false;
+  if (!value.startsWith('/') || value.startsWith('//') || /[\s\\#]/u.test(value) || value.includes('://')) return false;
+  const queryIndex = value.indexOf('?');
+  const pathPart = queryIndex >= 0 ? value.slice(0, queryIndex) : value;
+  return !pathPart.includes('..');
+};
+
 const schemas = {
   'core.status': empty,
   'dialog.pick': shape({ purpose: oneOf(purposes) }, { defaultName: safeFileName }),
@@ -2142,6 +2319,75 @@ const schemas = {
     { ...dbAutomationRemoteDeployPreviewFields, confirmed: value => value === true },
     dbAutomationRemoteDeployOptionalFields,
   ),
+  'db.workspace.exportEncrypted': shape({
+    outputToken: token,
+  }, {
+    includeSecrets: bool,
+    passphrase: dbWorkspaceSecret,
+    include: dbWorkspaceExportScope,
+  }),
+  'db.workspace.importPreview': shape({
+    fileToken: token,
+  }, {
+    passphrase: dbWorkspaceSecret,
+  }),
+  'db.workspace.importApply': shape({
+    fileToken: token,
+    conflictPolicy: dbWorkspaceConflictPolicy,
+  }, {
+    passphrase: dbWorkspaceSecret,
+    includeSecrets: bool,
+    confirmed: bool,
+  }),
+  'db.workspace.importNcxPreview': shape({
+    fileToken: token,
+  }, {
+    decryptPasswords: bool,
+  }),
+  'db.workspace.importNcxApply': shape({
+    fileToken: token,
+    conflictPolicy: dbWorkspaceConflictPolicy,
+  }, {
+    selectedIndexes: arr(num(0, 100_000), 10_000),
+    decryptPasswords: bool,
+    targetGroupId: dbNoCtrlStr(256),
+    confirmed: bool,
+  }),
+  'db.workspace.syncConfig.get': empty,
+  'db.workspace.syncConfig.save': (value, budget) =>
+    dbWorkspaceSyncConfigSaveShape(value, budget) &&
+    isRecord(value) &&
+    isRecord(value.config) &&
+    (value.dirToken === undefined || value.config.mode === 'git_dir') &&
+    !(value.clearAuthSecret === true && typeof value.authSecret === 'string' && value.authSecret.length > 0) &&
+    !(value.clearPassphrase === true && typeof value.passphrase === 'string' && value.passphrase.length > 0),
+  'db.workspace.syncRun': shape({
+    direction: dbWorkspaceSyncDirection,
+  }, {
+    dirToken: token,
+    conflictPolicy: dbWorkspaceConflictPolicy,
+    confirmed: bool,
+  }),
+  'db.es.clusterHealth': shape({ connectionId: id }),
+  'db.es.listIndices': shape({ connectionId: id }, { pattern: dbNoCtrlStr(512) }),
+  'db.es.getMapping': shape({ connectionId: id, index: dbEsIndexName }),
+  'db.es.search': shape({
+    connectionId: id,
+    index: dbEsIndexName,
+  }, {
+    queryJson: text,
+    from: num(0, 10_000_000),
+    size: num(0, 10_000),
+  }),
+  'db.es.request': shape({
+    connectionId: id,
+    method: dbEsMethod,
+    path: dbEsRequestPath,
+  }, {
+    bodyJson: text,
+    confirmed: bool,
+  }),
+  'db.driver.catalog': empty,
 } satisfies Record<keyof Methods, Rule>;
 
 export function validate<K extends keyof Methods>(method: K, params: unknown): Methods[K][0] {

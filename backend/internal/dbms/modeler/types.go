@@ -444,7 +444,8 @@ func sanitizeIdent(s string) string {
 
 func isSupportedSQLEngine(engine string) bool {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
-	case "mysql", "mariadb", "postgresql", "sqlite", "mssql", "oracle":
+	case "mysql", "mariadb", "postgresql", "sqlite", "mssql", "oracle",
+		"tidb", "oceanbase_mysql", "oceanbase_oracle", "kingbase", "opengauss", "clickhouse", "dm":
 		return true
 	default:
 		return false

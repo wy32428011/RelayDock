@@ -10,6 +10,7 @@ import {
   MAX_FRAME,
   VERSION,
   coreMethods,
+  dbEngines,
   dbErrorCodes,
   dialogDirectoryPurposes,
   dialogPurposes,
@@ -34,7 +35,7 @@ import {
   sanitizePrintHtml,
   validateAndEncodeSvg,
 } from './diagram-export';
-import { buildSaveDialogOptions, isWritePurpose, openDialogOptions, saveDialogPresets } from './dialogs';
+import { buildOpenDialogOptions, buildSaveDialogOptions, isWritePurpose, openDialogOptions, saveDialogPresets } from './dialogs';
 import { BridgeError, coreFault } from './faults';
 import { parseMacPlistFilenames, parseUriList, parseUtf16PathBuffer } from './clipboard-files';
 import { FileGrants, redactExport } from './file-grants';
@@ -689,12 +690,12 @@ test('fault mappings provide clear Simplified Chinese messages for terminal and 
   assert.notEqual(unknownTerminal.message, '操作未完成，请检查输入、连接和访问权限。');
 });
 
-test('preload whitelists cover all 189 coreMethods (129 db.*), 14 electronMethods, 28 eventTopics, and transferMethods', () => {
-  assert.equal(coreMethods.length, 189);
-  assert.equal(coreMethods.filter(method => method.startsWith('db.')).length, 129);
+test('preload whitelists cover all 203 coreMethods (143 db.*), 14 electronMethods, 28 eventTopics, and transferMethods', () => {
+  assert.equal(coreMethods.length, 203);
+  assert.equal(coreMethods.filter(method => method.startsWith('db.')).length, 143);
   assert.equal(electronMethods.length, 14);
   assert.equal(desktopMethods.length, 14);
-  assert.equal(allowedMethods.length, 203);
+  assert.equal(allowedMethods.length, 217);
   assert.equal(eventTopics.length, 28);
   assert.equal(allowedEventTopics.length, 28);
   assert.deepEqual([...desktopMethods], [...electronMethods]);
@@ -735,6 +736,14 @@ test('preload whitelists cover all 189 coreMethods (129 db.*), 14 electronMethod
   assert.equal(isTransferMethod('db.model.reverseEngineer'), true);
   assert.equal(isTransferMethod('db.bi.exportReport'), true);
   assert.equal(isTransferMethod('db.automation.remoteDeployApply'), true);
+  assert.equal(isTransferMethod('db.workspace.exportEncrypted'), true);
+  assert.equal(isTransferMethod('db.workspace.importApply'), true);
+  assert.equal(isTransferMethod('db.workspace.syncRun'), true);
+  assert.equal(isTransferMethod('db.workspace.importPreview'), false);
+  assert.equal(isTransferMethod('db.workspace.importNcxPreview'), false);
+  assert.equal(isTransferMethod('db.workspace.syncConfig.get'), false);
+  assert.equal(isTransferMethod('db.es.search'), false);
+  assert.equal(isTransferMethod('db.driver.catalog'), false);
   assert.equal(isTransferMethod('db.mongo.find'), false);
   assert.equal(isTransferMethod('db.model.list'), false);
 });
@@ -884,6 +893,29 @@ test('all 35 dialog.pick purposes separate read, write, and directory semantics 
   assert.equal(buildSaveDialogOptions('imageExport', 'app-1.0.tar').filters?.[0]?.extensions[0], 'tar');
   assert.equal(buildSaveDialogOptions('imageExport', 'app-1.0.tar.gz').filters?.[0]?.extensions[0], 'tar.gz');
 
+  // Phase 5 workspace (.rdws) and Navicat connection (.ncx) dialog filters & defaultName prioritization.
+  const wsImportExts = (openDialogOptions.dbWorkspaceImport.filters ?? []).flatMap(filter => filter.extensions);
+  assert.ok(wsImportExts.includes('rdws'), 'expected dbWorkspaceImport filters to include .rdws');
+  const wsExportExts = (saveDialogPresets.dbWorkspaceExport.filters ?? []).flatMap(filter => filter.extensions);
+  assert.ok(wsExportExts.includes('rdws'), 'expected dbWorkspaceExport filters to include .rdws');
+  assert.equal(saveDialogPresets.dbWorkspaceExport.defaultName, 'workspace.rdws');
+  assert.deepEqual(buildSaveDialogOptions('dbWorkspaceExport', 'team.rdws').filters?.[0]?.extensions, ['rdws']);
+  assert.deepEqual(buildOpenDialogOptions('dbWorkspaceImport', 'team.rdws').filters?.[0]?.extensions, ['rdws', 'json']);
+  assert.deepEqual(buildOpenDialogOptions('dbWorkspaceImport', 'team.json').filters?.[0]?.extensions, ['json', 'rdws']);
+
+  const connImportExts = (openDialogOptions.dbConnImport.filters ?? []).flatMap(filter => filter.extensions);
+  for (const ext of ['ncx', 'json', 'xml', '*']) {
+    assert.ok(connImportExts.includes(ext), `expected dbConnImport filters to include .${ext}`);
+  }
+  assert.deepEqual(buildOpenDialogOptions('dbConnImport').filters?.[0]?.extensions, ['json', 'ncx', 'xml']);
+  assert.deepEqual(buildOpenDialogOptions('dbConnImport', 'connections.ncx').filters?.[0]?.extensions, ['ncx']);
+  assert.deepEqual(buildOpenDialogOptions('dbConnImport', 'NAVICAT.NCX').filters?.[0]?.extensions, ['ncx']);
+  assert.deepEqual(buildOpenDialogOptions('dbConnImport', 'connections.json').filters?.[0]?.extensions, ['json', 'ncx', 'xml']);
+  assert.deepEqual(buildOpenDialogOptions('dbConnImport', 'export.xml').filters?.[0]?.extensions, ['xml', 'json', 'ncx']);
+  // Open dialog presets must remain unmutated after prioritization.
+  assert.deepEqual(openDialogOptions.dbConnImport.filters?.[0]?.extensions, ['json', 'ncx', 'xml']);
+  assert.deepEqual(openDialogOptions.dbWorkspaceImport.filters?.[0]?.extensions, ['rdws', 'json']);
+
   const existingFile = join(root, 'sample.sqlite');
   const newFile = join(root, 'new-db.sqlite');
   const dir = join(root, 'backups');
@@ -903,6 +935,8 @@ test('all 35 dialog.pick purposes separate read, write, and directory semantics 
   // Directory purpose requires existing directory and rejects regular file.
   await grants.issue(scope, 'dbBackupDir', dir);
   await assert.rejects(grants.issue(scope, 'dbBackupDir', existingFile), code('LOCAL_PATH_CHANGED'));
+  await grants.issue(scope, 'dbGitSyncDir', dir);
+  await assert.rejects(grants.issue(scope, 'dbGitSyncDir', existingFile), code('LOCAL_PATH_CHANGED'));
 }));
 
 test('FileGrants translates all DB file token fields with strict purpose checks and atomic consumption', () => fixture(async root => {
@@ -1460,9 +1494,160 @@ test('FileGrants translates all DB file token fields with strict purpose checks 
       code('DIALOG_TOKEN_INVALID'),
     );
   }
+
+  // 10. Phase 5: db.workspace.exportEncrypted, importPreview/importApply, importNcxPreview/importNcxApply,
+  //     syncConfig.save (git_dir only, single-use), syncRun (non-consuming across repeated pushes/pulls).
+  const wsExportOut = join(root, 'workspace-out.rdws');
+  const wsImportFile = join(root, 'workspace-in.rdws');
+  const ncxImportFile = join(root, 'navicat.ncx');
+  const gitSyncDir = join(root, 'git-sync-repo');
+  const gitSyncDir2 = join(root, 'git-sync-repo-2');
+  await Promise.all([
+    writeFile(wsImportFile, '{"formatVersion":1}'),
+    writeFile(ncxImportFile, '<Connections Ver="1.1"></Connections>'),
+    mkdir(gitSyncDir),
+    mkdir(gitSyncDir2),
+  ]);
+
+  // 10a. db.workspace.exportEncrypted: outputToken accepts dbWorkspaceExport (single-use)
+  const gWsOut = await grants.issue(scope, 'dbWorkspaceExport', wsExportOut);
+  const gWsWrongOut = await grants.issue(scope, 'dbConnExport', join(root, 'wrong-conn.json'));
+  await assert.rejects(
+    grants.translate('db.workspace.exportEncrypted', { outputToken: gWsWrongOut.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.workspace.exportEncrypted', { outputToken: gWsOut.token, includeSecrets: false }, scope),
+    { outputToken: wsExportOut, includeSecrets: false },
+  );
+  await assert.rejects(
+    grants.translate('db.workspace.exportEncrypted', { outputToken: gWsOut.token, includeSecrets: false }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 10b. db.workspace.importPreview (non-consuming) -> db.workspace.importApply (single-use)
+  const gWsIn = await grants.issue(scope, 'dbWorkspaceImport', wsImportFile);
+  const gNcxInForWrong = await grants.issue(scope, 'dbConnImport', ncxImportFile);
+  await assert.rejects(
+    grants.translate('db.workspace.importPreview', { fileToken: gNcxInForWrong.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  await assert.rejects(
+    grants.translate('db.workspace.importApply', { fileToken: gNcxInForWrong.token, conflictPolicy: 'skip' }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  for (let previewAttempt = 0; previewAttempt < 2; previewAttempt++) {
+    assert.deepEqual(
+      await grants.translate('db.workspace.importPreview', { fileToken: gWsIn.token }, scope),
+      { fileToken: wsImportFile },
+    );
+  }
+  assert.deepEqual(
+    await grants.translate('db.workspace.importApply', { fileToken: gWsIn.token, conflictPolicy: 'overwrite', confirmed: true }, scope),
+    { fileToken: wsImportFile, conflictPolicy: 'overwrite', confirmed: true },
+  );
+  await assert.rejects(
+    grants.translate('db.workspace.importApply', { fileToken: gWsIn.token, conflictPolicy: 'skip' }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  await assert.rejects(
+    grants.translate('db.workspace.importPreview', { fileToken: gWsIn.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 10c. db.workspace.importNcxPreview (non-consuming) -> db.workspace.importNcxApply (single-use)
+  const gWsInForWrong = await grants.issue(scope, 'dbWorkspaceImport', wsImportFile);
+  await assert.rejects(
+    grants.translate('db.workspace.importNcxPreview', { fileToken: gWsInForWrong.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  await assert.rejects(
+    grants.translate('db.workspace.importNcxApply', { fileToken: gWsInForWrong.token, conflictPolicy: 'skip' }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  for (let previewAttempt = 0; previewAttempt < 2; previewAttempt++) {
+    assert.deepEqual(
+      await grants.translate('db.workspace.importNcxPreview', { fileToken: gNcxInForWrong.token, decryptPasswords: true }, scope),
+      { fileToken: ncxImportFile, decryptPasswords: true },
+    );
+  }
+  assert.deepEqual(
+    await grants.translate('db.workspace.importNcxApply', { fileToken: gNcxInForWrong.token, conflictPolicy: 'rename', selectedIndexes: [0] }, scope),
+    { fileToken: ncxImportFile, conflictPolicy: 'rename', selectedIndexes: [0] },
+  );
+  await assert.rejects(
+    grants.translate('db.workspace.importNcxApply', { fileToken: gNcxInForWrong.token, conflictPolicy: 'rename' }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  await assert.rejects(
+    grants.translate('db.workspace.importNcxPreview', { fileToken: gNcxInForWrong.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 10d. db.workspace.syncConfig.save: optional dirToken allowed ONLY for mode === 'git_dir' (single-use)
+  const gSyncSave = await grants.issue(scope, 'dbGitSyncDir', gitSyncDir);
+  const gWrongSyncDir = await grants.issue(scope, 'dbBackupDir', backupDir);
+  // Without dirToken passes through unchanged.
+  assert.deepEqual(
+    await grants.translate('db.workspace.syncConfig.save', { config: { mode: 'webdav', webdavUrl: 'https://dav.local.invalid/ws' } }, scope),
+    { config: { mode: 'webdav', webdavUrl: 'https://dav.local.invalid/ws' } },
+  );
+  // Non-git_dir modes reject dirToken without consuming the grant.
+  for (const mode of ['disabled', 'webdav', 's3'] as const) {
+    await assert.rejects(
+      grants.translate('db.workspace.syncConfig.save', { config: { mode }, dirToken: gSyncSave.token }, scope),
+      code('DIALOG_TOKEN_INVALID'),
+    );
+  }
+  // Wrong directory purpose rejected.
+  await assert.rejects(
+    grants.translate('db.workspace.syncConfig.save', { config: { mode: 'git_dir' }, dirToken: gWrongSyncDir.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  // Valid git_dir save translates and consumes once.
+  assert.deepEqual(
+    await grants.translate('db.workspace.syncConfig.save', { config: { mode: 'git_dir', encryptRemote: true }, dirToken: gSyncSave.token }, scope),
+    { config: { mode: 'git_dir', encryptRemote: true }, dirToken: gitSyncDir },
+  );
+  await assert.rejects(
+    grants.translate('db.workspace.syncConfig.save', { config: { mode: 'git_dir' }, dirToken: gSyncSave.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 10e. db.workspace.syncRun: optional dirToken accepts dbGitSyncDir WITHOUT consuming (reusable across push/pull/status)
+  const gSyncRun = await grants.issue(scope, 'dbGitSyncDir', gitSyncDir2);
+  assert.deepEqual(
+    await grants.translate('db.workspace.syncRun', { direction: 'status' }, scope),
+    { direction: 'status' },
+  );
+  await assert.rejects(
+    grants.translate('db.workspace.syncRun', { direction: 'push', dirToken: gWrongSyncDir.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+  assert.deepEqual(
+    await grants.translate('db.workspace.syncRun', { direction: 'push', dirToken: gSyncRun.token, confirmed: true }, scope),
+    { direction: 'push', dirToken: gitSyncDir2, confirmed: true },
+  );
+  // Simulating syncRun writing snapshot files inside gitSyncDir2 must NOT break subsequent syncRun calls on the same real directory.
+  await writeFile(join(gitSyncDir2, 'workspace.rdws'), 'snapshot-v1');
+  assert.deepEqual(
+    await grants.translate('db.workspace.syncRun', { direction: 'status', dirToken: gSyncRun.token }, scope),
+    { direction: 'status', dirToken: gitSyncDir2 },
+  );
+  assert.deepEqual(
+    await grants.translate('db.workspace.syncRun', { direction: 'pull', dirToken: gSyncRun.token, conflictPolicy: 'skip' }, scope),
+    { direction: 'pull', dirToken: gitSyncDir2, conflictPolicy: 'skip' },
+  );
+  // Replacing the directory itself with a brand new directory at the same path must still fail with LOCAL_PATH_CHANGED.
+  await rm(gitSyncDir2, { recursive: true, force: true });
+  await mkdir(gitSyncDir2);
+  await assert.rejects(
+    grants.translate('db.workspace.syncRun', { direction: 'status', dirToken: gSyncRun.token }, scope),
+    code('LOCAL_PATH_CHANGED'),
+  );
 }));
 
-test('notify.show, dialog binary/PDF exports, and all 129 db.* methods enforce strict runtime parameter validation', () => {
+test('notify.show, dialog binary/PDF exports, and all 143 db.* methods enforce strict runtime parameter validation', () => {
   const validToken = 'a'.repeat(43);
 
   // notify.show
@@ -1475,7 +1660,7 @@ test('notify.show, dialog binary/PDF exports, and all 129 db.* methods enforce s
   assert.throws(() => validate('notify.show', { title: 'ok', body: 'bad\x1b[31m' }), code('BAD_PARAMS'));
   assert.throws(() => validate('notify.show', { title: 'ok', body: 'ok', icon: '/etc/passwd' }), code('BAD_PARAMS'));
 
-  // Positive coverage of all 129 db.* methods (59 Phase 1 + 21 Phase 2 + 17 Phase 3 + 32 Phase 4)
+  // Positive coverage of all 143 db.* methods (59 Phase 1 + 21 Phase 2 + 17 Phase 3 + 32 Phase 4 + 14 Phase 5)
   const validDbCalls: { [K in Extract<keyof CoreMethods, `db.${string}`>]: CoreMethods[K][0] } = {
     'db.group.list': {},
     'db.group.save': { name: '生产环境', color: '#e5484d', sortOrder: 1 },
@@ -2104,9 +2289,82 @@ test('notify.show, dialog binary/PDF exports, and all 129 db.* methods enforce s
       scriptName: 'nightly_backup',
       confirmed: true,
     },
+    'db.workspace.exportEncrypted': {
+      outputToken: validToken,
+      includeSecrets: true,
+      passphrase: 'synthetic-passphrase-1',
+      include: {
+        groups: true,
+        connections: true,
+        savedQueries: true,
+        snippets: true,
+        favorites: true,
+        profiles: true,
+        models: true,
+        bi: true,
+        automation: true,
+      },
+    },
+    'db.workspace.importPreview': {
+      fileToken: validToken,
+      passphrase: 'synthetic-passphrase-1',
+    },
+    'db.workspace.importApply': {
+      fileToken: validToken,
+      passphrase: 'synthetic-passphrase-1',
+      conflictPolicy: 'skip',
+      includeSecrets: true,
+      confirmed: true,
+    },
+    'db.workspace.importNcxPreview': {
+      fileToken: validToken,
+      decryptPasswords: true,
+    },
+    'db.workspace.importNcxApply': {
+      fileToken: validToken,
+      selectedIndexes: [0, 1],
+      conflictPolicy: 'rename',
+      decryptPasswords: true,
+      targetGroupId: 'grp-1',
+      confirmed: true,
+    },
+    'db.workspace.syncConfig.get': {},
+    'db.workspace.syncConfig.save': {
+      config: {
+        mode: 'git_dir',
+        encryptRemote: true,
+        includeSecrets: false,
+      },
+      dirToken: validToken,
+      passphrase: 'synthetic-sync-passphrase',
+    },
+    'db.workspace.syncRun': {
+      direction: 'push',
+      dirToken: validToken,
+      conflictPolicy: 'skip',
+      confirmed: true,
+    },
+    'db.es.clusterHealth': { connectionId: 'db-conn-es-1' },
+    'db.es.listIndices': { connectionId: 'db-conn-es-1', pattern: 'orders-*' },
+    'db.es.getMapping': { connectionId: 'db-conn-es-1', index: 'orders-2026.12' },
+    'db.es.search': {
+      connectionId: 'db-conn-es-1',
+      index: 'orders-*',
+      queryJson: '{"query":{"match":{"status":"paid"}}}',
+      from: 0,
+      size: 20,
+    },
+    'db.es.request': {
+      connectionId: 'db-conn-es-1',
+      method: 'POST',
+      path: '/orders/_search?routing=1',
+      bodyJson: '{"size":10}',
+      confirmed: false,
+    },
+    'db.driver.catalog': {},
   };
 
-  assert.equal(Object.keys(validDbCalls).length, 129);
+  assert.equal(Object.keys(validDbCalls).length, 143);
   for (const [method, params] of Object.entries(validDbCalls)) {
     assert.doesNotThrow(
       () => validate(method as keyof CoreMethods, params),
@@ -2755,10 +3013,286 @@ test('notify.show, dialog binary/PDF exports, and all 129 db.* methods enforce s
   // dialog.pick defaultName continues to allow safe filenames up to 128 characters.
   assert.doesNotThrow(() => validate('dialog.pick', { purpose: 'dbDiagramExport', defaultName: `${'a'.repeat(123)}.html` }));
   assert.throws(() => validate('dialog.pick', { purpose: 'dbDiagramExport', defaultName: `${'a'.repeat(124)}.html` }), code('BAD_PARAMS'));
+
+  // Positive & negative Phase 5 checks: 16 dbEngines, 8 new DbEngineOptions sub-configs, and 14 Phase 5 RPCs
+  assert.equal(dbEngines.length, 16);
+  for (const engine of dbEngines) {
+    assert.doesNotThrow(() => validate('db.connection.probe', {
+      connection: {
+        name: `Engine-${engine}`,
+        engine,
+        transportMode: 'direct',
+        ...(engine === 'sqlite' ? { fileToken: validToken } : { host: '127.0.0.1', port: 3306 }),
+      },
+    }), `expected engine ${engine} to be accepted`);
+  }
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadEngine', engine: 'snowflake', transportMode: 'direct', host: '127.0.0.1', port: 443 },
+  }), code('BAD_PARAMS'));
+
+  // All 8 new Phase 5 DbEngineOptions sub-configs (positive)
+  assert.doesNotThrow(() => validate('db.connection.probe', {
+    connection: {
+      name: 'TiDB',
+      engine: 'tidb',
+      transportMode: 'direct',
+      host: '127.0.0.1',
+      port: 4000,
+      options: { tidb: { charset: 'utf8mb4', collation: 'utf8mb4_bin', timezone: 'UTC', connectTimeoutSeconds: 15 } },
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.connection.probe', {
+    connection: {
+      name: 'OceanBase MySQL',
+      engine: 'oceanbase_mysql',
+      transportMode: 'direct',
+      host: '127.0.0.1',
+      port: 2881,
+      options: { oceanbaseMysql: { tenant: 't1', cluster: 'obcluster', charset: 'utf8mb4', timezone: '+08:00', connectTimeoutSeconds: 20 } },
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.connection.probe', {
+    connection: {
+      name: 'OceanBase Oracle',
+      engine: 'oceanbase_oracle',
+      transportMode: 'direct',
+      host: '127.0.0.1',
+      port: 2881,
+      options: { oceanbaseOracle: { tenant: 'ora_t1', cluster: 'obcluster', serviceName: 'orcl', schema: 'APP', connectTimeoutSeconds: 20 } },
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.connection.probe', {
+    connection: {
+      name: 'KingbaseES',
+      engine: 'kingbase',
+      transportMode: 'direct',
+      host: '127.0.0.1',
+      port: 54321,
+      options: { kingbase: { schema: 'public', searchPath: 'public,app', compatibleMode: 'oracle', applicationName: 'relaydock', connectTimeoutSeconds: 15 } },
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.connection.probe', {
+    connection: {
+      name: 'openGauss',
+      engine: 'opengauss',
+      transportMode: 'direct',
+      host: '127.0.0.1',
+      port: 5432,
+      options: { opengauss: { schema: 'public', searchPath: 'public', compatibleMode: 'pg', applicationName: 'relaydock', connectTimeoutSeconds: 15 } },
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.connection.probe', {
+    connection: {
+      name: 'ClickHouse',
+      engine: 'clickhouse',
+      transportMode: 'direct',
+      host: '127.0.0.1',
+      port: 8123,
+      options: { clickhouse: { httpScheme: 'https', compress: true, maxExecutionTimeSec: 60, connectTimeoutSeconds: 15 } },
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.connection.probe', {
+    connection: {
+      name: 'DM8',
+      engine: 'dm',
+      transportMode: 'direct',
+      host: '127.0.0.1',
+      port: 5236,
+      options: { dm: { schema: 'SYSDBA', compatibleMode: 'oracle', connectTimeoutSeconds: 15 } },
+    },
+  }));
+  assert.doesNotThrow(() => validate('db.connection.probe', {
+    connection: {
+      name: 'Elasticsearch',
+      engine: 'elasticsearch',
+      transportMode: 'direct',
+      host: '127.0.0.1',
+      port: 9200,
+      options: { elasticsearch: { scheme: 'https', apiKeyMode: true, indexPattern: 'orders-*', requestTimeoutSec: 30, connectTimeoutSeconds: 15 } },
+    },
+  }));
+  // Negative checks on new DbEngineOptions sub-configs
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadTiDB', engine: 'tidb', transportMode: 'direct', host: '127.0.0.1', port: 4000, options: { tidb: { connectTimeoutSeconds: 0 } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadOB', engine: 'oceanbase_mysql', transportMode: 'direct', host: '127.0.0.1', port: 2881, options: { oceanbaseMysql: { tenant: 'bad\ntenant' } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadOBOra', engine: 'oceanbase_oracle', transportMode: 'direct', host: '127.0.0.1', port: 2881, options: { oceanbaseOracle: { unknownKey: 1 } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadKingbase', engine: 'kingbase', transportMode: 'direct', host: '127.0.0.1', port: 54321, options: { kingbase: { compatibleMode: 'mysql' } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadOpenGauss', engine: 'opengauss', transportMode: 'direct', host: '127.0.0.1', port: 5432, options: { opengauss: { compatibleMode: 'mssql' } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadCH', engine: 'clickhouse', transportMode: 'direct', host: '127.0.0.1', port: 8123, options: { clickhouse: { httpScheme: 'tcp' } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadCHTime', engine: 'clickhouse', transportMode: 'direct', host: '127.0.0.1', port: 8123, options: { clickhouse: { maxExecutionTimeSec: -1 } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadDM', engine: 'dm', transportMode: 'direct', host: '127.0.0.1', port: 5236, options: { dm: { compatibleMode: 'pg' } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadES', engine: 'elasticsearch', transportMode: 'direct', host: '127.0.0.1', port: 9200, options: { elasticsearch: { scheme: 'ftp' } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadESTimeout', engine: 'elasticsearch', transportMode: 'direct', host: '127.0.0.1', port: 9200, options: { elasticsearch: { requestTimeoutSec: 0 } } },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.connection.probe', {
+    connection: { name: 'BadESFileToken', engine: 'elasticsearch', transportMode: 'direct', host: '127.0.0.1', port: 9200, fileToken: validToken },
+  }), code('BAD_PARAMS'));
+
+  // Workspace export/import/NCX negative checks
+  assert.throws(() => validate('db.workspace.exportEncrypted', { outputToken: '/tmp/ws.rdws' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.exportEncrypted', { outputToken: validToken, passphrase: 'bad\npass' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.exportEncrypted', { outputToken: validToken, include: { unknownScope: true } }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.importPreview', { fileToken: '/tmp/ws.rdws' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.importPreview', { fileToken: validToken, passphrase: 'bad\x07pass' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.importApply', { fileToken: validToken }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.importApply', { fileToken: validToken, conflictPolicy: 'merge' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.importNcxPreview', { fileToken: '/tmp/navicat.ncx' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.importNcxApply', { fileToken: validToken, conflictPolicy: 'replace' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.importNcxApply', { fileToken: validToken, conflictPolicy: 'skip', selectedIndexes: [-1] }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.importNcxApply', { fileToken: validToken, conflictPolicy: 'skip', targetGroupId: 'grp\n1' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncConfig.get', { extra: true }), code('BAD_PARAMS'));
+
+  // Workspace syncConfig.save: positive modes & strict secret isolation + URL/dirToken guards
+  assert.doesNotThrow(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'disabled', encryptRemote: true, includeSecrets: false },
+    clearAuthSecret: true,
+    clearPassphrase: true,
+  }));
+  assert.doesNotThrow(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'webdav', webdavUrl: 'https://dav.local.invalid/relaydock', webdavUser: 'ops', encryptRemote: true },
+    authSecret: 'synthetic-dav-secret',
+    passphrase: 'synthetic-ws-passphrase',
+  }));
+  assert.doesNotThrow(() => validate('db.workspace.syncConfig.save', {
+    config: {
+      mode: 's3',
+      s3Endpoint: 'http://127.0.0.1:9000',
+      s3Region: 'us-east-1',
+      s3Bucket: 'relaydock-ws',
+      s3Prefix: 'team/prod',
+      s3AccessKey: 'AKIAEXAMPLE123',
+      encryptRemote: true,
+    },
+    authSecret: 'synthetic-s3-secret',
+  }));
+  assert.doesNotThrow(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'git_dir', encryptRemote: true },
+  }));
+  assert.doesNotThrow(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'git_dir', encryptRemote: true },
+    dirToken: validToken,
+  }));
+  // Strictly forbid raw config.gitDir local paths on db.workspace.syncConfig.save (must use top-level dirToken).
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'git_dir', gitDir: '/srv/team-workspace', encryptRemote: true },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'git_dir', gitDir: '/srv/team-workspace', encryptRemote: true },
+    dirToken: validToken,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'git_dir', gitDir: '' },
+  }), code('BAD_PARAMS'));
+  // Strictly forbid any secret/token/password/ref/raw-path field inside config object!
+  for (const forbiddenField of [
+    'gitDir',
+    'password',
+    'authSecret',
+    'passphrase',
+    'secret',
+    'token',
+    's3SecretKey',
+    'webdavPassword',
+    'authSecretRef',
+    'passphraseRef',
+    'hasAuthSecret',
+    'hasPassphrase',
+  ]) {
+    assert.throws(() => validate('db.workspace.syncConfig.save', {
+      config: { mode: 'webdav', webdavUrl: 'https://dav.local.invalid/ws', [forbiddenField]: 'top-secret' },
+    }), code('BAD_PARAMS'), `expected config.${forbiddenField} to be rejected`);
+  }
+  // dirToken only allowed when config.mode === 'git_dir'
+  for (const nonGitMode of ['disabled', 'webdav', 's3'] as const) {
+    assert.throws(() => validate('db.workspace.syncConfig.save', {
+      config: { mode: nonGitMode },
+      dirToken: validToken,
+    }), code('BAD_PARAMS'), `expected dirToken to be rejected for mode=${nonGitMode}`);
+  }
+  // Conflicting secret + clear flags rejected
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'webdav', webdavUrl: 'https://dav.local.invalid/ws' },
+    authSecret: 'new-secret',
+    clearAuthSecret: true,
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'git_dir' },
+    passphrase: 'new-pass',
+    clearPassphrase: true,
+  }), code('BAD_PARAMS'));
+  // Reject control chars in top-level secrets and embedded creds/query/bad scheme in URLs
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'webdav', webdavUrl: 'https://dav.local.invalid/ws' },
+    authSecret: 'bad\nsecret',
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'webdav', webdavUrl: 'https://user:pass@dav.local.invalid/ws' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'webdav', webdavUrl: 'https://dav.local.invalid/ws?token=abc' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'webdav', webdavUrl: 'file:///etc/passwd' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 's3', s3Endpoint: 'https://user:pass@s3.local.invalid', s3Bucket: 'demo' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 's3', s3Endpoint: 'https://s3.local.invalid:0', s3Bucket: 'demo' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 's3', s3Bucket: 'bad/bucket' },
+  }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncConfig.save', {
+    config: { mode: 'git_dir', gitDir: 'https://user:pass@git.local.invalid/repo' },
+  }), code('BAD_PARAMS'));
+
+  // syncRun negative checks
+  assert.throws(() => validate('db.workspace.syncRun', { direction: 'force_push' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncRun', { direction: 'push', dirToken: '/tmp/repo' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.workspace.syncRun', { direction: 'pull', conflictPolicy: 'merge' }), code('BAD_PARAMS'));
+
+  // Elasticsearch & driver catalog positive/negative checks
+  assert.doesNotThrow(() => validate('db.es.search', { connectionId: 'es-1', index: '*', from: 0, size: 0 }));
+  assert.doesNotThrow(() => validate('db.es.request', { connectionId: 'es-1', method: 'GET', path: '/_cat/indices?v&format=json' }));
+  assert.throws(() => validate('db.es.clusterHealth', { connectionId: '' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.listIndices', { connectionId: 'es-1', pattern: 'bad\npattern' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.getMapping', { connectionId: 'es-1', index: '../_cluster/settings' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.getMapping', { connectionId: 'es-1', index: 'orders/_delete_by_query' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.getMapping', { connectionId: 'es-1', index: 'orders?pretty' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.search', { connectionId: 'es-1', index: '   ' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.search', { connectionId: 'es-1', index: 'orders-*', from: -1 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.search', { connectionId: 'es-1', index: 'orders-*', size: 10_001 }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.request', { connectionId: 'es-1', method: 'PATCH', path: '/_cluster/health' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.request', { connectionId: 'es-1', method: 'GET', path: '_cluster/health' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.request', { connectionId: 'es-1', method: 'GET', path: 'https://evil.invalid/_cluster/health' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.request', { connectionId: 'es-1', method: 'GET', path: '//evil.invalid/_cluster/health' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.request', { connectionId: 'es-1', method: 'GET', path: '/_cat/../etc/passwd' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.request', { connectionId: 'es-1', method: 'GET', path: '/_cat/indices\r\nX-Injected: 1' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.es.request', { connectionId: 'es-1', method: 'GET', path: '/_cat/indices extra' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.driver.catalog', { extra: 1 }), code('BAD_PARAMS'));
 });
 
-test('fault mappings cover HOST_IN_USE_BY_DB, STATE_MIGRATION_FAILED, and all 40 DB_* error codes safely', () => {
-  assert.equal(dbErrorCodes.length, 40);
+test('fault mappings cover HOST_IN_USE_BY_DB, STATE_MIGRATION_FAILED, and all 44 DB_* error codes safely', () => {
+  assert.equal(dbErrorCodes.length, 44);
   for (const phaseCode of [
     'DB_REMOTE_FILE_CONFLICT',
     'DB_IMPORT_FAILED',
@@ -2773,6 +3307,10 @@ test('fault mappings cover HOST_IN_USE_BY_DB, STATE_MIGRATION_FAILED, and all 40
     'DB_BI_QUERY_FORBIDDEN',
     'DB_CRON_INVALID',
     'DB_AUTOMATION_FAILED',
+    'DB_WORKSPACE_INVALID_FORMAT',
+    'DB_WORKSPACE_BAD_PASSPHRASE',
+    'DB_SYNC_REMOTE_FAILED',
+    'DB_ES_REQUEST_FAILED',
   ] as const) {
     assert.ok(dbErrorCodes.includes(phaseCode), `expected protocol dbErrorCodes to include ${phaseCode}`);
   }

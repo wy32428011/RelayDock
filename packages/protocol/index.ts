@@ -257,9 +257,26 @@ export interface ImageBuildProfile {
   spec: ImageBuildSpec;
   updatedAt?: string;
 }
-export type DbEngine = 'mysql' | 'mariadb' | 'postgresql' | 'sqlite' | 'redis' | 'mssql' | 'oracle' | 'mongodb';
+export type DbEngine =
+  | 'mysql'
+  | 'mariadb'
+  | 'postgresql'
+  | 'sqlite'
+  | 'redis'
+  | 'mssql'
+  | 'oracle'
+  | 'mongodb'
+  | 'tidb'
+  | 'oceanbase_mysql'
+  | 'oceanbase_oracle'
+  | 'kingbase'
+  | 'opengauss'
+  | 'clickhouse'
+  | 'dm'
+  | 'elasticsearch';
 export const dbEngines = [
   'mysql', 'mariadb', 'postgresql', 'sqlite', 'redis', 'mssql', 'oracle', 'mongodb',
+  'tidb', 'oceanbase_mysql', 'oceanbase_oracle', 'kingbase', 'opengauss', 'clickhouse', 'dm', 'elasticsearch',
 ] as const satisfies readonly DbEngine[];
 
 export type DbTransportMode = 'direct' | 'relaydock_host' | 'standalone_ssh' | 'http_tunnel';
@@ -320,6 +337,10 @@ export const dbErrorCodes = [
   'DB_BI_QUERY_FORBIDDEN',
   'DB_CRON_INVALID',
   'DB_AUTOMATION_FAILED',
+  'DB_WORKSPACE_INVALID_FORMAT',
+  'DB_WORKSPACE_BAD_PASSPHRASE',
+  'DB_SYNC_REMOTE_FAILED',
+  'DB_ES_REQUEST_FAILED',
 ] as const;
 export type DbErrorCode = typeof dbErrorCodes[number];
 
@@ -386,6 +407,58 @@ export interface DbMongoOptions {
   retryWrites?: boolean;
   connectTimeoutSeconds?: number;
 }
+export interface DbTiDbOptions {
+  charset?: string;
+  collation?: string;
+  timezone?: string;
+  connectTimeoutSeconds?: number;
+}
+export interface DbOceanBaseMySqlOptions {
+  tenant?: string;
+  cluster?: string;
+  charset?: string;
+  timezone?: string;
+  connectTimeoutSeconds?: number;
+}
+export interface DbOceanBaseOracleOptions {
+  tenant?: string;
+  cluster?: string;
+  serviceName?: string;
+  schema?: string;
+  connectTimeoutSeconds?: number;
+}
+export interface DbKingbaseOptions {
+  schema?: string;
+  searchPath?: string;
+  compatibleMode?: 'pg' | 'oracle';
+  applicationName?: string;
+  connectTimeoutSeconds?: number;
+}
+export interface DbOpenGaussOptions {
+  schema?: string;
+  searchPath?: string;
+  compatibleMode?: 'pg' | 'oracle';
+  applicationName?: string;
+  connectTimeoutSeconds?: number;
+}
+export interface DbClickHouseOptions {
+  httpScheme?: 'http' | 'https';
+  compress?: boolean;
+  maxExecutionTimeSec?: number;
+  connectTimeoutSeconds?: number;
+}
+export interface DbDmOptions {
+  schema?: string;
+  compatibleMode?: 'dm' | 'oracle' | 'mysql';
+  connectTimeoutSeconds?: number;
+}
+export interface DbElasticsearchOptions {
+  scheme?: 'http' | 'https';
+  apiKeyMode?: boolean;
+  indexPattern?: string;
+  requestTimeoutSec?: number;
+  connectTimeoutSeconds?: number;
+}
 export interface DbEngineOptions {
   mysql?: DbMySqlOptions;
   mariadb?: DbMySqlOptions;
@@ -395,6 +468,14 @@ export interface DbEngineOptions {
   mssql?: DbMssqlOptions;
   oracle?: DbOracleOptions;
   mongodb?: DbMongoOptions;
+  tidb?: DbTiDbOptions;
+  oceanbaseMysql?: DbOceanBaseMySqlOptions;
+  oceanbaseOracle?: DbOceanBaseOracleOptions;
+  kingbase?: DbKingbaseOptions;
+  opengauss?: DbOpenGaussOptions;
+  clickhouse?: DbClickHouseOptions;
+  dm?: DbDmOptions;
+  elasticsearch?: DbElasticsearchOptions;
   useGlobalProxy?: boolean;
   keepAliveSeconds?: number;
   databaseWhitelist?: string[];
@@ -2807,6 +2888,300 @@ export interface DbAutomationRemoteDeployApplyResult {
   summary: string;
 }
 
+export const dbWorkspaceConflictPolicies = ['skip', 'overwrite', 'rename'] as const;
+export type DbWorkspaceConflictPolicy = typeof dbWorkspaceConflictPolicies[number];
+export const dbWorkspaceSyncModes = ['disabled', 'git_dir', 'webdav', 's3'] as const;
+export type DbWorkspaceSyncMode = typeof dbWorkspaceSyncModes[number];
+export const dbWorkspaceSyncDirections = ['push', 'pull', 'status'] as const;
+export type DbWorkspaceSyncDirection = typeof dbWorkspaceSyncDirections[number];
+export const dbWorkspaceAssetKinds = [
+  'group',
+  'connection',
+  'saved_query',
+  'snippet',
+  'favorite',
+  'profile',
+  'model',
+  'bi_workspace',
+  'bi_datasource',
+  'bi_dashboard',
+  'automation_batch',
+  'automation_schedule',
+] as const;
+export type DbWorkspaceAssetKind = typeof dbWorkspaceAssetKinds[number];
+
+export interface DbWorkspaceExportScope {
+  groups?: boolean;
+  connections?: boolean;
+  savedQueries?: boolean;
+  snippets?: boolean;
+  favorites?: boolean;
+  profiles?: boolean;
+  models?: boolean;
+  bi?: boolean;
+  automation?: boolean;
+}
+export interface DbWorkspaceAssetCounts {
+  groups: number;
+  connections: number;
+  savedQueries: number;
+  snippets: number;
+  favorites: number;
+  profiles: number;
+  models: number;
+  biWorkspaces: number;
+  biDatasources: number;
+  biDashboards: number;
+  automationBatches: number;
+  automationSchedules: number;
+  sshTunnels?: number;
+}
+export interface DbWorkspaceImportConflict {
+  kind: DbWorkspaceAssetKind;
+  id?: string;
+  name: string;
+  existingId?: string;
+  existingUpdatedAt?: string;
+  incomingUpdatedAt?: string;
+  reason?: string;
+}
+export interface DbWorkspaceExportEncryptedParams {
+  outputToken: string;
+  includeSecrets?: boolean;
+  passphrase?: string;
+  include?: DbWorkspaceExportScope;
+}
+export interface DbWorkspaceExportEncryptedResult {
+  bytesWritten: number;
+  encrypted: boolean;
+  includedSecrets: boolean;
+  counts: DbWorkspaceAssetCounts;
+}
+export interface DbWorkspaceImportPreviewParams {
+  fileToken: string;
+  passphrase?: string;
+}
+export interface DbWorkspaceImportPreviewResult {
+  formatVersion: number;
+  encrypted: boolean;
+  hasSecrets: boolean;
+  counts: DbWorkspaceAssetCounts;
+  conflicts: DbWorkspaceImportConflict[];
+  warnings: string[];
+}
+export interface DbWorkspaceImportApplyParams {
+  fileToken: string;
+  passphrase?: string;
+  conflictPolicy: DbWorkspaceConflictPolicy;
+  includeSecrets?: boolean;
+  confirmed?: boolean;
+}
+export interface DbWorkspaceImportApplyResult {
+  imported: DbWorkspaceAssetCounts;
+  skipped: DbWorkspaceAssetCounts;
+  secretsImported: number;
+  warnings: string[];
+}
+export interface DbNcxConnectionPreview {
+  index: number;
+  name: string;
+  sourceConnType: string;
+  engine?: DbEngine;
+  supported: boolean;
+  host?: string;
+  port?: number;
+  databaseName?: string;
+  username?: string;
+  groupName?: string;
+  transportMode: DbTransportMode;
+  sshHost?: string;
+  sshPort?: number;
+  sshUser?: string;
+  tlsMode?: DbTlsMode;
+  hasPassword: boolean;
+  passwordDecryptable: boolean;
+  hasSshPassword?: boolean;
+  conflict?: boolean;
+  warnings?: string[];
+}
+export interface DbWorkspaceImportNcxPreviewParams {
+  fileToken: string;
+  decryptPasswords?: boolean;
+}
+export interface DbWorkspaceImportNcxPreviewResult {
+  connections: DbNcxConnectionPreview[];
+  warnings: string[];
+}
+export interface DbWorkspaceImportNcxApplyParams {
+  fileToken: string;
+  selectedIndexes?: number[];
+  conflictPolicy: DbWorkspaceConflictPolicy;
+  decryptPasswords?: boolean;
+  targetGroupId?: string;
+  confirmed?: boolean;
+}
+export interface DbWorkspaceImportNcxApplyResult {
+  imported: number;
+  skipped: number;
+  secretsImported: number;
+  warnings: string[];
+}
+export interface DbWorkspaceSyncConfig {
+  mode: DbWorkspaceSyncMode;
+  gitDir?: string;
+  webdavUrl?: string;
+  webdavUser?: string;
+  s3Endpoint?: string;
+  s3Region?: string;
+  s3Bucket?: string;
+  s3Prefix?: string;
+  s3AccessKey?: string;
+  encryptRemote: boolean;
+  includeSecrets: boolean;
+  lastSyncedAt?: string;
+  lastStatus?: string;
+  hasAuthSecret: boolean;
+  hasPassphrase: boolean;
+}
+export interface DbWorkspaceSyncConfigDraft {
+  mode: DbWorkspaceSyncMode;
+  webdavUrl?: string;
+  webdavUser?: string;
+  s3Endpoint?: string;
+  s3Region?: string;
+  s3Bucket?: string;
+  s3Prefix?: string;
+  s3AccessKey?: string;
+  encryptRemote?: boolean;
+  includeSecrets?: boolean;
+}
+export interface DbWorkspaceSyncConfigSaveParams {
+  config: DbWorkspaceSyncConfigDraft;
+  dirToken?: string;
+  authSecret?: string;
+  clearAuthSecret?: boolean;
+  passphrase?: string;
+  clearPassphrase?: boolean;
+}
+export interface DbWorkspaceSyncRunParams {
+  direction: DbWorkspaceSyncDirection;
+  dirToken?: string;
+  conflictPolicy?: DbWorkspaceConflictPolicy;
+  confirmed?: boolean;
+}
+export interface DbWorkspaceSyncRunResult {
+  direction: DbWorkspaceSyncDirection;
+  mode: DbWorkspaceSyncMode;
+  summary: string;
+  filesChanged: string[];
+  conflicts: DbWorkspaceImportConflict[];
+  syncedAt: string;
+  warnings: string[];
+}
+
+export const dbEsMethods = ['GET', 'POST', 'PUT', 'DELETE', 'HEAD'] as const;
+export type DbEsMethod = typeof dbEsMethods[number];
+export const dbEsHealthStatuses = ['green', 'yellow', 'red', 'unknown'] as const;
+export type DbEsHealthStatus = typeof dbEsHealthStatuses[number];
+
+export interface DbEsClusterHealthParams {
+  connectionId: string;
+}
+export interface DbEsClusterHealthResult {
+  clusterName: string;
+  status: DbEsHealthStatus;
+  version?: string;
+  numberOfNodes: number;
+  activePrimaryShards: number;
+  activeShards: number;
+  relocatingShards: number;
+  initializingShards: number;
+  unassignedShards: number;
+}
+export interface DbEsIndexSummary {
+  name: string;
+  health: DbEsHealthStatus;
+  status: string;
+  uuid?: string;
+  primaryShards: number;
+  replicaShards: number;
+  docsCount: number;
+  docsDeleted?: number;
+  storeSizeBytes?: number;
+  storeSize?: string;
+  aliases?: string[];
+}
+export interface DbEsListIndicesParams {
+  connectionId: string;
+  pattern?: string;
+}
+export interface DbEsListIndicesResult {
+  indices: DbEsIndexSummary[];
+}
+export interface DbEsGetMappingParams {
+  connectionId: string;
+  index: string;
+}
+export interface DbEsGetMappingResult {
+  index: string;
+  mappingJson: string;
+  settingsJson?: string;
+}
+export interface DbEsHit {
+  index: string;
+  id: string;
+  score?: number;
+  source: Record<string, unknown>;
+  sourceJson?: string;
+  highlight?: Record<string, string[]>;
+}
+export interface DbEsSearchParams {
+  connectionId: string;
+  index: string;
+  queryJson?: string;
+  from?: number;
+  size?: number;
+}
+export interface DbEsSearchResult {
+  total: number;
+  tookMs: number;
+  timedOut: boolean;
+  columns: string[];
+  hits: DbEsHit[];
+}
+export interface DbEsRequestParams {
+  connectionId: string;
+  method: DbEsMethod;
+  path: string;
+  bodyJson?: string;
+  confirmed?: boolean;
+}
+export interface DbEsRequestResult {
+  statusCode: number;
+  elapsedMs: number;
+  bodyJson: string;
+  truncated: boolean;
+}
+
+export const dbDriverCategories = ['relational', 'nosql', 'search', 'cloud_domestic'] as const;
+export type DbDriverCategory = typeof dbDriverCategories[number];
+export const dbDriverSupportLevels = ['native_pure_go', 'dialect_compatible', 'modeling_only'] as const;
+export type DbDriverSupportLevel = typeof dbDriverSupportLevels[number];
+
+export interface DbDriverDescriptor {
+  engine: DbEngine;
+  label: string;
+  category: DbDriverCategory;
+  defaultPort: number;
+  supportLevel: DbDriverSupportLevel;
+  wireFamily: string;
+  notes?: string;
+  capabilities: DbConnectionCapabilities;
+}
+export interface DbDriverCatalogResult {
+  drivers: DbDriverDescriptor[];
+}
+
 export type DbJobKind =
   | 'import'
   | 'export'
@@ -3266,6 +3641,20 @@ export interface CoreMethods {
   'db.automation.schedule.runs': [{scheduleId?: string; batchId?: string; limit?: number}, {runs: DbAutomationRun[]}];
   'db.automation.remoteDeployPreview': [DbAutomationRemoteDeployPreviewParams, DbAutomationRemoteDeployPreviewResult];
   'db.automation.remoteDeployApply': [DbAutomationRemoteDeployApplyParams, DbAutomationRemoteDeployApplyResult];
+  'db.workspace.exportEncrypted': [DbWorkspaceExportEncryptedParams, DbWorkspaceExportEncryptedResult];
+  'db.workspace.importPreview': [DbWorkspaceImportPreviewParams, DbWorkspaceImportPreviewResult];
+  'db.workspace.importApply': [DbWorkspaceImportApplyParams, DbWorkspaceImportApplyResult];
+  'db.workspace.importNcxPreview': [DbWorkspaceImportNcxPreviewParams, DbWorkspaceImportNcxPreviewResult];
+  'db.workspace.importNcxApply': [DbWorkspaceImportNcxApplyParams, DbWorkspaceImportNcxApplyResult];
+  'db.workspace.syncConfig.get': [Empty, {config: DbWorkspaceSyncConfig}];
+  'db.workspace.syncConfig.save': [DbWorkspaceSyncConfigSaveParams, {config: DbWorkspaceSyncConfig}];
+  'db.workspace.syncRun': [DbWorkspaceSyncRunParams, DbWorkspaceSyncRunResult];
+  'db.es.clusterHealth': [DbEsClusterHealthParams, DbEsClusterHealthResult];
+  'db.es.listIndices': [DbEsListIndicesParams, DbEsListIndicesResult];
+  'db.es.getMapping': [DbEsGetMappingParams, DbEsGetMappingResult];
+  'db.es.search': [DbEsSearchParams, DbEsSearchResult];
+  'db.es.request': [DbEsRequestParams, DbEsRequestResult];
+  'db.driver.catalog': [Empty, DbDriverCatalogResult];
 }
 export const coreMethods = [
   'host.list','host.probe','host.save','host.delete','catalog.list',
@@ -3312,11 +3701,18 @@ export const coreMethods = [
   'db.automation.batch.list','db.automation.batch.save','db.automation.batch.delete','db.automation.batch.runNow',
   'db.automation.schedule.list','db.automation.schedule.save','db.automation.schedule.delete','db.automation.schedule.toggle','db.automation.schedule.runs',
   'db.automation.remoteDeployPreview','db.automation.remoteDeployApply',
+  'db.workspace.exportEncrypted','db.workspace.importPreview','db.workspace.importApply',
+  'db.workspace.importNcxPreview','db.workspace.importNcxApply',
+  'db.workspace.syncConfig.get','db.workspace.syncConfig.save','db.workspace.syncRun',
+  'db.es.clusterHealth','db.es.listIndices','db.es.getMapping','db.es.search','db.es.request',
+  'db.driver.catalog',
 ] as const satisfies readonly (keyof CoreMethods)[];
 type _AssertExactKeys<Expected, Actual extends Expected> = Exclude<Expected, Actual> extends never ? true : never;
+const _assertDbEnginesExact: _AssertExactKeys<DbEngine, typeof dbEngines[number]> = true;
 const _assertCoreMethodsExact: _AssertExactKeys<keyof CoreMethods, typeof coreMethods[number]> = true;
 const _assertElectronMethodsExact: _AssertExactKeys<keyof ElectronMethods, typeof electronMethods[number]> = true;
 const _assertEventTopicsExact: _AssertExactKeys<keyof EventPayloadMap, typeof eventTopics[number]> = true;
+void _assertDbEnginesExact;
 void _assertCoreMethodsExact;
 void _assertElectronMethodsExact;
 void _assertEventTopicsExact;

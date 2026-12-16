@@ -11,6 +11,7 @@ import (
 	"remoteinstaller.local/core/internal/dbms/automation"
 	"remoteinstaller.local/core/internal/dbms/bi"
 	"remoteinstaller.local/core/internal/dbms/driver"
+	"remoteinstaller.local/core/internal/dbms/es"
 	"remoteinstaller.local/core/internal/dbms/jobs"
 	"remoteinstaller.local/core/internal/dbms/modeler"
 	"remoteinstaller.local/core/internal/dbms/monitor"
@@ -19,6 +20,7 @@ import (
 	"remoteinstaller.local/core/internal/dbms/session"
 	"remoteinstaller.local/core/internal/dbms/sqlutil"
 	"remoteinstaller.local/core/internal/dbms/syncengine"
+	"remoteinstaller.local/core/internal/dbms/workspace"
 	"remoteinstaller.local/core/internal/remote"
 	"remoteinstaller.local/core/internal/rpc"
 	"remoteinstaller.local/core/internal/state"
@@ -54,6 +56,8 @@ type Service struct {
 	modeler       *modeler.Service
 	bi            *bi.Service
 	automation    *automation.Service
+	es            *es.Service
+	workspace     *workspace.Service
 
 	lifeCtx context.Context
 	lifeEnd context.CancelFunc
@@ -70,8 +74,8 @@ type Service struct {
 }
 
 // New initializes the multi-engine DBMS service, SSH tunnel manager, session manager,
-// persistent job runner, Phase 3 sync/monitor/admin/search engines, and Phase 4
-// modeler/bi/automation services.
+// persistent job runner, Phase 3 sync/monitor/admin/search engines, Phase 4
+// modeler/bi/automation services, and Phase 5 workspace/es services.
 func New(store *state.Store, rem *remote.Service, dataDir string, emit rpc.Emit) (*Service, error) {
 	if store == nil {
 		return nil, rpc.Error("INTERNAL", "缺少状态存储实例")
@@ -113,6 +117,8 @@ func New(store *state.Store, rem *remote.Service, dataDir string, emit rpc.Emit)
 	s.modeler = modeler.New(store, s.resolveSavedConfig, s.syncEngine.Plans())
 	s.bi = bi.New(store, s.resolveSavedConfig)
 	s.automation = automation.New(store, s.resolveSavedConfig, s.jobs, emitter, sshDialer)
+	s.es = es.New(s.resolveSavedConfig)
+	s.workspace = workspace.New(store, dataDir)
 	return s, nil
 }
 
@@ -349,6 +355,18 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 	// --- db.automation.* ---
 	case strings.HasPrefix(method, "db.automation."):
 		return s.handleAutomation(ctx, method, raw)
+
+	// --- db.workspace.* ---
+	case strings.HasPrefix(method, "db.workspace."):
+		return s.handleWorkspace(ctx, method, raw)
+
+	// --- db.es.* ---
+	case strings.HasPrefix(method, "db.es."):
+		return s.handleES(ctx, method, raw)
+
+	// --- db.driver.catalog ---
+	case method == "db.driver.catalog":
+		return s.handleDriverCatalog(raw)
 
 	default:
 		return nil, rpc.Error("UNKNOWN_METHOD", "不受支持的数据库操作")

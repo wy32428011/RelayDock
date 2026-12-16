@@ -153,17 +153,25 @@ export function DbUserAdminPane({
 
   const selectedConn = connections.find((c) => c.id === connectionId);
   const isSqlite = selectedConn?.engine === 'sqlite';
+  const isUnsupportedAdminEngine =
+    isSqlite ||
+    selectedConn?.engine === 'dm' ||
+    selectedConn?.engine === 'elasticsearch';
   const isRedis = selectedConn?.engine === 'redis';
-  const isMysqlFamily = selectedConn?.engine === 'mysql' || selectedConn?.engine === 'mariadb';
+  const isMysqlFamily =
+    selectedConn?.engine === 'mysql' ||
+    selectedConn?.engine === 'mariadb' ||
+    selectedConn?.engine === 'tidb' ||
+    selectedConn?.engine === 'oceanbase_mysql';
   const hasSchemas = selectedConn ? getEngineMeta(selectedConn.engine).hasSchemas : false;
 
   const loadPrincipals = useCallback(async () => {
-    if (!connectionId || isSqlite) {
+    if (!connectionId || isUnsupportedAdminEngine) {
       setUsers([]);
       setRoles([]);
       setSelected(undefined);
       setInspectResult(undefined);
-      setUnsupported(isSqlite);
+      setUnsupported(isUnsupportedAdminEngine);
       return;
     }
     setLoadingList(true);
@@ -196,14 +204,14 @@ export function DbUserAdminPane({
     } finally {
       setLoadingList(false);
     }
-  }, [api, connectionId, isRedis, isSqlite, selectedConn?.engine]);
+  }, [api, connectionId, isRedis, isUnsupportedAdminEngine, selectedConn?.engine]);
 
   useEffect(() => {
     void loadPrincipals();
   }, [loadPrincipals]);
 
   const loadGrants = useCallback(async (sel: PrincipalSelection | undefined) => {
-    if (!connectionId || !sel || isSqlite) {
+    if (!connectionId || !sel || isUnsupportedAdminEngine) {
       setInspectResult(undefined);
       return;
     }
@@ -235,7 +243,7 @@ export function DbUserAdminPane({
     } finally {
       setLoadingGrants(false);
     }
-  }, [api, connectionId, isRedis, isSqlite]);
+  }, [api, connectionId, isRedis, isUnsupportedAdminEngine]);
 
   useEffect(() => {
     void loadGrants(selected);

@@ -4,6 +4,26 @@
 
 ---
 
+## v0.1.19（2026-12-16）
+
+### 变更内容：「数据库」工作台 Phase 5 收官：开放协同工作区、16 引擎扩展、Elasticsearch 轻量化工作台与 PostgreSQL/MongoDB 远端部署补齐
+
+1. **新增开放协同工作台（替代 Navicat Cloud）与多通道端到端加密同步**
+   - 在 `backend/internal/dbms/workspace/`、`backend/internal/state/db_phase5_store.go` 与 `apps/desktop/src/renderer/widgets/database/workspace-sync.tsx` 新增 `.rdws` 工作区包导出与导入预演合并：默认零凭据导出，含凭据包采用 `Argon2id + AES-256-GCM` 端到端加密；导入强制剥离本地 SQLite 路径、SSH 私钥路径与外部主机指纹。
+   - 支持 Navicat `.ncx` 连接清单导入，并新增 Git 资产目录（经 Electron `FileGrants` 授权且隔离 `dataDir`）、WebDAV 与 S3（纯 Go AWS SigV4）端到端加密同步通道。
+2. **扩展 16 引擎驱动目录与国产/分布式数据库协议方言支持**
+   - 在 `backend/internal/dbms/driver/`（`catalog.go`、`clickhouse.go`、`dialects_ext.go`）及 SQL 词法、建模、同步类型映射、监控与权限模块扩展至 16 引擎驱动目录：新增纯 Go ClickHouse HTTP(S) 驱动与 Elasticsearch 轻量化控制台，补齐 TiDB、OceanBase（MySQL & Oracle 模式）、人大金仓 KingbaseES、openGauss 协议方言及达梦 DM8 建模/DDL 支持。
+3. **新增 Elasticsearch 轻量化工作台并打通主机应用目录一键连库**
+   - 在 `backend/internal/dbms/es/` 与 `apps/desktop/src/renderer/widgets/database/es-pane.tsx` 新增 Elasticsearch 轻量化工作台，支持集群健康总览、索引与 Mapping 浏览、DSL 表格化检索以及受控 REST 控制台（含只读保护、`DELETE` 二次确认与防 SSRF 路径校验）。
+   - 打通主机应用目录一键连库链路，同步补齐 `packages/protocol/index.ts`、Electron 主进程边界校验/文件授权/对话框与 `testdata/protocol.jsonl` 跨进程协议契约。
+4. **应用目录补齐 PostgreSQL 与 MongoDB 远端部署脚本并清理路线图占位**
+   - 在 `resources/catalog.json` 与 `resources/scripts/PostgreSQL/`、`resources/scripts/MongoDB/` 补齐 PostgreSQL（16.4 / 15.8）与 MongoDB（7.0.14）远端 Linux 检测、安装与卸载脚本（受管应用总数 13 → 15）。
+   - 彻底清除界面与代码中的路线图占位，并更新 `docs/VERIFICATION.md` 验收记录。
+5. **同步升级版本号至 `0.1.19`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 版本号为 `0.1.19`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.18（2026-12-16）
 
 ### 变更内容：新增独立「数据库」工作台（7 大零 CGO 引擎与对象设计、数据网格、SQL 编辑器、同步迁移、ER 建模、BI 仪表板与定时自动化）

@@ -52,7 +52,9 @@ func TestSharedProtocolFixture(t *testing.T) {
 					"db-diff-schema-1", "db-datagen-preview-1", "db-monitor-sub-1",
 					"db-admin-users-1", "db-search-start-1",
 					"db-model-reverse-1", "db-model-ddl-1", "db-bi-query-1",
-					"db-auto-run-1", "db-auto-remote-preview-1":
+					"db-auto-run-1", "db-auto-remote-preview-1",
+					"db-ws-export-1", "db-ws-import-prev-1", "db-ws-ncx-prev-1", "db-ws-sync-run-1",
+					"db-es-health-1", "db-es-search-1", "db-driver-catalog-1":
 				default:
 					t.Fatalf("unexpected ok response id %q", r.ID)
 				}
@@ -64,7 +66,8 @@ func TestSharedProtocolFixture(t *testing.T) {
 				case "BAD_PARAMS", "TERMINAL_LIMIT", "HOST_IN_USE_BY_DB", "DB_READ_ONLY",
 					"DB_PROFILE_CONFLICT", "DB_REMOTE_FILE_CONFLICT",
 					"DB_DIFF_CANCELLED", "DB_MONITOR_UNSUPPORTED", "DB_ADMIN_UNSUPPORTED", "DB_SEARCH_CANCELLED",
-					"DB_MODEL_CONFLICT", "DB_BI_QUERY_FORBIDDEN", "DB_CRON_INVALID", "DB_AUTOMATION_FAILED":
+					"DB_MODEL_CONFLICT", "DB_BI_QUERY_FORBIDDEN", "DB_CRON_INVALID", "DB_AUTOMATION_FAILED",
+					"DB_WORKSPACE_INVALID_FORMAT", "DB_WORKSPACE_BAD_PASSPHRASE", "DB_SYNC_REMOTE_FAILED", "DB_ES_REQUEST_FAILED":
 				default:
 					t.Fatalf("unexpected error response code %q", r.Error.Code)
 				}
@@ -81,7 +84,7 @@ func TestSharedProtocolFixture(t *testing.T) {
 		}
 		count++
 	}
-	if scanner.Err() != nil || count != 105 {
+	if scanner.Err() != nil || count != 123 {
 		t.Fatal(count, scanner.Err())
 	}
 }

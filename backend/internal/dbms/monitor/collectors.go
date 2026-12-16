@@ -26,7 +26,7 @@ func collectMetrics(ctx context.Context, conn driver.PinnedConn, subID, connID s
 		Extra:          map[string]any{},
 	}
 
-	switch conn.Engine() {
+	switch driver.BaseSQLFamily(conn.Engine()) {
 	case "mysql", "mariadb":
 		return collectMySQLMetrics(ctx, conn, out, now, prev)
 	case "postgresql":
@@ -37,6 +37,8 @@ func collectMetrics(ctx context.Context, conn driver.PinnedConn, subID, connID s
 		return collectMSSQLMetrics(ctx, conn, out)
 	case "oracle":
 		return collectOracleMetrics(ctx, conn, out)
+	case "clickhouse":
+		return collectClickHouseMetrics(ctx, conn, out, now, prev)
 	case "mongodb":
 		return collectMongoMetrics(ctx, conn, out, now, prev)
 	case "redis":
@@ -44,6 +46,49 @@ func collectMetrics(ctx context.Context, conn driver.PinnedConn, subID, connID s
 	default:
 		return out, rpc.Error("DB_MONITOR_UNSUPPORTED", "当前引擎不支持监控指标采集")
 	}
+}
+
+func collectClickHouseMetrics(ctx context.Context, conn driver.PinnedConn, out MetricsEventData, now time.Time, prev *sampleState) (MetricsEventData, error) {
+	metrics, err := queryKVMap(ctx, conn, "SELECT metric, value FROM system.metrics WHERE metric IN ('Query','HTTPConnection','TCPConnection','MemoryTracking','BackgroundPoolTask')")
+	if err != nil {
+		return out, err
+	}
+	httpConns := parseInt64Map(metrics, "HTTPConnection")
+	tcpConns := parseInt64Map(metrics, "TCPConnection")
+	activeQueries := parseInt64Map(metrics, "Query")
+	out.ConnectionsActive = httpConns + tcpConns
+	if out.ConnectionsActive == 0 && activeQueries > 0 {
+		out.ConnectionsActive = activeQueries
+	}
+	if mem, ok := parseInt64MapOK(metrics, "MemoryTracking"); ok && mem >= 0 {
+		out.MemoryUsedBytes = &mem
+	}
+	out.Extra["activeQueries"] = activeQueries
+	out.Extra["httpConnections"] = httpConns
+	out.Extra["tcpConnections"] = tcpConns
+	if bg, ok := parseInt64MapOK(metrics, "BackgroundPoolTask"); ok {
+		out.Extra["backgroundPoolTasks"] = bg
+	}
+
+	if events, evErr := queryKVMap(ctx, conn, "SELECT event, value FROM system.events WHERE event IN ('Query','SelectQuery','InsertQuery')"); evErr == nil {
+		queries := parseInt64Map(events, "Query")
+		if queries == 0 {
+			queries = parseInt64Map(events, "SelectQuery") + parseInt64Map(events, "InsertQuery")
+		}
+		if prev != nil {
+			if prev.initialized {
+				dt := now.Sub(prev.lastAt).Seconds()
+				if dt > 0.05 && queries >= prev.lastQueries {
+					qps := math.Round((float64(queries-prev.lastQueries)/dt)*100) / 100
+					out.QPS = &qps
+				}
+			}
+			prev.lastAt = now
+			prev.lastQueries = queries
+			prev.initialized = true
+		}
+	}
+	return out, nil
 }
 
 func collectMySQLMetrics(ctx context.Context, conn driver.PinnedConn, out MetricsEventData, now time.Time, prev *sampleState) (MetricsEventData, error) {
@@ -339,7 +384,7 @@ func collectRedisMetrics(ctx context.Context, conn driver.PinnedConn, out Metric
 // --- Process list collectors ---
 
 func collectProcesses(ctx context.Context, conn driver.PinnedConn, includeIdle bool) ([]ProcessInfo, error) {
-	switch conn.Engine() {
+	switch driver.BaseSQLFamily(conn.Engine()) {
 	case "mysql", "mariadb":
 		rows, err := queryRows(ctx, conn, "SHOW FULL PROCESSLIST")
 		if err != nil {
@@ -533,6 +578,32 @@ func collectProcesses(ctx context.Context, conn driver.PinnedConn, includeIdle b
 		}
 		return parseRedisClientList(fmtVal(res), includeIdle), nil
 
+	case "clickhouse":
+		rows, err := queryRows(ctx, conn, "SELECT query_id, user, toString(address), elapsed, read_rows, memory_usage, query FROM system.processes ORDER BY elapsed DESC")
+		if err != nil {
+			return nil, err
+		}
+		var out []ProcessInfo
+		for _, r := range rows {
+			if len(r) < 7 {
+				continue
+			}
+			elapsedSec, _ := strconv.ParseFloat(strings.TrimSpace(fmtVal(r[3])), 64)
+			dur := int64(elapsedSec * 1000)
+			out = append(out, ProcessInfo{
+				ID:         fmtVal(r[0]),
+				User:       fmtVal(r[1]),
+				Host:       fmtVal(r[2]),
+				Command:    "Query",
+				State:      fmt.Sprintf("read_rows=%s mem=%s", fmtVal(r[4]), fmtVal(r[5])),
+				DurationMs: &dur,
+				Query:      sqlutil.RedactSQL(fmtVal(r[6])),
+				Idle:       false,
+				Killable:   true,
+			})
+		}
+		return out, nil
+
 	default:
 		return []ProcessInfo{}, nil
 	}
@@ -581,7 +652,7 @@ func parseRedisClientList(raw string, includeIdle bool) []ProcessInfo {
 // --- Kill process executors ---
 
 func execKillProcess(ctx context.Context, conn driver.PinnedConn, pid, mode string) (string, error) {
-	switch conn.Engine() {
+	switch driver.BaseSQLFamily(conn.Engine()) {
 	case "mysql", "mariadb":
 		if !reNumericPID.MatchString(pid) {
 			return "", rpc.Error("BAD_PARAMS", "MySQL/MariaDB 进程 ID 必须为正整数")
@@ -661,6 +732,16 @@ func execKillProcess(ctx context.Context, conn driver.PinnedConn, pid, mode stri
 		}
 		return fmt.Sprintf("已断开 Redis 客户端 %s", pid), nil
 
+	case "clickhouse":
+		if strings.TrimSpace(pid) == "" || strings.ContainsAny(pid, "'\"\\\r\n\x00;") {
+			return "", rpc.Error("BAD_PARAMS", "ClickHouse query_id 格式无效")
+		}
+		stmt := fmt.Sprintf("KILL QUERY WHERE query_id = '%s'", strings.TrimSpace(pid))
+		if _, _, err := conn.Exec(ctx, stmt); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("已终止 ClickHouse 查询 %s", strings.TrimSpace(pid)), nil
+
 	default:
 		return "", rpc.Error("DB_MONITOR_UNSUPPORTED", "当前数据库引擎不支持终止服务端进程")
 	}
@@ -680,7 +761,7 @@ func collectVariables(ctx context.Context, conn driver.PinnedConn, filter string
 	}
 
 	var out []ServerVariable
-	switch conn.Engine() {
+	switch driver.BaseSQLFamily(conn.Engine()) {
 	case "mysql", "mariadb":
 		kv, err := queryKVMap(ctx, conn, "SHOW GLOBAL VARIABLES")
 		if err != nil {
@@ -859,6 +940,32 @@ func collectVariables(ctx context.Context, conn driver.PinnedConn, filter string
 				out = append(out, ServerVariable{Name: k, Value: val, Category: "redis", Source: "CONFIG GET"})
 			}
 		}
+
+	case "clickhouse":
+		rows, err := queryRows(ctx, conn, "SELECT name, value, changed, description FROM system.settings ORDER BY name LIMIT 500")
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			if len(r) < 2 {
+				continue
+			}
+			name := fmtVal(r[0])
+			val := maskSensitiveVar(name, fmtVal(r[1]))
+			desc := ""
+			if len(r) >= 4 {
+				desc = fmtVal(r[3])
+			}
+			if matches(name, val, desc) {
+				out = append(out, ServerVariable{
+					Name:        name,
+					Value:       val,
+					Category:    "clickhouse",
+					Description: desc,
+					Source:      "system.settings",
+				})
+			}
+		}
 	}
 
 	return out, nil
@@ -877,7 +984,7 @@ func maskSensitiveVar(name, val string) string {
 // --- Lock collectors ---
 
 func collectLocks(ctx context.Context, conn driver.PinnedConn) ([]LockInfo, error) {
-	switch conn.Engine() {
+	switch driver.BaseSQLFamily(conn.Engine()) {
 	case "mysql", "mariadb":
 		// Prefer MySQL 8 performance_schema.data_lock_waits, fall back cleanly to information_schema.innodb_lock_waits.
 		rows, err := queryRows(ctx, conn, `SELECT

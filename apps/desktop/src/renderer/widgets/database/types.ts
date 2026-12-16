@@ -4,6 +4,8 @@ import type {
   DbConnection,
   DbConnectionDraft,
   DbDataFilter,
+  DbDriverCategory,
+  DbDriverSupportLevel,
   DbEngine,
   DbEnvTag,
   DbJobSummary,
@@ -22,13 +24,16 @@ export interface DbWorkspaceSummary {
   activeJobs: number;
 }
 
+export type DbWorkspaceSyncSection = 'rdws' | 'ncx' | 'sync';
+
 export type DbWorkspaceRequestPayload =
   | { kind: 'focus_connection'; connectionId: string }
   | { kind: 'new_connection'; draft?: Partial<DbConnectionDraft>; warnings?: string[] }
   | { kind: 'discover_host'; hostId: string }
   | { kind: 'focus_host'; hostId: string }
   | { kind: 'menu_action'; action: MenuActionId }
-  | { kind: 'run_profile'; profileId: string };
+  | { kind: 'run_profile'; profileId: string }
+  | { kind: 'open_workspace_sync'; section?: DbWorkspaceSyncSection };
 
 export type DbWorkspaceRequest = DbWorkspaceRequestPayload & { nonce: number };
 
@@ -225,6 +230,22 @@ export type DbAutomationTab = DbTabBase & {
   batchId?: string;
 };
 
+export type DbEsSubTab = 'health' | 'indices' | 'search' | 'rest';
+
+export type DbEsTab = DbTabBase & {
+  kind: 'elasticsearch';
+  initialSubTab?: DbEsSubTab;
+  initialIndex?: string;
+  focusNonce?: number;
+};
+
+export type DbWorkspaceSyncTab = DbTabBase & {
+  kind: 'workspace_sync';
+  initialSection?: DbWorkspaceSyncSection;
+  initialAction?: 'export_rdws' | 'import_rdws' | 'import_ncx' | 'sync';
+  actionNonce?: number;
+};
+
 export type DbTab =
   | DbOverviewTab
   | DbTableTab
@@ -240,12 +261,18 @@ export type DbTab =
   | DbGlobalSearchTab
   | DbModelerTab
   | DbBiDashboardTab
-  | DbAutomationTab;
+  | DbAutomationTab
+  | DbEsTab
+  | DbWorkspaceSyncTab;
 
 export interface DbEngineMeta {
   id: DbEngine;
   label: string;
   shortLabel: string;
+  category: DbDriverCategory;
+  supportLevel: DbDriverSupportLevel;
+  wireFamily: string;
+  notes: string;
   defaultPort: number;
   defaultUser: string;
   phase1Ready: boolean;
@@ -258,6 +285,8 @@ export interface DbEngineMeta {
   hasSequences?: boolean;
   hasTriggers?: boolean;
   isDocument?: boolean;
+  isSearch?: boolean;
+  isModelingOnly?: boolean;
 }
 
 export interface DbEnvMeta {

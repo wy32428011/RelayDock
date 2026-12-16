@@ -141,9 +141,31 @@ func Get(engine string) (Driver, error) {
 	d, ok := registry[strings.ToLower(strings.TrimSpace(engine))]
 	registryMu.RUnlock()
 	if !ok {
-		return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "当前版本暂不支持该数据库引擎（已支持 MySQL、MariaDB、PostgreSQL、SQLite、Redis、SQL Server、Oracle 与 MongoDB）")
+		return nil, rpc.Error("DB_ENGINE_UNSUPPORTED", "当前版本暂不支持该数据库引擎（支持 16 种引擎，含 MySQL/MariaDB/PostgreSQL/SQLite/Redis/SQL Server/Oracle/MongoDB/TiDB/OceanBase/KingbaseES/openGauss/ClickHouse/达梦 DM8/Elasticsearch）")
 	}
 	return d, nil
+}
+
+// BaseSQLFamily maps dialect-compatible engines to their underlying SQL dialect family.
+func BaseSQLFamily(engine string) string {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "mysql", "mariadb", "tidb", "oceanbase_mysql":
+		return "mysql"
+	case "postgresql", "postgres", "pg", "kingbase", "opengauss":
+		return "postgresql"
+	case "oracle", "oceanbase_oracle":
+		return "oracle"
+	case "sqlite", "sqlite3":
+		return "sqlite"
+	case "mssql", "sqlserver":
+		return "mssql"
+	case "clickhouse":
+		return "clickhouse"
+	case "dm":
+		return "dm"
+	default:
+		return strings.ToLower(strings.TrimSpace(engine))
+	}
 }
 
 // DefaultPort returns the standard TCP port for an engine.
@@ -151,7 +173,7 @@ func DefaultPort(engine string) int {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
 	case "mysql", "mariadb":
 		return 3306
-	case "postgresql":
+	case "postgresql", "opengauss":
 		return 5432
 	case "redis":
 		return 6379
@@ -161,6 +183,18 @@ func DefaultPort(engine string) int {
 		return 1521
 	case "mongodb":
 		return 27017
+	case "tidb":
+		return 4000
+	case "oceanbase_mysql", "oceanbase_oracle":
+		return 2881
+	case "kingbase":
+		return 54321
+	case "clickhouse":
+		return 8123
+	case "dm":
+		return 5236
+	case "elasticsearch":
+		return 9200
 	default:
 		return 0
 	}
@@ -169,14 +203,22 @@ func DefaultPort(engine string) int {
 // DefaultUsername returns a sensible default login username for an engine.
 func DefaultUsername(engine string) string {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
-	case "mysql", "mariadb":
+	case "mysql", "mariadb", "tidb", "oceanbase_mysql":
 		return "root"
 	case "postgresql":
 		return "postgres"
 	case "mssql":
 		return "sa"
-	case "oracle":
+	case "oracle", "kingbase":
 		return "system"
+	case "oceanbase_oracle":
+		return "SYS"
+	case "opengauss":
+		return "omm"
+	case "clickhouse":
+		return "default"
+	case "dm":
+		return "SYSDBA"
 	default:
 		return ""
 	}

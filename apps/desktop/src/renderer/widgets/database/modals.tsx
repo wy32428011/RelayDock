@@ -17,8 +17,7 @@ import type {
 import { endpoint, faultText, requestKey } from '../../core';
 import { writeClipboardText } from '../../lib/clipboard';
 import { Badge, EmptyState, Modal, Notice, Spinner } from '../../ui';
-import type { DbRoadmapTool } from './types';
-import { DB_OBJECT_KIND_LABELS, DB_ROADMAP_TOOLS, getEngineMeta, sanitizeDefaultFileName } from './utils';
+import { DB_OBJECT_KIND_LABELS, getEngineMeta, sanitizeDefaultFileName } from './utils';
 
 export function DiscoverDbModal({
   api,
@@ -671,13 +670,11 @@ export function CommandPaletteModal({
   connections,
   hosts,
   actions,
-  onSelectRoadmap,
   onCancel,
 }: {
   connections: DbConnection[];
   hosts: Host[];
   actions: PaletteItem[];
-  onSelectRoadmap: (tool: DbRoadmapTool) => void;
   onCancel: () => void;
 }) {
   const [query, setQuery] = useState('');
@@ -700,13 +697,6 @@ export function CommandPaletteModal({
         detail: endpoint(h),
         run: () => actions.find((a) => a.id === `discover-host:${h.id}`)?.run(),
       })).filter((item) => actions.some((a) => a.id === `discover-host:${item.id.slice(14)}`)),
-      ...DB_ROADMAP_TOOLS.map((tool) => ({
-        id: `roadmap:${tool.id}`,
-        category: `路线图工具 · ${tool.phase}`,
-        label: tool.label,
-        detail: tool.description,
-        run: () => onSelectRoadmap(tool),
-      })),
     ];
     // Deduplicate by id
     const unique = new Map<string, PaletteItem>();
@@ -715,11 +705,11 @@ export function CommandPaletteModal({
     }
     const needle = query.trim().toLowerCase();
     const list = [...unique.values()];
-    if (!needle) return list.slice(0, 30);
+    if (!needle) return list.slice(0, 36);
     return list.filter((item) =>
       `${item.category} ${item.label} ${item.detail ?? ''}`.toLowerCase().includes(needle),
-    ).slice(0, 30);
-  }, [actions, connections, hosts, onSelectRoadmap, query]);
+    ).slice(0, 36);
+  }, [actions, connections, hosts, query]);
 
   const clampedIndex = Math.min(activeIndex, Math.max(0, items.length - 1));
 
@@ -738,7 +728,7 @@ export function CommandPaletteModal({
   }
 
   return (
-    <Modal title="命令面板 (Ctrl+K)" description="快速检索数据库连接、操作命令与主机运维联动。" onDismiss={onCancel} className="db-palette-modal">
+    <Modal title="命令面板 (Ctrl+K)" description="快速检索数据库连接、操作命令、协同同步与主机运维联动。" onDismiss={onCancel} className="db-palette-modal">
       <div className="rd-dialog-body" onKeyDown={handleKeyDown}>
         <label className="rd-search">
           <Search size={15} aria-hidden="true" />
@@ -776,29 +766,6 @@ export function CommandPaletteModal({
           )}
         </ul>
       </div>
-    </Modal>
-  );
-}
-
-export function RoadmapToolModal({ tool, onCancel }: { tool: DbRoadmapTool; onCancel: () => void }) {
-  return (
-    <Modal title={`${tool.label}（${tool.phase} 规划）`} description="完整 Navicat 工作台路线图入口，待后续阶段启用。" onDismiss={onCancel}>
-      <div className="rd-dialog-body">
-        <Notice tone="info">
-          <div>
-            <strong>当前为 Phase 4 全功能数据库建模、BI 与自动化工作台版本</strong>
-            <p>{tool.description}</p>
-          </div>
-        </Notice>
-        <dl className="review-data">
-          <div><dt>功能名称</dt><dd>{tool.label}</dd></div>
-          <div><dt>计划阶段</dt><dd><Badge tone="info">{tool.phase}</Badge></dd></div>
-          <div><dt>现已可用</dt><dd>8 大引擎连接与远端 SQLite 同步、对象设计器与依赖分析、四视图数据网格、查询创建工具与计划树、多格式导入导出与逻辑备份还原、跨库数据传输、结构同步、数据同步、外键拓扑数据生成、服务器监控、用户权限与 Redis ACL、全局搜索、ER 数据建模画布（逆向/正向/双向同步/图件与字典导出）、BI 图表与 12 列自由网格仪表板、以及自动化批处理、定时调度与远端 Linux 托管定时。</dd></div>
-        </dl>
-      </div>
-      <footer className="rd-dialog-footer">
-        <button type="button" className="rd-button primary" data-focus-initial onClick={onCancel}>知道了</button>
-      </footer>
     </Modal>
   );
 }

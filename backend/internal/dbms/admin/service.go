@@ -66,7 +66,7 @@ func (s *Service) ListUsers(ctx context.Context, connID string) (ListUsersResult
 	defer conn.Close()
 
 	var users []UserInfo
-	switch conn.Engine() {
+	switch driver.BaseSQLFamily(conn.Engine()) {
 	case "mysql", "mariadb":
 		users, err = listMySQLUsers(ctx, conn)
 	case "postgresql":
@@ -103,7 +103,7 @@ func (s *Service) ListRoles(ctx context.Context, connID string) (ListRolesResult
 	defer conn.Close()
 
 	var roles []RoleInfo
-	switch conn.Engine() {
+	switch driver.BaseSQLFamily(conn.Engine()) {
 	case "mysql", "mariadb":
 		roles, err = listMySQLRoles(ctx, conn)
 	case "postgresql":
@@ -139,7 +139,7 @@ func (s *Service) InspectGrants(ctx context.Context, params InspectGrantsParams)
 	}
 	defer conn.Close()
 
-	switch conn.Engine() {
+	switch driver.BaseSQLFamily(conn.Engine()) {
 	case "mysql", "mariadb":
 		return inspectMySQLGrants(ctx, conn, params)
 	case "postgresql":

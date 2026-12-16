@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Database, Download, FolderOpen, RefreshCw, RotateCw, Save, Settings2, X } from 'lucide-react';
+import { Cloud, Database, Download, FolderGit2, FolderOpen, RefreshCw, RotateCw, Save, Settings2, Upload, X } from 'lucide-react';
 import type { Bridge, Methods, MigrationPreview, Settings, Theme, UpdateState, UpdateStatus } from '@relaydock/protocol';
 import { Button, Card, DetailList, Empty, Field, Notice, PaneHeading, faultText, useAction, useConfirmation, useLocalQuery } from './ui';
+import type { DbWorkspaceSyncSection } from './database/types';
 
 const themeLabel: Record<Theme, string> = { dark: '深色', light: '浅色', system: '跟随系统' };
 const numberFields = [
@@ -277,7 +278,18 @@ function DesktopUpdater({ api }: { api: Bridge }) {
   </>;
 }
 
-function Preferences({ api, onTheme, onDirty, onBusy }: { api: Bridge; onTheme: (theme: Theme) => void; onDirty: (value: boolean) => void } & BusyObserver) {
+function Preferences({
+  api,
+  onTheme,
+  onDirty,
+  onBusy,
+  onOpenDbWorkspaceSync,
+}: {
+  api: Bridge;
+  onTheme: (theme: Theme) => void;
+  onDirty: (value: boolean) => void;
+  onOpenDbWorkspaceSync?: (section?: DbWorkspaceSyncSection) => void;
+} & BusyObserver) {
   const load = useCallback(() => api.call('settings.get', {}), [api]);
   const query = useLocalQuery(load);
   const action = useAction();
@@ -293,6 +305,25 @@ function Preferences({ api, onTheme, onDirty, onBusy }: { api: Bridge; onTheme: 
     {query.pending && <Card title="正在读取设置"><p className="rd-w-subtle" role="status">从本地核心读取工作台偏好…</p></Card>}
     {query.error && <Card title="无法读取设置" actions={<Button onClick={query.refresh}>重新读取</Button>}><Notice value={{ tone: 'error', text: query.error }} /></Card>}
     {query.data && <SettingsForm api={api} initial={query.data} onTheme={onTheme} onDirty={onDirty} onBusy={onBusy} />}
+    <Card
+      title="数据库工作区协同与同步"
+      subtitle="导出或导入 Argon2id + AES-256-GCM 加密工作区包（.rdws）、迁移 Navicat（.ncx）连接配置，或配置 Git 目录 / WebDAV / S3 开放团队同步。"
+      actions={
+        <div className="rd-w-actions">
+          <Button variant="primary" disabled={!onOpenDbWorkspaceSync} onClick={() => onOpenDbWorkspaceSync?.('rdws')}>
+            <Cloud aria-hidden="true" size={16} />加密工作区 (.rdws)
+          </Button>
+          <Button disabled={!onOpenDbWorkspaceSync} onClick={() => onOpenDbWorkspaceSync?.('ncx')}>
+            <Upload aria-hidden="true" size={16} />导入 Navicat (.ncx)
+          </Button>
+          <Button disabled={!onOpenDbWorkspaceSync} onClick={() => onOpenDbWorkspaceSync?.('sync')}>
+            <FolderGit2 aria-hidden="true" size={16} />团队同步配置
+          </Button>
+        </div>
+      }
+    >
+      <p className="rd-w-subtle">所有同步认证密钥与端到端加密口令均托管于本机系统凭据库，绝不在配置文件、URL 或日志中落明文。</p>
+    </Card>
     <DesktopUpdater api={api} />
     <Card title="检查应用更新" subtitle="只使用已保存的自定义更新地址。检查仅显示版本信息，不会下载或安装更新。"
       actions={<Button onClick={check} disabled={action.busy}><RefreshCw aria-hidden="true" size={16} />{action.busy ? '正在检查' : '检查更新'}</Button>}>
@@ -394,7 +425,17 @@ function LegacyImport({ api, onTheme, onImport, onBusy }: { api: Bridge; onTheme
   </>;
 }
 
-export function SettingsWorkspace({ api, onTheme, onImport }: { api: Bridge; onTheme: (theme: Theme) => void; onImport?: (() => void) | undefined }) {
+export function SettingsWorkspace({
+  api,
+  onTheme,
+  onImport,
+  onOpenDbWorkspaceSync,
+}: {
+  api: Bridge;
+  onTheme: (theme: Theme) => void;
+  onImport?: (() => void) | undefined;
+  onOpenDbWorkspaceSync?: (section?: DbWorkspaceSyncSection) => void;
+}) {
   const [section, setSection] = useState<'preferences' | 'migration'>('preferences');
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -407,12 +448,12 @@ export function SettingsWorkspace({ api, onTheme, onImport }: { api: Bridge; onT
     } else setSection(next);
   }
   return <>
-    <PaneHeading title="系统设置" description="配置这台工作站的连接与外观，按需检查更新或导入旧版快照。" icon={<Settings2 size={25} />} />
+    <PaneHeading title="系统设置" description="配置这台工作站的连接与外观，按需检查更新、协同同步数据库工作区或导入旧版快照。" icon={<Settings2 size={25} />} />
     <div className="rd-w-actions" role="group" aria-label="设置分类">
       <Button aria-pressed={section === 'preferences'} disabled={busy} onClick={() => select('preferences')}>工作台偏好</Button>
       <Button aria-pressed={section === 'migration'} disabled={busy} onClick={() => select('migration')}>旧版数据</Button>
     </div>
-    {section === 'preferences' ? <Preferences api={api} onTheme={onTheme} onDirty={setDirty} onBusy={setBusy} /> : <LegacyImport api={api} onTheme={onTheme} onImport={onImport} onBusy={setBusy} />}
+    {section === 'preferences' ? <Preferences api={api} onTheme={onTheme} onDirty={setDirty} onBusy={setBusy} onOpenDbWorkspaceSync={onOpenDbWorkspaceSync} /> : <LegacyImport api={api} onTheme={onTheme} onImport={onImport} onBusy={setBusy} />}
     {dialog}
   </>;
 }

@@ -12,10 +12,14 @@ import type {
   DbConnectionDraft,
   DbDataFileFormat,
   DbDataGenGenerator,
+  DbDriverCategory,
+  DbDriverDescriptor,
+  DbDriverSupportLevel,
   DbEngine,
   DbEngineOptions,
   DbEnvTag,
   DbErNotation,
+  DbEsHealthStatus,
   DbLobRef,
   DbMaintainAction,
   DbModelType,
@@ -26,20 +30,357 @@ import type {
   DbSearchHitKind,
   DbSearchMatchMode,
   DbSearchScope,
-  MenuActionId,
+  DbWorkspaceAssetKind,
+  DbWorkspaceConflictPolicy,
+  DbWorkspaceSyncMode,
 } from '@relaydock/protocol';
 import type { DbEngineMeta, DbEnvMeta, DbRoadmapTool } from './types';
 
-export const DB_ENGINES: readonly DbEngineMeta[] = [
-  { id: 'mysql', label: 'MySQL', shortLabel: 'MySQL', defaultPort: 3306, defaultUser: 'root', phase1Ready: true, isRelational: true, hasSchemas: false, hasEvents: true, hasFile: false, hasProcedures: true, hasTriggers: true },
-  { id: 'mariadb', label: 'MariaDB', shortLabel: 'MariaDB', defaultPort: 3306, defaultUser: 'root', phase1Ready: true, isRelational: true, hasSchemas: false, hasEvents: true, hasFile: false, hasProcedures: true, hasSequences: true, hasTriggers: true },
-  { id: 'postgresql', label: 'PostgreSQL', shortLabel: 'PG', defaultPort: 5432, defaultUser: 'postgres', phase1Ready: true, isRelational: true, hasSchemas: true, hasEvents: false, hasFile: false, hasMaterializedViews: true, hasProcedures: true, hasSequences: true, hasTriggers: true },
-  { id: 'sqlite', label: 'SQLite', shortLabel: 'SQLite', defaultPort: 0, defaultUser: '', phase1Ready: true, isRelational: true, hasSchemas: false, hasEvents: false, hasFile: true, hasTriggers: true },
-  { id: 'mssql', label: 'SQL Server', shortLabel: 'MSSQL', defaultPort: 1433, defaultUser: 'sa', phase1Ready: true, isRelational: true, hasSchemas: true, hasEvents: false, hasFile: false, hasProcedures: true, hasSequences: true, hasTriggers: true },
-  { id: 'oracle', label: 'Oracle', shortLabel: 'Oracle', defaultPort: 1521, defaultUser: 'system', phase1Ready: true, isRelational: true, hasSchemas: true, hasEvents: false, hasFile: false, hasMaterializedViews: true, hasProcedures: true, hasSequences: true, hasTriggers: true },
-  { id: 'mongodb', label: 'MongoDB', shortLabel: 'Mongo', defaultPort: 27017, defaultUser: 'admin', phase1Ready: true, isRelational: false, hasSchemas: false, hasEvents: false, hasFile: false, isDocument: true },
-  { id: 'redis', label: 'Redis', shortLabel: 'Redis', defaultPort: 6379, defaultUser: '', phase1Ready: true, isRelational: false, hasSchemas: false, hasEvents: false, hasFile: false },
+export const DB_DRIVER_CATEGORY_ORDER: readonly DbDriverCategory[] = [
+  'relational',
+  'nosql',
+  'search',
+  'cloud_domestic',
 ];
+
+export const DB_DRIVER_CATEGORY_LABELS: Record<DbDriverCategory, string> = {
+  relational: '主流关系型',
+  nosql: 'NoSQL',
+  search: '搜索与分析',
+  cloud_domestic: '国产与云原生',
+};
+
+export const DB_DRIVER_SUPPORT_LEVEL_LABELS: Record<DbDriverSupportLevel, { label: string; tone: 'good' | 'info' | 'warn' }> = {
+  native_pure_go: { label: '纯 Go 原生驱动', tone: 'good' },
+  dialect_compatible: { label: '协议兼容驱动', tone: 'info' },
+  modeling_only: { label: '建模与 DDL 支持', tone: 'warn' },
+};
+
+export const DB_ENGINES: readonly DbEngineMeta[] = [
+  {
+    id: 'mysql',
+    label: 'MySQL',
+    shortLabel: 'MySQL',
+    category: 'relational',
+    supportLevel: 'native_pure_go',
+    wireFamily: 'mysql',
+    notes: '纯 Go MySQL 协议驱动，支持事务、对象设计、导入导出、监控与权限管理',
+    defaultPort: 3306,
+    defaultUser: 'root',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: false,
+    hasEvents: true,
+    hasFile: false,
+    hasProcedures: true,
+    hasTriggers: true,
+  },
+  {
+    id: 'mariadb',
+    label: 'MariaDB',
+    shortLabel: 'MariaDB',
+    category: 'relational',
+    supportLevel: 'native_pure_go',
+    wireFamily: 'mysql',
+    notes: '纯 Go MariaDB 协议驱动，完整兼容 MySQL 工具链与序列特性',
+    defaultPort: 3306,
+    defaultUser: 'root',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: false,
+    hasEvents: true,
+    hasFile: false,
+    hasProcedures: true,
+    hasSequences: true,
+    hasTriggers: true,
+  },
+  {
+    id: 'postgresql',
+    label: 'PostgreSQL',
+    shortLabel: 'PG',
+    category: 'relational',
+    supportLevel: 'native_pure_go',
+    wireFamily: 'postgresql',
+    notes: '纯 Go pgx/v5 驱动，支持 Schema、物化视图、序列、EXPLAIN 与实时监控',
+    defaultPort: 5432,
+    defaultUser: 'postgres',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: true,
+    hasEvents: false,
+    hasFile: false,
+    hasMaterializedViews: true,
+    hasProcedures: true,
+    hasSequences: true,
+    hasTriggers: true,
+  },
+  {
+    id: 'sqlite',
+    label: 'SQLite',
+    shortLabel: 'SQLite',
+    category: 'relational',
+    supportLevel: 'native_pure_go',
+    wireFamily: 'sqlite',
+    notes: '纯 Go 零 CGO SQLite 驱动，支持本地与远端主机 SFTP 同步',
+    defaultPort: 0,
+    defaultUser: '',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: false,
+    hasEvents: false,
+    hasFile: true,
+    hasTriggers: true,
+  },
+  {
+    id: 'mssql',
+    label: 'SQL Server',
+    shortLabel: 'MSSQL',
+    category: 'relational',
+    supportLevel: 'native_pure_go',
+    wireFamily: 'tds',
+    notes: '纯 Go TDS 协议驱动，支持 Schema、存储过程、触发器与监控',
+    defaultPort: 1433,
+    defaultUser: 'sa',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: true,
+    hasEvents: false,
+    hasFile: false,
+    hasProcedures: true,
+    hasSequences: true,
+    hasTriggers: true,
+  },
+  {
+    id: 'oracle',
+    label: 'Oracle',
+    shortLabel: 'Oracle',
+    category: 'relational',
+    supportLevel: 'native_pure_go',
+    wireFamily: 'oracle',
+    notes: '纯 Go Oracle 驱动（免 Instant Client），支持 Service Name/SID 与对象管理',
+    defaultPort: 1521,
+    defaultUser: 'system',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: true,
+    hasEvents: false,
+    hasFile: false,
+    hasMaterializedViews: true,
+    hasProcedures: true,
+    hasSequences: true,
+    hasTriggers: true,
+  },
+  {
+    id: 'redis',
+    label: 'Redis',
+    shortLabel: 'Redis',
+    category: 'nosql',
+    supportLevel: 'native_pure_go',
+    wireFamily: 'resp',
+    notes: '纯 Go RESP 驱动，支持键空间浏览、命令终端、Pub/Sub 与 ACL 管理',
+    defaultPort: 6379,
+    defaultUser: '',
+    phase1Ready: true,
+    isRelational: false,
+    hasSchemas: false,
+    hasEvents: false,
+    hasFile: false,
+  },
+  {
+    id: 'mongodb',
+    label: 'MongoDB',
+    shortLabel: 'Mongo',
+    category: 'nosql',
+    supportLevel: 'native_pure_go',
+    wireFamily: 'mongodb',
+    notes: '纯 Go MongoDB 驱动，支持文档 CRUD、聚合管道、索引、校验规则与 GridFS',
+    defaultPort: 27017,
+    defaultUser: 'admin',
+    phase1Ready: true,
+    isRelational: false,
+    hasSchemas: false,
+    hasEvents: false,
+    hasFile: false,
+    isDocument: true,
+  },
+  {
+    id: 'elasticsearch',
+    label: 'Elasticsearch',
+    shortLabel: 'ES',
+    category: 'search',
+    supportLevel: 'native_pure_go',
+    wireFamily: 'elasticsearch_http',
+    notes: '纯 Go HTTP 轻量化集群健康、索引、Mapping、DSL 检索与受控 REST 控制台',
+    defaultPort: 9200,
+    defaultUser: 'elastic',
+    phase1Ready: true,
+    isRelational: false,
+    hasSchemas: false,
+    hasEvents: false,
+    hasFile: false,
+    isSearch: true,
+  },
+  {
+    id: 'tidb',
+    label: 'TiDB',
+    shortLabel: 'TiDB',
+    category: 'cloud_domestic',
+    supportLevel: 'dialect_compatible',
+    wireFamily: 'mysql',
+    notes: '基于 MySQL 协议兼容模式连接，支持 TiDB 方言、序列与统计视图',
+    defaultPort: 4000,
+    defaultUser: 'root',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: false,
+    hasEvents: false,
+    hasFile: false,
+    hasSequences: true,
+  },
+  {
+    id: 'oceanbase_mysql',
+    label: 'OceanBase (MySQL)',
+    shortLabel: 'OB-MySQL',
+    category: 'cloud_domestic',
+    supportLevel: 'dialect_compatible',
+    wireFamily: 'mysql',
+    notes: '基于 MySQL 协议兼容模式连接，自动拼装 user@tenant#cluster 租户用户名',
+    defaultPort: 2881,
+    defaultUser: 'root',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: false,
+    hasEvents: false,
+    hasFile: false,
+    hasProcedures: true,
+    hasTriggers: true,
+  },
+  {
+    id: 'oceanbase_oracle',
+    label: 'OceanBase (Oracle)',
+    shortLabel: 'OB-Oracle',
+    category: 'cloud_domestic',
+    supportLevel: 'dialect_compatible',
+    wireFamily: 'oracle',
+    notes: '基于 Oracle 协议兼容模式连接，支持租户/集群凭据组装与 Oracle 方言',
+    defaultPort: 2881,
+    defaultUser: 'SYS',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: true,
+    hasEvents: false,
+    hasFile: false,
+    hasMaterializedViews: true,
+    hasProcedures: true,
+    hasSequences: true,
+    hasTriggers: true,
+  },
+  {
+    id: 'kingbase',
+    label: 'KingbaseES (人大金仓)',
+    shortLabel: 'Kingbase',
+    category: 'cloud_domestic',
+    supportLevel: 'dialect_compatible',
+    wireFamily: 'postgresql',
+    notes: '基于 PostgreSQL 协议兼容模式连接，支持 Schema/SearchPath 与国产方言',
+    defaultPort: 54321,
+    defaultUser: 'system',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: true,
+    hasEvents: false,
+    hasFile: false,
+    hasMaterializedViews: true,
+    hasProcedures: true,
+    hasSequences: true,
+    hasTriggers: true,
+  },
+  {
+    id: 'opengauss',
+    label: 'openGauss',
+    shortLabel: 'openGauss',
+    category: 'cloud_domestic',
+    supportLevel: 'dialect_compatible',
+    wireFamily: 'postgresql',
+    notes: '基于 PostgreSQL 协议兼容模式连接，支持 openGauss Schema 与查询分析',
+    defaultPort: 5432,
+    defaultUser: 'omm',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: true,
+    hasEvents: false,
+    hasFile: false,
+    hasMaterializedViews: true,
+    hasProcedures: true,
+    hasSequences: true,
+    hasTriggers: true,
+  },
+  {
+    id: 'clickhouse',
+    label: 'ClickHouse',
+    shortLabel: 'ClickHouse',
+    category: 'cloud_domestic',
+    supportLevel: 'native_pure_go',
+    wireFamily: 'clickhouse_http',
+    notes: '纯 Go HTTP 接口驱动，支持 SSH 隧道、JSONCompact 查询、元数据内省、EXPLAIN 与实时监控',
+    defaultPort: 8123,
+    defaultUser: 'default',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: false,
+    hasEvents: false,
+    hasFile: false,
+    hasMaterializedViews: true,
+  },
+  {
+    id: 'dm',
+    label: '达梦 DM8',
+    shortLabel: 'DM8',
+    category: 'cloud_domestic',
+    supportLevel: 'modeling_only',
+    wireFamily: 'dm_modeling',
+    notes: '建模与 DDL 支持：支持达梦 DM8 ER 建模、正向 DDL 生成、SQL 格式化与连接保存（暂不支持实时直连）',
+    defaultPort: 5236,
+    defaultUser: 'SYSDBA',
+    phase1Ready: true,
+    isRelational: true,
+    hasSchemas: true,
+    hasEvents: false,
+    hasFile: false,
+    hasSequences: true,
+    isModelingOnly: true,
+  },
+];
+
+export const DEFAULT_DRIVER_CATALOG: readonly DbDriverDescriptor[] = DB_ENGINES.map((eng) => ({
+  engine: eng.id,
+  label: eng.label,
+  category: eng.category,
+  defaultPort: eng.defaultPort,
+  supportLevel: eng.supportLevel,
+  wireFamily: eng.wireFamily,
+  notes: eng.notes,
+  capabilities: {
+    transactions: eng.isRelational && eng.id !== 'clickhouse' && eng.id !== 'dm',
+    savepoints: eng.isRelational && eng.id !== 'clickhouse' && eng.id !== 'dm',
+    schemas: eng.hasSchemas,
+    views: eng.isRelational,
+    materializedViews: Boolean(eng.hasMaterializedViews),
+    routines: Boolean(eng.hasProcedures),
+    triggers: Boolean(eng.hasTriggers),
+    events: eng.hasEvents,
+    sequences: Boolean(eng.hasSequences),
+    explain: eng.isRelational && eng.id !== 'dm',
+    killQuery: eng.isRelational && eng.id !== 'sqlite' && eng.id !== 'dm',
+    serverMonitor: eng.id !== 'sqlite' && eng.id !== 'dm',
+    userAdmin: eng.id !== 'sqlite' && eng.id !== 'dm' && eng.id !== 'elasticsearch',
+    inlineEdit: eng.isRelational && eng.id !== 'clickhouse' && eng.id !== 'dm',
+    ddlDesign: eng.isRelational,
+    nosqlDocument: Boolean(eng.isDocument || eng.isSearch),
+    nosqlKeyValue: eng.id === 'redis',
+    supportsReadOnly: true,
+  },
+}));
 
 export function getEngineMeta(engine: DbEngine): DbEngineMeta {
   return DB_ENGINES.find((item) => item.id === engine) ?? DB_ENGINES[0];
@@ -113,16 +454,8 @@ export const DB_BACKUP_FORMAT_LABELS: Record<DbBackupFormat, string> = {
   bson: 'BSON 备份 (.bson)',
 };
 
-export const DB_ROADMAP_TOOLS: readonly DbRoadmapTool[] = [
-  { id: 'conn_io', actionId: 'import_connections', label: '导入 / 导出连接配置', phase: 'Phase 5', category: 'workspace', description: '导出脱敏连接拓扑或兼容导入外部连接配置文件。' },
-  { id: 'workspace_io', actionId: 'export_workspace', label: '加密工作区同步', phase: 'Phase 5', category: 'workspace', description: '本地加密工作区包导入导出及 Git / WebDAV 团队协同。' },
-];
-
-export function findRoadmapToolByAction(action: MenuActionId): DbRoadmapTool | undefined {
-  if (action === 'export_connections') return DB_ROADMAP_TOOLS.find((t) => t.id === 'conn_io');
-  if (action === 'import_workspace') return DB_ROADMAP_TOOLS.find((t) => t.id === 'workspace_io');
-  return DB_ROADMAP_TOOLS.find((t) => t.actionId === action);
-}
+// All Phase 1–5 capabilities are fully unlocked; zero roadmap placeholders remain.
+export const DB_ROADMAP_TOOLS: readonly DbRoadmapTool[] = [];
 
 export function isLobRef(value: DbCellValue): value is DbLobRef {
   return Boolean(value && typeof value === 'object' && '__rdLob' in value && value.__rdLob === true);
@@ -146,7 +479,7 @@ export function cellDisplaySummary(value: DbCellValue): string {
 }
 
 export function quoteIdent(name: string, engine: DbEngine): string {
-  if (engine === 'mysql' || engine === 'mariadb') {
+  if (engine === 'mysql' || engine === 'mariadb' || engine === 'tidb' || engine === 'oceanbase_mysql' || engine === 'clickhouse') {
     return `\`${name.replace(/`/g, '``')}\``;
   }
   if (engine === 'mssql') {
@@ -561,6 +894,14 @@ export function cleanEngineOptionsForRpc(options: DbEngineOptions | undefined): 
   const mssql = stripEmptyFields(options.mssql);
   const oracle = stripEmptyFields(options.oracle);
   const mongodb = stripEmptyFields(options.mongodb);
+  const tidb = stripEmptyFields(options.tidb);
+  const oceanbaseMysql = stripEmptyFields(options.oceanbaseMysql);
+  const oceanbaseOracle = stripEmptyFields(options.oceanbaseOracle);
+  const kingbase = stripEmptyFields(options.kingbase);
+  const opengauss = stripEmptyFields(options.opengauss);
+  const clickhouse = stripEmptyFields(options.clickhouse);
+  const dm = stripEmptyFields(options.dm);
+  const elasticsearch = stripEmptyFields(options.elasticsearch);
   if (mysql) out.mysql = mysql;
   if (mariadb) out.mariadb = mariadb;
   if (postgresql) out.postgresql = postgresql;
@@ -569,6 +910,14 @@ export function cleanEngineOptionsForRpc(options: DbEngineOptions | undefined): 
   if (mssql) out.mssql = mssql;
   if (oracle) out.oracle = oracle;
   if (mongodb) out.mongodb = mongodb;
+  if (tidb) out.tidb = tidb;
+  if (oceanbaseMysql) out.oceanbaseMysql = oceanbaseMysql;
+  if (oceanbaseOracle) out.oceanbaseOracle = oceanbaseOracle;
+  if (kingbase) out.kingbase = kingbase;
+  if (opengauss) out.opengauss = opengauss;
+  if (clickhouse) out.clickhouse = clickhouse;
+  if (dm) out.dm = dm;
+  if (elasticsearch) out.elasticsearch = elasticsearch;
   if (options.useGlobalProxy !== undefined) out.useGlobalProxy = options.useGlobalProxy;
   if (typeof options.keepAliveSeconds === 'number' && Number.isFinite(options.keepAliveSeconds)) {
     out.keepAliveSeconds = options.keepAliveSeconds;
@@ -647,6 +996,9 @@ export function suggestConfigPathForEngine(engine: DbEngine, os?: string): strin
     case 'postgresql': return '/etc/postgresql/16/main/postgresql.conf';
     case 'mongodb': return '/etc/mongod.conf';
     case 'mssql': return '/var/opt/mssql/mssql.conf';
+    case 'clickhouse': return '/etc/clickhouse-server/config.xml';
+    case 'elasticsearch': return '/etc/elasticsearch/elasticsearch.yml';
+    case 'tidb': return '/etc/tidb/tidb.toml';
     default: return undefined;
   }
 }
@@ -1120,4 +1472,115 @@ export function describeCronExpr(expr: string): string {
   }
   return `计划：分(${min}) 时(${hour}) 日(${dom}) 月(${mon}) 周(${dow})`;
 }
+
+export const DB_WORKSPACE_ASSET_LABELS: Record<DbWorkspaceAssetKind, string> = {
+  group: '连接分组',
+  connection: '数据库连接',
+  saved_query: '已保存查询',
+  snippet: 'SQL 片段',
+  favorite: '收藏对象',
+  profile: '复用方案',
+  model: 'ER 数据模型',
+  bi_workspace: 'BI 工作区',
+  bi_datasource: 'BI 数据源',
+  bi_dashboard: 'BI 仪表板',
+  automation_batch: '自动化批处理',
+  automation_schedule: '自动化定时任务',
+};
+
+export const DB_WORKSPACE_CONFLICT_POLICY_LABELS: Record<DbWorkspaceConflictPolicy, string> = {
+  skip: '跳过冲突项（保留本地）',
+  overwrite: '覆盖本地同名项',
+  rename: '重命名保留双方',
+};
+
+export const DB_WORKSPACE_SYNC_MODE_LABELS: Record<DbWorkspaceSyncMode, string> = {
+  disabled: '未启用',
+  git_dir: 'Git 本地同步目录',
+  webdav: 'WebDAV 远端加密同步',
+  s3: 'S3 兼容对象存储加密同步',
+};
+
+export const DB_ES_HEALTH_META: Record<DbEsHealthStatus, { label: string; tone: 'good' | 'warn' | 'error' | 'neutral' }> = {
+  green: { label: '绿色 · 正常', tone: 'good' },
+  yellow: { label: '黄色 · 告警', tone: 'warn' },
+  red: { label: '红色 · 异常', tone: 'error' },
+  unknown: { label: '状态未知', tone: 'neutral' },
+};
+
+export function validateWorkspaceSyncUrl(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/[\s\\?#]/.test(trimmed)) {
+    return '地址禁止包含空格、反斜杠、查询参数 (?) 或片段 (#)。';
+  }
+  const candidate = trimmed.includes('://') ? trimmed : `https://${trimmed}`;
+  const schemeEnd = candidate.indexOf('://');
+  if (schemeEnd <= 0) return '请输入有效的 HTTP(S) 服务地址。';
+  const afterScheme = candidate.slice(schemeEnd + 3);
+  const slashIndex = afterScheme.indexOf('/');
+  const authority = slashIndex >= 0 ? afterScheme.slice(0, slashIndex) : afterScheme;
+  if (!authority || authority.includes('@')) {
+    return 'URL 严禁内嵌用户名或密码，请在下方独立密钥输入框中填写凭据。';
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '仅支持 http:// 或 https:// 协议。';
+    }
+    if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return 'URL 严禁内嵌凭据、查询参数或片段。';
+    }
+    if (parsed.port !== '') {
+      const portNum = Number(parsed.port);
+      if (!Number.isSafeInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return '端口号须在 1–65535 之间。';
+      }
+    }
+  } catch {
+    return '请输入有效的 HTTP(S) 服务地址。';
+  }
+  return undefined;
+}
+
+export function validateEsIndexName(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return '请输入索引名称或匹配模式（如 logs-* 或 *）。';
+  if (/[\s/\\?#]/.test(trimmed) || trimmed.includes('..')) {
+    return '索引名不可包含空白字符、/、\\、?、# 或路径穿越 ..。';
+  }
+  return undefined;
+}
+
+export function validateEsRequestPath(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return '请输入以 / 开头的 REST 请求路径。';
+  if (!trimmed.startsWith('/')) return 'REST 路径必须以 / 开头（例如 /_cluster/health）。';
+  if (trimmed.startsWith('//') || trimmed.includes('://')) {
+    return '禁止使用 // 或完整 URL 覆盖目标主机地址。';
+  }
+  if (/[\s\\#]/.test(trimmed)) {
+    return 'REST 路径不可包含空白字符、反斜杠或 # 片段。';
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return 'REST 路径不可包含控制字符。';
+  }
+  const queryIndex = trimmed.indexOf('?');
+  const pathPart = queryIndex >= 0 ? trimmed.slice(0, queryIndex) : trimmed;
+  if (pathPart.includes('..')) {
+    return 'REST 路径禁止包含路径穿越 ..。';
+  }
+  return undefined;
+}
+
+export function prettyPrintJson(raw: string | undefined): string {
+  if (!raw || !raw.trim()) return '';
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
 

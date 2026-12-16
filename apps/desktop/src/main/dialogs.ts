@@ -134,6 +134,7 @@ export const openDialogOptions: Record<DialogReadPurpose | DialogDirectoryPurpos
     properties: ['openFile'],
     filters: [
       { name: '连接配置文件', extensions: ['json', 'ncx', 'xml'] },
+      { name: 'Navicat 连接文件 (.ncx)', extensions: ['ncx'] },
       { name: '所有文件', extensions: ['*'] },
     ],
   },
@@ -303,7 +304,9 @@ function prioritizeFiltersForDefaultName(filters: readonly FileFilter[], default
     const match = matchFilterExtension(defaultName, cloned[i].extensions);
     if (!match) continue;
     const matchLength = normalizeFilterExtension(match).length;
-    if (matchLength > bestLength) {
+    const isBetter = matchLength > bestLength ||
+      (matchLength === bestLength && matchedIndex >= 0 && cloned[i].extensions.length < cloned[matchedIndex].extensions.length);
+    if (isBetter) {
       matchedIndex = i;
       matchedExtension = match;
       bestLength = matchLength;
@@ -323,6 +326,18 @@ function prioritizeFiltersForDefaultName(filters: readonly FileFilter[], default
     ...cloned.slice(0, matchedIndex),
     ...cloned.slice(matchedIndex + 1),
   ];
+}
+
+export function buildOpenDialogOptions(
+  purpose: DialogReadPurpose | DialogDirectoryPurpose,
+  defaultName?: string,
+): OpenDialogOptions {
+  const preset = openDialogOptions[purpose];
+  return {
+    ...preset,
+    ...(preset.properties ? { properties: [...preset.properties] } : {}),
+    ...(preset.filters ? { filters: prioritizeFiltersForDefaultName(preset.filters, defaultName) } : {}),
+  };
 }
 
 export function buildSaveDialogOptions(purpose: DialogWritePurpose, defaultName?: string): SaveDialogOptions {

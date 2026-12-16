@@ -54,7 +54,7 @@ func BuildPlan(engine string, spec ChangeSpec, secretPassword string) (CompiledA
 		return CompiledAdminPlan{}, rpc.Error("BAD_PARAMS", "主体名称包含非法控制字符")
 	}
 
-	switch eng {
+	switch driver.BaseSQLFamily(eng) {
 	case "mysql", "mariadb":
 		return buildMySQLPlan(eng, spec, secretPassword)
 	case "postgresql":

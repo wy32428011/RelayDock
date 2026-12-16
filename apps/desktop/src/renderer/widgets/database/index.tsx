@@ -1,8 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 import {
-  Activity, AlertTriangle, Archive, ArrowRightLeft, BarChart3, BookMarked, ChevronDown, ChevronUp, Clock3, Code2, Columns2, Command,
-  Copy, Database, Download, Eye, FileCode2, FolderPlus, GitBranch, GitCompare, History, Key, Layers, LayoutGrid, ListTodo,
+  Activity, AlertTriangle, Archive, ArrowRightLeft, BarChart3, BookMarked, ChevronDown, ChevronUp, Clock3, Cloud, Code2, Columns2, Command,
+  Copy, Database, Download, Eye, FileCode2, FileKey2, FolderGit2, FolderPlus, GitBranch, GitCompare, History, Key, Layers, LayoutGrid, ListTodo,
   Lock, PanelBottom, PanelLeft, PenTool, Pin, Play, Plus, Radar, RefreshCw, RotateCcw, Search,
   Shield, Sparkles, Square, Table2, Terminal, Trash2, Upload, Users, Wrench, X,
 } from 'lucide-react';
@@ -47,7 +47,6 @@ import {
   DiscoverDbModal,
   GroupModal,
   ObjectActionModal,
-  RoadmapToolModal,
   ShortcutsModal,
   SqlJobModal,
   type ObjectModalAction,
@@ -62,23 +61,24 @@ import type {
   DatabaseWorkspaceProps,
   DbBiSeedFromSql,
   DbDesignerObjectKind,
+  DbEsSubTab,
   DbModelerReverseTarget,
   DbOverviewTab,
   DbQueryTab,
-  DbRoadmapTool,
   DbTab,
   DbWorkspaceSummary,
+  DbWorkspaceSyncSection,
 } from './types';
 import {
   cleanConnectionDraftForRpc,
   connectionToDraft,
   DB_AUTOMATION_RUN_STATE_LABELS,
+  DB_DRIVER_CATEGORY_LABELS,
+  DB_DRIVER_CATEGORY_ORDER,
   DB_ENGINES,
   DB_ENV_META,
   DB_MAINTAIN_ACTION_LABELS,
   DB_OBJECT_KIND_LABELS,
-  DB_ROADMAP_TOOLS,
-  findRoadmapToolByAction,
   getEngineMeta,
   makeNodeKey,
   parseRedisDbFromLabel,
@@ -93,6 +93,8 @@ const DbGlobalSearchPane = lazy(() => import('./global-search').then((m) => ({ d
 const DbModelerPane = lazy(() => import('./modeler').then((m) => ({ default: m.DbModelerPane })));
 const DbBiDashboardPane = lazy(() => import('./bi-dashboard').then((m) => ({ default: m.DbBiDashboardPane })));
 const DbAutomationPane = lazy(() => import('./automation').then((m) => ({ default: m.DbAutomationPane })));
+const DbEsPane = lazy(() => import('./es-pane').then((m) => ({ default: m.DbEsPane })));
+const DbWorkspaceSyncPane = lazy(() => import('./workspace-sync').then((m) => ({ default: m.DbWorkspaceSyncPane })));
 
 export type { DatabaseWorkspaceProps, DbWorkspaceRequest, DbWorkspaceSummary } from './types';
 
@@ -322,7 +324,6 @@ export function DatabaseWorkspace({
   const [deleteConnTarget, setDeleteConnTarget] = useState<DbConnection>();
   const [deleteConnBusy, setDeleteConnBusy] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [roadmapTool, setRoadmapTool] = useState<DbRoadmapTool>();
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
   const [tabContextMenu, setTabContextMenu] = useState<{ x: number; y: number; tabId: string }>();
@@ -576,8 +577,97 @@ export function DatabaseWorkspace({
     return opened;
   }, [api]);
 
+  const loadEsIndices = useCallback(async (conn: DbConnection) => {
+    const st = useDbStore.getState();
+    const key = makeNodeKey(conn.id, undefined, undefined, 'index');
+    st.setTreeLoading(key, true);
+    try {
+      const pattern = conn.options?.elasticsearch?.indexPattern?.trim();
+      const res = await api.call('db.es.listIndices', {
+        connectionId: conn.id,
+        ...(pattern ? { pattern } : {}),
+      });
+      const items: DbObjectSummary[] = (res.indices ?? []).map((idx) => ({
+        kind: 'index',
+        name: idx.name,
+        rowCountEstimate: idx.docsCount,
+        dataBytes: idx.storeSizeBytes,
+        comment: `${idx.health} · ${idx.status}`,
+      }));
+      useDbStore.getState().setTreeObjects(key, items);
+    } catch (cause) {
+      useDbStore.getState().pushMessage('error', conn.name, faultText(cause));
+    } finally {
+      useDbStore.getState().setTreeLoading(key, false);
+    }
+  }, [api]);
+
+  const openEsTab = useCallback((
+    conn: DbConnection,
+    initialIndex?: string,
+    initialSubTab: DbEsSubTab = 'health',
+  ) => {
+    const st = useDbStore.getState();
+    const tabId = `es:${conn.id}`;
+    const existing = st.tabs.some((t) => t.id === tabId);
+    const focusNonce = phase4Nonce.current++;
+    st.openTab({
+      id: tabId,
+      kind: 'elasticsearch',
+      title: `ES · ${conn.name}`,
+      connectionId: conn.id,
+      initialSubTab,
+      ...(initialIndex ? { initialIndex } : {}),
+      focusNonce,
+    });
+    if (existing) {
+      st.updateTab(tabId, {
+        initialSubTab,
+        ...(initialIndex ? { initialIndex } : {}),
+        focusNonce,
+      });
+    }
+  }, []);
+
+  const openWorkspaceSyncTab = useCallback((
+    section: DbWorkspaceSyncSection = 'rdws',
+    action?: 'export_rdws' | 'import_rdws' | 'import_ncx' | 'sync',
+  ) => {
+    const st = useDbStore.getState();
+    const tabId = 'workspace_sync:main';
+    const existing = st.tabs.some((t) => t.id === tabId);
+    const actionNonce = phase4Nonce.current++;
+    st.openTab({
+      id: tabId,
+      kind: 'workspace_sync',
+      title: '工作区协同与同步',
+      connectionId: '',
+      initialSection: section,
+      ...(action ? { initialAction: action } : {}),
+      actionNonce,
+    });
+    if (existing) {
+      st.updateTab(tabId, {
+        initialSection: section,
+        ...(action ? { initialAction: action } : {}),
+        actionNonce,
+      });
+    }
+  }, []);
+
   const connectConnection = useCallback(async (conn: DbConnection) => {
     const st = useDbStore.getState();
+    if (conn.engine === 'elasticsearch') {
+      st.toggleNodeExpanded(makeNodeKey(conn.id), true);
+      openEsTab(conn, undefined, 'health');
+      await loadEsIndices(conn);
+      return;
+    }
+    if (conn.engine === 'dm') {
+      st.toggleNodeExpanded(makeNodeKey(conn.id), true);
+      st.pushMessage('warn', conn.name, '达梦 DM8 当前提供「建模与 DDL 支持」，暂不支持实时直连查询；可在 ER 建模与 SQL 格式化中直接使用。');
+      return;
+    }
     try {
       const sess = await ensureSession(conn.id, conn.databaseName, 'workspace');
       st.toggleNodeExpanded(makeNodeKey(conn.id), true);
@@ -602,7 +692,7 @@ export function DatabaseWorkspace({
       setGlobalError(msg);
       st.pushMessage('error', conn.name, msg);
     }
-  }, [ensureSession, loadChildren]);
+  }, [ensureSession, loadChildren, loadEsIndices, openEsTab]);
 
   const disconnectConnection = useCallback(async (conn: DbConnection) => {
     const st = useDbStore.getState();
@@ -1169,15 +1259,27 @@ export function DatabaseWorkspace({
       openAutomationTab();
       return;
     }
+    if (action === 'export_workspace') {
+      openWorkspaceSyncTab('rdws', 'export_rdws');
+      return;
+    }
+    if (action === 'import_workspace') {
+      openWorkspaceSyncTab('rdws', 'import_rdws');
+      return;
+    }
+    if (action === 'import_connections') {
+      openWorkspaceSyncTab('ncx', 'import_ncx');
+      return;
+    }
+    if (action === 'export_connections') {
+      openWorkspaceSyncTab('rdws', 'export_rdws');
+      return;
+    }
     if (action === 'toggle_db_explorer') { st.toggleSidebar(); return; }
     if (action === 'toggle_db_bottom_dock') { st.toggleBottomDock(); return; }
     if (action === 'toggle_db_inspector') { st.toggleInspector(); return; }
     if (action === 'open_command_palette') { setPaletteOpen(true); return; }
     if (action === 'show_shortcuts') { setShortcutsOpen(true); return; }
-    const roadmap = findRoadmapToolByAction(action);
-    if (roadmap) {
-      setRoadmapTool(roadmap);
-    }
   }, [
     openAutomationTab,
     openBiDashboardTab,
@@ -1188,9 +1290,10 @@ export function DatabaseWorkspace({
     openNewQueryTab,
     openSyncTransferTab,
     openUserAdminTab,
+    openWorkspaceSyncTab,
   ]);
 
-  // Process incoming requests from App.tsx (CatalogRow, HostRoute, HostRail, DeployWorkspace, Menu)
+  // Process incoming requests from App.tsx (CatalogRow, HostRoute, HostRail, DeployWorkspace, Settings, Menu)
   useEffect(() => {
     if (!request || request.nonce === lastRequestNonce.current) return;
     lastRequestNonce.current = request.nonce;
@@ -1222,6 +1325,8 @@ export function DatabaseWorkspace({
       st.setHostFilterId(request.hostId);
     } else if (request.kind === 'menu_action') {
       handleMenuAction(request.action);
+    } else if (request.kind === 'open_workspace_sync') {
+      openWorkspaceSyncTab(request.section ?? 'rdws');
     } else if (request.kind === 'run_profile') {
       const existingProfile = st.profiles.find((p) => p.id === request.profileId);
       if (existingProfile) {
@@ -1239,7 +1344,7 @@ export function DatabaseWorkspace({
         });
       }
     }
-  }, [connectConnection, handleMenuAction, handleRunProfile, hosts, loadWorkspaceBootstrap, request]);
+  }, [connectConnection, handleMenuAction, handleRunProfile, hosts, loadWorkspaceBootstrap, openWorkspaceSyncTab, request]);
 
   // Global keyboard shortcuts when DatabaseWorkspace is visible
   useEffect(() => {
@@ -1447,7 +1552,7 @@ export function DatabaseWorkspace({
     : store.connections.find((c) => getEngineMeta(c.engine).isRelational);
 
   const paletteActions = useMemo<PaletteItem[]>(() => [
-    { id: 'act:new-conn', category: '新建', label: '新建数据库连接', detail: 'MySQL / MariaDB / PostgreSQL / SQLite / MSSQL / Oracle / MongoDB / Redis', run: () => setConnModalState({ draft: { engine: 'mysql' } }) },
+    { id: 'act:new-conn', category: '新建', label: '新建数据库连接', detail: '支持 16 大关系型 / NoSQL / Elasticsearch / 国产与云原生引擎', run: () => setConnModalState({ draft: { engine: 'mysql' } }) },
     { id: 'act:new-group', category: '新建', label: '新建连接分组', run: () => setGroupModalOpen(true) },
     { id: 'act:new-query', category: '查询', label: '新建 SQL 查询标签', detail: 'Ctrl+Q', run: () => openNewQueryTab() },
     { id: 'act:query-builder', category: '查询', label: '可视化查询创建工具', detail: '选表 / JOIN / 聚合 / WHERE', run: () => openNewQueryTab(activeRelationalConn, activeTab?.database, activeTab?.schema, '', undefined, false, 'builder') },
@@ -1471,6 +1576,9 @@ export function DatabaseWorkspace({
     { id: 'act:er-modeler', category: '设计建模', label: 'ER 数据建模画布', detail: '概念/逻辑/物理建模、实库/SQL 逆向、正向 DDL、双向同步与导出图件/字典', run: () => openModelerTab() },
     { id: 'act:bi-dashboard', category: '数据分析', label: 'BI 图表与仪表板', detail: '只读数据源、13 类图表、12 列自由网格、跨图联动与离线 HTML/PDF 报告', run: () => openBiDashboardTab() },
     { id: 'act:automation', category: '自动化调度', label: '自动化批处理与定时调度', detail: '多步批处理、安全告警密钥、本机 Cron 与远端 Linux 托管定时预览下发', run: () => openAutomationTab() },
+    { id: 'act:workspace-rdws', category: '协同与同步', label: '加密工作区包导出 / 导入 (.rdws)', detail: 'Argon2id + AES-256-GCM 加密工作区包导出、预演与合并导入', run: () => openWorkspaceSyncTab('rdws') },
+    { id: 'act:workspace-ncx', category: '协同与同步', label: '导入 Navicat 连接文件 (.ncx)', detail: '离线解析 Navicat XML 连接并安全解密入库系统凭据', run: () => openWorkspaceSyncTab('ncx') },
+    { id: 'act:workspace-sync', category: '协同与同步', label: '团队协同同步 (Git 目录 / WebDAV / S3)', detail: 'Git 本地目录树或 WebDAV / S3 端到端加密双向同步', run: () => openWorkspaceSyncTab('sync') },
     { id: 'act:import-wizard', category: '传输与备份', label: '数据导入向导', detail: 'CSV / Excel / JSON / XML / HTML（SQL 请用「运行 SQL 文件」）', run: () => setImportModal({ connectionId: activeConn?.id, database: activeTab?.database }) },
     { id: 'act:export-wizard', category: '传输与备份', label: '数据导出向导', detail: '多格式流式导出与方案保存', run: () => setExportModal({ connectionId: activeConn?.id, database: activeTab?.database }) },
     { id: 'act:backup-restore', category: '传输与备份', label: '逻辑备份与还原', detail: '本机 / 远端原生加速 / 提取 SQL', run: () => setBackupModal({ connectionId: activeConn?.id, database: activeTab?.database, initialTab: 'backup' }) },
@@ -1532,6 +1640,7 @@ export function DatabaseWorkspace({
     openNewQueryTab,
     openSyncTransferTab,
     openUserAdminTab,
+    openWorkspaceSyncTab,
     store.automationBatches,
     store.biDashboards,
     store.bottomDockOpen,
@@ -1547,7 +1656,7 @@ export function DatabaseWorkspace({
         <div className="db-empty-workspace">
           <Database size={32} aria-hidden="true" className="db-empty-hero-icon" />
           <h2>RelayDock 数据库工作台</h2>
-          <p>支持 MySQL、MariaDB、PostgreSQL、SQLite、SQL Server、Oracle、MongoDB 与 Redis，原生复用 RelayDock 主机 SSH 隧道与安全护栏。</p>
+          <p>支持 16 大主流关系型、NoSQL、Elasticsearch 与国产云原生引擎，原生复用 RelayDock 主机 SSH 隧道与开放加密协同。</p>
           <div className="db-empty-actions">
             <button type="button" className="rd-button primary" onClick={() => setConnModalState({ draft: { engine: 'mysql' } })}>
               <Plus size={15} aria-hidden="true" />新建数据库连接
@@ -1568,6 +1677,9 @@ export function DatabaseWorkspace({
             </button>
             <button type="button" className="rd-button" onClick={() => openAutomationTab()}>
               <Clock3 size={15} aria-hidden="true" />自动化调度
+            </button>
+            <button type="button" className="rd-button" onClick={() => openWorkspaceSyncTab('rdws')}>
+              <Cloud size={15} aria-hidden="true" />工作区协同 / 导入
             </button>
             {store.connections.length > 0 && (
               <button type="button" className="rd-button" onClick={() => openGlobalSearchTab()}>
@@ -1743,12 +1855,45 @@ export function DatabaseWorkspace({
       );
     }
 
+    if (tab.kind === 'workspace_sync') {
+      return (
+        <Suspense fallback={<p className="rd-loading db-pad" role="status"><Spinner />正在加载工作区协同与同步面板…</p>}>
+          <DbWorkspaceSyncPane
+            key={tab.id}
+            api={api}
+            groups={store.groups}
+            initialSection={tab.initialSection}
+            initialAction={tab.initialAction}
+            actionNonce={tab.actionNonce}
+            onWorkspaceChanged={() => void loadWorkspaceBootstrap()}
+            onLog={store.pushMessage}
+          />
+        </Suspense>
+      );
+    }
+
     const conn = store.connections.find((c) => c.id === tab.connectionId);
     if (!conn) {
       return <div className="db-pad"><Notice tone="warn">该标签对应的数据库连接已不存在。</Notice></div>;
     }
     const sid = ('sessionId' in tab ? tab.sessionId : undefined) ?? store.connSessionMap[conn.id];
     const sess = sid ? store.sessions[sid] : undefined;
+
+    if (tab.kind === 'elasticsearch') {
+      return (
+        <Suspense fallback={<p className="rd-loading db-pad" role="status"><Spinner />正在加载 Elasticsearch 控制台…</p>}>
+          <DbEsPane
+            key={tab.id}
+            api={api}
+            connection={conn}
+            initialSubTab={tab.initialSubTab}
+            initialIndex={tab.initialIndex}
+            focusNonce={tab.focusNonce}
+            onLog={store.pushMessage}
+          />
+        </Suspense>
+      );
+    }
 
     if (tab.kind === 'overview') {
       const key = makeNodeKey(conn.id, tab.database, tab.schema, tab.objectKind);
@@ -1962,6 +2107,7 @@ export function DatabaseWorkspace({
     if (tab.kind === 'designer') return <PenTool size={12} aria-hidden="true" />;
     if (tab.kind === 'mongo') return <Code2 size={12} aria-hidden="true" />;
     if (tab.kind === 'redis') return <Key size={12} aria-hidden="true" />;
+    if (tab.kind === 'elasticsearch') return <Search size={12} aria-hidden="true" />;
     if (tab.kind === 'overview') return <Layers size={12} aria-hidden="true" />;
     if (tab.kind === 'transfer') return <ArrowRightLeft size={12} aria-hidden="true" />;
     if (tab.kind === 'schema_sync' || tab.kind === 'data_sync') return <GitCompare size={12} aria-hidden="true" />;
@@ -1972,6 +2118,7 @@ export function DatabaseWorkspace({
     if (tab.kind === 'modeler') return <LayoutGrid size={12} aria-hidden="true" />;
     if (tab.kind === 'bi_dashboard') return <BarChart3 size={12} aria-hidden="true" />;
     if (tab.kind === 'automation') return <Clock3 size={12} aria-hidden="true" />;
+    if (tab.kind === 'workspace_sync') return <Cloud size={12} aria-hidden="true" />;
     return <Eye size={12} aria-hidden="true" />;
   }
 
@@ -2004,17 +2151,27 @@ export function DatabaseWorkspace({
               <Plus size={14} aria-hidden="true" /><span>新建连接</span><ChevronDown size={13} aria-hidden="true" />
             </button>
             {newConnMenuOpen && (
-              <div className="db-dropdown-menu" role="menu" aria-label="按引擎新建连接" onClick={(e) => e.stopPropagation()}>
-                {DB_ENGINES.map((eng) => (
-                  <button
-                    key={eng.id}
-                    type="button"
-                    role="menuitem"
-                    onClick={() => { setNewConnMenuOpen(false); setConnModalState({ draft: { engine: eng.id } }); }}
-                  >
-                    <Database size={13} aria-hidden="true" />{eng.label}
-                  </button>
-                ))}
+              <div className="db-dropdown-menu db-engine-dropdown" role="menu" aria-label="按引擎新建连接" onClick={(e) => e.stopPropagation()}>
+                {DB_DRIVER_CATEGORY_ORDER.map((cat, idx) => {
+                  const list = DB_ENGINES.filter((eng) => eng.category === cat);
+                  if (list.length === 0) return null;
+                  return (
+                    <div key={cat}>
+                      {idx > 0 && <hr />}
+                      <div className="db-dropdown-header">{DB_DRIVER_CATEGORY_LABELS[cat]}</div>
+                      {list.map((eng) => (
+                        <button
+                          key={eng.id}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { setNewConnMenuOpen(false); setConnModalState({ draft: { engine: eng.id } }); }}
+                        >
+                          <Database size={13} aria-hidden="true" />{eng.label}
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })}
                 <hr />
                 {hosts.length > 0 ? (
                   <button
@@ -2094,6 +2251,9 @@ export function DatabaseWorkspace({
           </button>
           <button type="button" className="db-tb-btn" title="自动化批处理与定时调度" onClick={() => openAutomationTab()}>
             <Clock3 size={14} aria-hidden="true" /><span>自动化</span>
+          </button>
+          <button type="button" className="db-tb-btn" title="加密工作区 (.rdws)、Navicat (.ncx) 导入与团队同步" onClick={() => openWorkspaceSyncTab('rdws')}>
+            <Cloud size={14} aria-hidden="true" /><span>工作区同步</span>
           </button>
 
           <div className="db-dropdown-anchor">
@@ -2198,23 +2358,32 @@ export function DatabaseWorkspace({
                   <span>全局搜索 (Ctrl+Shift+F)</span>
                   <Search size={13} aria-hidden="true" />
                 </button>
-                {DB_ROADMAP_TOOLS.length > 0 && (
-                  <>
-                    <hr />
-                    <div className="db-dropdown-header">后续阶段路线图</div>
-                    {DB_ROADMAP_TOOLS.map((tool) => (
-                      <button
-                        key={tool.id}
-                        type="button"
-                        role="menuitem"
-                        onClick={() => { setMoreToolsOpen(false); setRoadmapTool(tool); }}
-                      >
-                        <span>{tool.label}</span>
-                        <small className="db-roadmap-tag">{tool.phase}</small>
-                      </button>
-                    ))}
-                  </>
-                )}
+                <hr />
+                <div className="db-dropdown-header">工作区协同与开放同步</div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => { setMoreToolsOpen(false); openWorkspaceSyncTab('rdws'); }}
+                >
+                  <span>加密工作区导入 / 导出 (.rdws)</span>
+                  <FileKey2 size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => { setMoreToolsOpen(false); openWorkspaceSyncTab('ncx'); }}
+                >
+                  <span>导入 Navicat 连接 (.ncx)</span>
+                  <Upload size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => { setMoreToolsOpen(false); openWorkspaceSyncTab('sync'); }}
+                >
+                  <span>团队协同同步 (Git / WebDAV / S3)</span>
+                  <FolderGit2 size={13} aria-hidden="true" />
+                </button>
               </div>
             )}
           </div>
@@ -2299,6 +2468,7 @@ export function DatabaseWorkspace({
               onConnect={connectConnection}
               onDisconnect={disconnectConnection}
               onLoadChildren={loadChildren}
+              onLoadEsIndices={loadEsIndices}
               onLoadBackups={loadBackups}
               onInspectTable={handleInspectTable}
               onOpenOverview={openOverviewTab}
@@ -2315,6 +2485,7 @@ export function DatabaseWorkspace({
               onMaintainObject={handleMaintainObject}
               onOpenMongo={openMongoTab}
               onOpenRedisDb={(conn, redisDb, subMode) => openRedisTab(conn, redisDb, undefined, subMode)}
+              onOpenEs={openEsTab}
               onOpenNewQuery={openNewQueryTab}
               onOpenImportWizard={(conn, database, schema, table) => setImportModal({ connectionId: conn.id, database, schema, table })}
               onOpenExportWizard={(conn, database, schema, table) => setExportModal({ connectionId: conn.id, database, schema, table })}
@@ -2335,6 +2506,7 @@ export function DatabaseWorkspace({
               onOpenModeler={openModelerTab}
               onOpenBiDashboard={openBiDashboardTab}
               onOpenAutomation={openAutomationTab}
+              onOpenWorkspaceSync={openWorkspaceSyncTab}
               onRunProfile={handleRunProfile}
               onDeleteProfile={handleDeleteProfile}
               onEditConnection={(conn) => setConnModalState({ existing: conn })}
@@ -2365,7 +2537,6 @@ export function DatabaseWorkspace({
               onOpenHostTerminal={onOpenHostTerminal}
               onOpenHostFiles={onOpenHostFiles}
               onFocusHostOverview={onFocusHostOverview}
-              onOpenRoadmapTool={(tool) => setRoadmapTool(tool)}
             />
             <div
               className="db-v-splitter"
@@ -2923,12 +3094,10 @@ export function DatabaseWorkspace({
           connections={store.connections}
           hosts={hosts}
           actions={paletteActions}
-          onSelectRoadmap={(tool) => setRoadmapTool(tool)}
           onCancel={() => setPaletteOpen(false)}
         />
       )}
 
-      {roadmapTool && <RoadmapToolModal tool={roadmapTool} onCancel={() => setRoadmapTool(undefined)} />}
       {shortcutsOpen && <ShortcutsModal onCancel={() => setShortcutsOpen(false)} />}
     </section>
   );

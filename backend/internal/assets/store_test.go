@@ -71,6 +71,7 @@ func TestCatalogAndBuiltinScriptPlatforms(t *testing.T) {
 	apps := result.([]App)
 	want := map[string][]string{
 		"mysql": {"8.0.35", "5.7.44"}, "mariadb": {"11.4.7"}, "redis": {"7.2.3", "6.2.13"},
+		"postgresql": {"16.4", "15.8"}, "mongodb": {"7.0.14"},
 		"nginx": {"1.25.3", "1.24.0"}, "elasticsearch": {"8.5.3"}, "rabbitmq": {"3.12.10", "3.11.27"},
 		"mosquitto": {"2.0.21", "2.0.22", "2.1.2", "1.6.10"}, "consul": {"1.22.6"}, "traefik": {"3.6.13"},
 		"jdk8": {"8u452b09"}, "jdk11": {"11.0.27_6"}, "jdk17": {"17.0.15_6"}, "docker": {"26.1.4"},
@@ -102,7 +103,7 @@ func TestCatalogAndBuiltinScriptPlatforms(t *testing.T) {
 			}
 		}
 	}
-	if len(families) != 11 || !families["JDK"] || !families["Docker"] || bytes.Contains(jsonBytes(t, apps), []byte("scriptDir")) {
+	if len(families) != 13 || !families["JDK"] || !families["Docker"] || !families["PostgreSQL"] || !families["MongoDB"] || bytes.Contains(jsonBytes(t, apps), []byte("scriptDir")) {
 		t.Fatalf("invalid public catalog: %v", families)
 	}
 	apps[0].Versions[0] = "bogus"

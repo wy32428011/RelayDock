@@ -37,7 +37,7 @@ test('真实 Go 进程通过标准流处理握手、目录、设置与本机样�
     assert.ok(hello.capabilities.includes('image.deploy'));
     assert.ok(hello.capabilities.includes('resources.remote'));
     assert.deepEqual(await call('host.list'),[]);
-    const catalog=await call('catalog.list'); assert.equal(catalog.length,13); assert.ok(catalog.some(app=>app.id==='mosquitto')); assert.ok(catalog.some(app=>app.id==='docker'));
+    const catalog=await call('catalog.list'); assert.equal(catalog.length,15); assert.ok(catalog.some(app=>app.id==='mosquitto')); assert.ok(catalog.some(app=>app.id==='docker')); assert.ok(catalog.some(app=>app.id==='postgresql')); assert.ok(catalog.some(app=>app.id==='mongodb'));
     assert.deepEqual(await call('resource.list'),[]);
     assert.deepEqual(await call('resource.download.list'),[]);
     assert.equal((await frame('resource.delete',{id:'a'.repeat(64),confirmed:true})).error.code,'RESOURCE_NOT_FOUND');

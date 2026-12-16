@@ -17,6 +17,7 @@ export interface WorkspacePaneProps {
   initialFilePath?: string;
   onOpenDeploy?: () => void;
   onOpenDbProfile?: (profileId: string) => void;
+  onOpenDbWorkspaceSync?: (section?: 'rdws' | 'ncx' | 'sync') => void;
   tasks: Task[];
   dbJobs?: DbJobSummary[];
   catalog: AppEntry[];
@@ -29,7 +30,7 @@ const remotePanes = {
   scripts: { title: '脚本与配置', icon: FileCode2 },
 };
 
-export function WorkspacePane({ pane, api, host, hosts, initialFilePath, onOpenDeploy, onOpenDbProfile, tasks, dbJobs, catalog, onTheme, onImport }: WorkspacePaneProps) {
+export function WorkspacePane({ pane, api, host, hosts, initialFilePath, onOpenDeploy, onOpenDbProfile, onOpenDbWorkspaceSync, tasks, dbJobs, catalog, onTheme, onImport }: WorkspacePaneProps) {
   // Re-key remote state even when an existing host is edited in place.
   const hostScope = host ? JSON.stringify([host.id, host.address, host.port, host.username, host.auth, host.fingerprint, host.credentialReady]) : '';
   if ((pane === 'files' || pane === 'scripts') && !canConnect(host)) {
@@ -45,6 +46,6 @@ export function WorkspacePane({ pane, api, host, hosts, initialFilePath, onOpenD
     {pane === 'resources' && <ResourceWorkspace api={api} host={host} catalog={catalog} />}
     {pane === 'history' && <HistoryWorkspace api={api} host={host} tasks={tasks} dbJobs={dbJobs} catalog={catalog} />}
     {pane === 'deploy' && <DeployWorkspace key={hostScope} api={api} host={host} onOpenDbProfile={onOpenDbProfile} />}
-    {pane === 'settings' && <SettingsWorkspace api={api} onTheme={onTheme} onImport={onImport} />}
+    {pane === 'settings' && <SettingsWorkspace api={api} onTheme={onTheme} onImport={onImport} onOpenDbWorkspaceSync={onOpenDbWorkspaceSync} />}
   </section>;
 }

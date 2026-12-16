@@ -54,7 +54,9 @@ export function requestKey(): string {
 
 export const kindLabel: Record<Kind, string> = { detect: '检测', install: '安装', uninstall: '卸载' };
 
-export const dbManagedAppIds: ReadonlySet<string> = new Set(['mysql', 'mariadb', 'redis', 'postgresql', 'mongodb']);
+export const dbManagedAppIds: ReadonlySet<string> = new Set([
+  'mysql', 'mariadb', 'redis', 'postgresql', 'mongodb', 'elasticsearch',
+]);
 
 export function isDbManagedApp(appId: string): boolean {
   return dbManagedAppIds.has(appId.trim().toLowerCase());

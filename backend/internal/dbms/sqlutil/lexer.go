@@ -51,12 +51,12 @@ type Token struct {
 
 func isMySQLDialect(dialect string) bool {
 	d := strings.ToLower(strings.TrimSpace(dialect))
-	return d == "mysql" || d == "mariadb"
+	return d == "mysql" || d == "mariadb" || d == "tidb" || d == "oceanbase_mysql"
 }
 
 func isPostgresDialect(dialect string) bool {
 	d := strings.ToLower(strings.TrimSpace(dialect))
-	return d == "postgresql" || d == "postgres" || d == "pg"
+	return d == "postgresql" || d == "postgres" || d == "pg" || d == "kingbase" || d == "opengauss"
 }
 
 func isSQLiteDialect(dialect string) bool {

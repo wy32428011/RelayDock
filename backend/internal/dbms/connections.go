@@ -148,8 +148,14 @@ func (s *Service) projectConnection(ctx context.Context, c state.DbConnection) C
 	switch c.Engine {
 	case "sqlite":
 		credReady = c.FilePath != "" || c.RemoteFilePath != ""
-	case "redis":
+	case "redis", "dm":
 		credReady = true
+	case "clickhouse", "elasticsearch":
+		if authMode == "api_key" || authMode == "token" {
+			credReady = c.PasswordSet
+		} else {
+			credReady = true
+		}
 	default:
 		if authMode == "password" {
 			credReady = c.PasswordSet
@@ -323,6 +329,14 @@ func (s *Service) resolveConfigFromModel(ctx context.Context, conn state.DbConne
 			schemaName = opts.MSSQL.Schema
 		} else if opts.Oracle != nil && opts.Oracle.Schema != "" {
 			schemaName = opts.Oracle.Schema
+		} else if opts.OceanBaseOracle != nil && opts.OceanBaseOracle.Schema != "" {
+			schemaName = opts.OceanBaseOracle.Schema
+		} else if opts.Kingbase != nil && opts.Kingbase.Schema != "" {
+			schemaName = opts.Kingbase.Schema
+		} else if opts.OpenGauss != nil && opts.OpenGauss.Schema != "" {
+			schemaName = opts.OpenGauss.Schema
+		} else if opts.DM != nil && opts.DM.Schema != "" {
+			schemaName = opts.DM.Schema
 		}
 	}
 
@@ -1109,7 +1123,7 @@ func mergeDraftIntoModel(draft connectionDraft, existing *state.DbConnection) (s
 	} else if draft.TlsMode != "" {
 		m.TlsMode = draft.TlsMode
 	} else if m.TlsMode == "" {
-		if m.Engine == "sqlite" || m.Engine == "redis" {
+		if m.Engine == "sqlite" || m.Engine == "redis" || m.Engine == "clickhouse" || m.Engine == "elasticsearch" {
 			m.TlsMode = "disabled"
 		} else {
 			m.TlsMode = "preferred"

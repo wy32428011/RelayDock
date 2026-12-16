@@ -634,6 +634,107 @@
       ],
       "supportsOnline": false,
       "scriptDir": "Docker"
+    },
+    {
+      "id": "postgresql",
+      "label": "PostgreSQL",
+      "category": "数据库",
+      "family": "PostgreSQL",
+      "description": "功能强大的开源对象关系型数据库管理系统",
+      "versions": [
+        "16.4",
+        "15.8"
+      ],
+      "platforms": [
+        "ubuntu",
+        "centos"
+      ],
+      "params": [
+        {
+          "key": "port",
+          "label": "服务端口",
+          "type": "number",
+          "default": "5432",
+          "required": true,
+          "hint": "PostgreSQL 服务端口"
+        },
+        {
+          "key": "postgres_password",
+          "label": "postgres 用户密码",
+          "type": "secret",
+          "default": "",
+          "required": true,
+          "hint": "postgres 超级用户密码"
+        },
+        {
+          "key": "allow_remote",
+          "label": "允许远程连接",
+          "type": "boolean",
+          "default": "false",
+          "required": true,
+          "hint": "是否允许远程客户端连接（默认仅监听 127.0.0.1）"
+        },
+        {
+          "key": "data_directory",
+          "label": "数据目录",
+          "type": "text",
+          "default": "/var/lib/postgresql",
+          "required": false,
+          "hint": "PostgreSQL 数据目录路径"
+        }
+      ],
+      "supportsOnline": false,
+      "scriptDir": "PostgreSQL"
+    },
+    {
+      "id": "mongodb",
+      "label": "MongoDB",
+      "category": "数据库",
+      "family": "MongoDB",
+      "description": "面向文档的开源 NoSQL 数据库管理系统",
+      "versions": [
+        "7.0.14"
+      ],
+      "platforms": [
+        "ubuntu",
+        "centos"
+      ],
+      "params": [
+        {
+          "key": "port",
+          "label": "服务端口",
+          "type": "number",
+          "default": "27017",
+          "required": true,
+          "hint": "MongoDB 服务端口"
+        },
+        {
+          "key": "admin_password",
+          "label": "管理员密码",
+          "type": "secret",
+          "default": "",
+          "required": true,
+          "hint": "admin 数据库管理员密码"
+        },
+        {
+          "key": "allow_remote",
+          "label": "允许远程连接",
+          "type": "boolean",
+          "default": "false",
+          "required": true,
+          "hint": "是否允许远程客户端连接（默认仅监听 127.0.0.1）"
+        },
+        {
+          "key": "data_directory",
+          "label": "数据目录",
+          "type": "text",
+          "default": "/var/lib/mongo",
+          "required": false,
+          "hint": "MongoDB 数据目录路径"
+        }
+      ],
+      "supportsOnline": false,
+      "scriptDir": "MongoDB"
     }
   ]
 }

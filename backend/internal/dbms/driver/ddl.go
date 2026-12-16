@@ -341,7 +341,7 @@ func buildCreateTableSQL(d Dialect, database, schema string, tbl TableInspect, i
 	if tbl.Schema != "" && schema == "" {
 		schema = tbl.Schema
 	}
-	engine := d.Engine()
+	engine := BaseSQLFamily(d.Engine())
 	var lines []string
 
 	// Determine primary key columns
@@ -360,16 +360,18 @@ func buildCreateTableSQL(d Dialect, database, schema string, tbl TableInspect, i
 		lines = append(lines, "  "+formatColumnDef(d, c, isSingleAutoPK))
 	}
 
-	if len(pkCols) > 0 && !(inlineSinglePK && hasAutoIncrement(tbl.Columns, pkCols[0])) {
+	if engine != "clickhouse" && len(pkCols) > 0 && !(inlineSinglePK && hasAutoIncrement(tbl.Columns, pkCols[0])) {
 		quoted := quoteSlice(d, pkCols)
 		lines = append(lines, fmt.Sprintf("  PRIMARY KEY (%s)", strings.Join(quoted, ", ")))
 	}
 
-	for _, fk := range tbl.ForeignKeys {
-		if len(fk.Columns) == 0 || fk.RefTable == "" || len(fk.RefColumns) == 0 {
-			continue
+	if engine != "clickhouse" {
+		for _, fk := range tbl.ForeignKeys {
+			if len(fk.Columns) == 0 || fk.RefTable == "" || len(fk.RefColumns) == 0 {
+				continue
+			}
+			lines = append(lines, "  "+formatForeignKeyClause(d, fk))
 		}
-		lines = append(lines, "  "+formatForeignKeyClause(d, fk))
 	}
 
 	for _, chk := range tbl.Checks {
@@ -380,7 +382,7 @@ func buildCreateTableSQL(d Dialect, database, schema string, tbl TableInspect, i
 	}
 
 	ifne := ""
-	if ifNotExists && (engine == "sqlite" || engine == "mysql" || engine == "mariadb" || engine == "postgresql") {
+	if ifNotExists && (engine == "sqlite" || engine == "mysql" || engine == "mariadb" || engine == "postgresql" || engine == "clickhouse" || engine == "dm") {
 		ifne = "IF NOT EXISTS "
 	}
 
@@ -403,11 +405,25 @@ func buildCreateTableSQL(d Dialect, database, schema string, tbl TableInspect, i
 		if tbl.Comment != "" {
 			b.WriteString(" COMMENT=" + d.FormatLiteral(tbl.Comment))
 		}
+	} else if engine == "clickhouse" {
+		chEngine := strings.TrimSpace(tbl.StorageEngine)
+		if chEngine == "" {
+			chEngine = "MergeTree()"
+		}
+		b.WriteString(" ENGINE = " + chEngine)
+		if len(pkCols) > 0 {
+			b.WriteString(" ORDER BY (" + strings.Join(quoteSlice(d, pkCols), ", ") + ")")
+		} else {
+			b.WriteString(" ORDER BY tuple()")
+		}
+		if tbl.Comment != "" {
+			b.WriteString(" COMMENT " + d.FormatLiteral(tbl.Comment))
+		}
 	}
 
 	var extras []string
-	// Table & column comments for PostgreSQL and Oracle
-	if engine == "postgresql" || engine == "oracle" {
+	// Table & column comments for PostgreSQL, Oracle, and DM8
+	if engine == "postgresql" || engine == "oracle" || engine == "dm" {
 		if strings.TrimSpace(tbl.Comment) != "" {
 			extras = append(extras, fmt.Sprintf("COMMENT ON TABLE %s IS %s", target, d.FormatLiteral(tbl.Comment)))
 		}
@@ -417,11 +433,13 @@ func buildCreateTableSQL(d Dialect, database, schema string, tbl TableInspect, i
 			}
 		}
 	}
-	for _, idx := range tbl.Indexes {
-		if idx.Primary || len(idx.Columns) == 0 || strings.TrimSpace(idx.Name) == "" {
-			continue
+	if engine != "clickhouse" {
+		for _, idx := range tbl.Indexes {
+			if idx.Primary || len(idx.Columns) == 0 || strings.TrimSpace(idx.Name) == "" {
+				continue
+			}
+			extras = append(extras, buildCreateIndexSQL(d, database, schema, tbl.Name, idx))
 		}
-		extras = append(extras, buildCreateIndexSQL(d, database, schema, tbl.Name, idx))
 	}
 	for _, trg := range tbl.Triggers {
 		if strings.TrimSpace(trg.Name) == "" || strings.TrimSpace(trg.Statement) == "" {
@@ -1924,16 +1942,34 @@ func formatDefaultValue(d Dialect, c ColumnDef) string {
 }
 
 func formatColumnDef(d Dialect, c ColumnDef, sqliteAutoPK bool) string {
-	engine := d.Engine()
+	engine := BaseSQLFamily(d.Engine())
 	colType := strings.TrimSpace(c.Type)
 	if colType == "" {
-		colType = "TEXT"
+		if engine == "clickhouse" {
+			colType = "String"
+		} else {
+			colType = "TEXT"
+		}
 	}
 	var b strings.Builder
 	b.WriteString(d.QuoteIdent(c.Name))
 	b.WriteByte(' ')
 	if sqliteAutoPK {
 		b.WriteString("INTEGER PRIMARY KEY AUTOINCREMENT")
+		return b.String()
+	}
+	if engine == "clickhouse" {
+		if c.Nullable && !strings.HasPrefix(strings.ToLower(colType), "nullable(") && !strings.HasPrefix(strings.ToLower(colType), "array(") {
+			b.WriteString("Nullable(" + colType + ")")
+		} else {
+			b.WriteString(colType)
+		}
+		if c.DefaultValue != nil && strings.TrimSpace(*c.DefaultValue) != "" {
+			b.WriteString(" DEFAULT " + formatDefaultValue(d, c))
+		}
+		if c.Comment != "" {
+			b.WriteString(" COMMENT " + d.FormatLiteral(c.Comment))
+		}
 		return b.String()
 	}
 
@@ -1993,7 +2029,7 @@ func formatColumnDef(d Dialect, c ColumnDef, sqliteAutoPK bool) string {
 		b.WriteString(" COLLATE " + c.Collation)
 	}
 
-	if engine == "mssql" && c.AutoIncrement {
+	if (engine == "mssql" || engine == "dm") && c.AutoIncrement {
 		b.WriteString(" IDENTITY(1,1)")
 	}
 	if engine == "oracle" && c.AutoIncrement {
@@ -2001,7 +2037,7 @@ func formatColumnDef(d Dialect, c ColumnDef, sqliteAutoPK bool) string {
 	}
 
 	if c.DefaultValue != nil && strings.TrimSpace(*c.DefaultValue) != "" {
-		if engine == "oracle" {
+		if engine == "oracle" || engine == "dm" {
 			b.WriteString(" DEFAULT " + formatDefaultValue(d, c))
 		}
 	}
@@ -2015,7 +2051,7 @@ func formatColumnDef(d Dialect, c ColumnDef, sqliteAutoPK bool) string {
 	if (engine == "mysql" || engine == "mariadb") && c.AutoIncrement {
 		b.WriteString(" AUTO_INCREMENT")
 	}
-	if engine != "oracle" && c.DefaultValue != nil && strings.TrimSpace(*c.DefaultValue) != "" {
+	if engine != "oracle" && engine != "dm" && c.DefaultValue != nil && strings.TrimSpace(*c.DefaultValue) != "" {
 		b.WriteString(" DEFAULT " + formatDefaultValue(d, c))
 	}
 	if (engine == "mysql" || engine == "mariadb") && strings.TrimSpace(c.OnUpdate) != "" {

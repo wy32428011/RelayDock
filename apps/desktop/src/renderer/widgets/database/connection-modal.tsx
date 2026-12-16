@@ -9,6 +9,8 @@ import type {
   DbConnection,
   DbConnectionDraft,
   DbConnectionProbeResult,
+  DbDriverCategory,
+  DbDriverDescriptor,
   DbEngine,
   DbEnvTag,
   DbGroup,
@@ -21,14 +23,25 @@ import { Badge, Modal, Notice, Spinner } from '../../ui';
 import {
   cleanConnectionDraftForRpc,
   connectionToDraft,
-  DB_ENGINES,
+  DB_DRIVER_CATEGORY_LABELS,
+  DB_DRIVER_CATEGORY_ORDER,
+  DB_DRIVER_SUPPORT_LEVEL_LABELS,
   DB_ENV_META,
+  DEFAULT_DRIVER_CATALOG,
   getEngineMeta,
 } from './utils';
 
 type ConfigTab = 'general' | 'ssh' | 'ssl' | 'http' | 'safety';
 
 const COLOR_PRESETS = ['#2f9e6f', '#3b82f6', '#8b5cf6', '#d97706', '#dc2626', '#0ea5e9', '#64748b'];
+
+function formatOceanBasePreview(username?: string, tenant?: string, cluster?: string): string {
+  const u = (username ?? '').trim() || 'root';
+  const t = (tenant ?? '').trim();
+  const c = (cluster ?? '').trim();
+  if (!t || u.includes('@')) return u;
+  return c ? `${u}@${t}#${c}` : `${u}@${t}`;
+}
 
 function buildInitialDraft(
   existing: DbConnection | undefined,
@@ -98,6 +111,8 @@ export function ConnectionModal({
 }) {
   const [tab, setTab] = useState<ConfigTab>('general');
   const [draft, setDraft] = useState<DbConnectionDraft>(() => buildInitialDraft(existing, initialDraft, hosts));
+  const [driverCatalog, setDriverCatalog] = useState<readonly DbDriverDescriptor[]>(DEFAULT_DRIVER_CATALOG);
+  const [selectedCategory, setSelectedCategory] = useState<DbDriverCategory>(() => getEngineMeta(existing?.engine ?? initialDraft?.engine ?? 'mysql').category);
   const [uriInput, setUriInput] = useState('');
   const [uriMessage, setUriMessage] = useState('');
   const [fileName, setFileName] = useState(existing?.fileName ?? '');
@@ -110,6 +125,36 @@ export function ConnectionModal({
   const [pending, setPending] = useState<'uri' | 'pick' | 'probe' | 'save'>();
   const [error, setError] = useState('');
   const trustHeadingRef = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    let live = true;
+    api.call('db.driver.catalog', {})
+      .then((res) => {
+        if (live && res && Array.isArray(res.drivers) && res.drivers.length > 0) {
+          setDriverCatalog(res.drivers);
+        }
+      })
+      .catch(() => {
+        // Fallback silently to DEFAULT_DRIVER_CATALOG when core/mock does not implement db.driver.catalog.
+      });
+    return () => { live = false; };
+  }, [api]);
+
+  const driversByCategory = useMemo(() => {
+    const map = new Map<DbDriverCategory, DbDriverDescriptor[]>();
+    for (const cat of DB_DRIVER_CATEGORY_ORDER) map.set(cat, []);
+    for (const item of driverCatalog) {
+      const bucket = map.get(item.category);
+      if (bucket) bucket.push(item);
+      else map.set(item.category, [item]);
+    }
+    return map;
+  }, [driverCatalog]);
+
+  const activeDriver = useMemo(
+    () => driverCatalog.find((d) => d.engine === draft.engine) ?? DEFAULT_DRIVER_CATALOG.find((d) => d.engine === draft.engine),
+    [draft.engine, driverCatalog],
+  );
 
   const engineMeta = getEngineMeta(draft.engine);
   const selectedSshHost = useMemo(
@@ -139,6 +184,11 @@ export function ConnectionModal({
   function handleEngineChange(nextEngine: DbEngine) {
     const nextMeta = getEngineMeta(nextEngine);
     const prevMeta = getEngineMeta(draft.engine);
+    const nextDesc = driverCatalog.find((d) => d.engine === nextEngine);
+    const nextDefaultPort = nextDesc ? nextDesc.defaultPort : nextMeta.defaultPort;
+    const prevDesc = driverCatalog.find((d) => d.engine === draft.engine);
+    const prevDefaultPort = prevDesc ? prevDesc.defaultPort : prevMeta.defaultPort;
+    setSelectedCategory(nextDesc?.category ?? nextMeta.category);
     const nextOptions = { ...(draft.options ?? {}) };
     if (nextEngine === 'mssql' && !nextOptions.mssql) {
       nextOptions.mssql = { schema: 'dbo', encrypt: 'true', trustServerCertificate: true };
@@ -148,10 +198,26 @@ export function ConnectionModal({
       nextOptions.mongodb = { authSource: 'admin', readPreference: 'primary' };
     } else if (nextEngine === 'sqlite' && !nextOptions.sqlite) {
       nextOptions.sqlite = { remoteSyncMode: 'manual' };
+    } else if (nextEngine === 'clickhouse' && !nextOptions.clickhouse) {
+      nextOptions.clickhouse = { httpScheme: 'http', compress: true };
+    } else if (nextEngine === 'elasticsearch' && !nextOptions.elasticsearch) {
+      nextOptions.elasticsearch = { scheme: 'http', apiKeyMode: false };
+    } else if (nextEngine === 'tidb' && !nextOptions.tidb) {
+      nextOptions.tidb = { charset: 'utf8mb4' };
+    } else if (nextEngine === 'oceanbase_mysql' && !nextOptions.oceanbaseMysql) {
+      nextOptions.oceanbaseMysql = { charset: 'utf8mb4' };
+    } else if (nextEngine === 'oceanbase_oracle' && !nextOptions.oceanbaseOracle) {
+      nextOptions.oceanbaseOracle = {};
+    } else if (nextEngine === 'kingbase' && !nextOptions.kingbase) {
+      nextOptions.kingbase = { compatibleMode: 'pg', schema: 'public' };
+    } else if (nextEngine === 'opengauss' && !nextOptions.opengauss) {
+      nextOptions.opengauss = { compatibleMode: 'pg', schema: 'public' };
+    } else if (nextEngine === 'dm' && !nextOptions.dm) {
+      nextOptions.dm = { compatibleMode: 'dm', schema: 'SYSDBA' };
     }
     updateDraft({
       engine: nextEngine,
-      port: nextMeta.hasFile ? undefined : (!draft.port || draft.port === prevMeta.defaultPort ? nextMeta.defaultPort : draft.port),
+      port: nextMeta.hasFile ? undefined : (!draft.port || draft.port === prevDefaultPort ? nextDefaultPort : draft.port),
       username: (!draft.username || draft.username === prevMeta.defaultUser) ? nextMeta.defaultUser : draft.username,
       authMode: nextMeta.hasFile ? 'none' : 'password',
       options: nextOptions,
@@ -416,6 +482,51 @@ export function ConnectionModal({
             <form id="db-conn-form" className="rd-form" onSubmit={(e) => void handleSave(e)}>
               {tab === 'general' && (
                 <>
+                  {!existing && (
+                    <div className="db-engine-wizard" aria-label="数据库引擎分类向导">
+                      <div className="db-engine-cat-tabs" role="tablist" aria-label="引擎大类">
+                        {DB_DRIVER_CATEGORY_ORDER.map((cat) => {
+                          const count = driversByCategory.get(cat)?.length ?? 0;
+                          return (
+                            <button
+                              key={cat}
+                              type="button"
+                              role="tab"
+                              aria-selected={selectedCategory === cat}
+                              className={`db-engine-cat-tab${selectedCategory === cat ? ' is-active' : ''}`}
+                              disabled={Boolean(pending)}
+                              onClick={() => setSelectedCategory(cat)}
+                            >
+                              <span>{DB_DRIVER_CATEGORY_LABELS[cat]}</span>
+                              <small>{count}</small>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="db-engine-pill-grid" role="radiogroup" aria-label={`${DB_DRIVER_CATEGORY_LABELS[selectedCategory]}引擎列表`}>
+                        {(driversByCategory.get(selectedCategory) ?? []).map((desc) => {
+                          const active = draft.engine === desc.engine;
+                          return (
+                            <button
+                              key={desc.engine}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              className={`db-engine-card${active ? ' is-active' : ''}`}
+                              disabled={Boolean(pending)}
+                              onClick={() => handleEngineChange(desc.engine)}
+                            >
+                              <span className="db-engine-card-title">{desc.label}</span>
+                              <small className="db-engine-card-sub">
+                                {desc.defaultPort > 0 ? `:${desc.defaultPort}` : '本地/SFTP'} · {DB_DRIVER_SUPPORT_LEVEL_LABELS[desc.supportLevel].label}
+                              </small>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="rd-fields">
                     <label>
                       连接名称
@@ -449,9 +560,17 @@ export function ConnectionModal({
                         disabled={Boolean(pending) || Boolean(existing)}
                         onChange={(e) => handleEngineChange(e.currentTarget.value as DbEngine)}
                       >
-                        {DB_ENGINES.map((item) => (
-                          <option key={item.id} value={item.id}>{item.label}</option>
-                        ))}
+                        {DB_DRIVER_CATEGORY_ORDER.map((cat) => {
+                          const list = driversByCategory.get(cat) ?? [];
+                          if (list.length === 0) return null;
+                          return (
+                            <optgroup key={cat} label={DB_DRIVER_CATEGORY_LABELS[cat]}>
+                              {list.map((item) => (
+                                <option key={item.engine} value={item.engine}>{item.label}</option>
+                              ))}
+                            </optgroup>
+                          );
+                        })}
                       </select>
                     </label>
                     <label>
@@ -470,6 +589,21 @@ export function ConnectionModal({
                       </select>
                     </label>
                   </div>
+
+                  {activeDriver && (
+                    <div className="db-driver-info-strip">
+                      <Badge tone={DB_DRIVER_SUPPORT_LEVEL_LABELS[activeDriver.supportLevel].tone}>
+                        {DB_DRIVER_SUPPORT_LEVEL_LABELS[activeDriver.supportLevel].label}
+                      </Badge>
+                      <span className="db-driver-info-notes">{activeDriver.notes || engineMeta.notes}</span>
+                    </div>
+                  )}
+
+                  {(draft.engine === 'dm' || activeDriver?.supportLevel === 'modeling_only') && (
+                    <Notice tone="warn">
+                      <strong>建模与 DDL 支持：</strong>达梦 DM8 当前提供 ER 数据建模、正向 DDL 生成、SQL 格式化与连接元数据保存，暂不支持实时直连查询；您可以直接点击「保存连接」用于建模与脚本导出。
+                    </Notice>
+                  )}
 
                   {engineMeta.hasFile ? (
                     <div className="db-file-row">
@@ -607,17 +741,33 @@ export function ConnectionModal({
                           />
                         </label>
                         <label>
-                          {draft.engine === 'redis' ? 'ACL 用户名（可选）' : '用户名'}
+                          {draft.engine === 'redis'
+                            ? 'ACL 用户名（可选）'
+                            : draft.engine === 'elasticsearch' && draft.options?.elasticsearch?.apiKeyMode
+                              ? 'API Key ID（可选）'
+                              : draft.engine === 'elasticsearch'
+                                ? '用户名（Basic 认证，可选）'
+                                : '用户名'}
                           <input
                             autoComplete="username"
                             value={draft.username ?? ''}
-                            placeholder={draft.engine === 'redis' ? '留空使用默认 AUTH' : engineMeta.defaultUser}
+                            placeholder={
+                              draft.engine === 'redis'
+                                ? '留空使用默认 AUTH'
+                                : draft.engine === 'elasticsearch' && draft.options?.elasticsearch?.apiKeyMode
+                                  ? '留空则在下方直接填 Base64 API Key'
+                                  : engineMeta.defaultUser
+                            }
                             disabled={Boolean(pending)}
                             onChange={(e) => updateDraft({ username: e.currentTarget.value })}
                           />
                         </label>
                         <label>
-                          {draft.engine === 'redis' ? '默认 DB 编号（0–15）' : '默认数据库（可选）'}
+                          {draft.engine === 'redis'
+                            ? '默认 DB 编号（0–15）'
+                            : draft.engine === 'elasticsearch'
+                              ? '默认索引别名（可选）'
+                              : '默认数据库（可选）'}
                           {draft.engine === 'redis' ? (
                             <input
                               type="number"
@@ -635,7 +785,19 @@ export function ConnectionModal({
                           ) : (
                             <input
                               value={draft.databaseName ?? ''}
-                              placeholder={draft.engine === 'postgresql' ? 'postgres' : draft.engine === 'mssql' ? 'master' : draft.engine === 'mongodb' ? 'admin' : '留空连接实例全部库'}
+                              placeholder={
+                                draft.engine === 'postgresql' || draft.engine === 'kingbase' || draft.engine === 'opengauss'
+                                  ? 'postgres'
+                                  : draft.engine === 'mssql'
+                                    ? 'master'
+                                    : draft.engine === 'mongodb'
+                                      ? 'admin'
+                                      : draft.engine === 'clickhouse'
+                                        ? 'default'
+                                        : draft.engine === 'elasticsearch'
+                                          ? '留空查看全部索引'
+                                          : '留空连接实例全部库'
+                              }
                               disabled={Boolean(pending)}
                               onChange={(e) => updateDraft({ databaseName: e.currentTarget.value })}
                             />
@@ -842,13 +1004,492 @@ export function ConnectionModal({
                         </div>
                       )}
 
+                      {draft.engine === 'clickhouse' && (
+                        <div className="db-engine-opts-box">
+                          <h4>ClickHouse HTTP 引擎选项</h4>
+                          <div className="rd-fields">
+                            <label>
+                              传输协议 (HTTP / HTTPS)
+                              <select
+                                aria-label="ClickHouse HTTP 协议"
+                                value={draft.options?.clickhouse?.httpScheme ?? 'http'}
+                                disabled={Boolean(pending)}
+                                onChange={(e) => {
+                                  const scheme = e.currentTarget.value as 'http' | 'https';
+                                  updateDraft({
+                                    ...(scheme === 'https' && draft.port === 8123 ? { port: 8443 } : scheme === 'http' && draft.port === 8443 ? { port: 8123 } : {}),
+                                    options: {
+                                      ...(draft.options ?? {}),
+                                      clickhouse: { ...(draft.options?.clickhouse ?? {}), httpScheme: scheme },
+                                    },
+                                  });
+                                }}
+                              >
+                                <option value="http">HTTP（默认端口 8123）</option>
+                                <option value="https">HTTPS（加密端口 8443）</option>
+                              </select>
+                            </label>
+                            <label>
+                              最大执行时间（秒，可选）
+                              <input
+                                type="number"
+                                min={0}
+                                max={86400}
+                                aria-label="ClickHouse 最大执行超时"
+                                value={draft.options?.clickhouse?.maxExecutionTimeSec ?? ''}
+                                placeholder="0 表示不限制"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    clickhouse: {
+                                      ...(draft.options?.clickhouse ?? {}),
+                                      maxExecutionTimeSec: Number.isNaN(e.currentTarget.valueAsNumber) ? undefined : Math.max(0, e.currentTarget.valueAsNumber),
+                                    },
+                                  },
+                                })}
+                              />
+                            </label>
+                            <label className="rd-check db-span-2">
+                              <input
+                                type="checkbox"
+                                checked={draft.options?.clickhouse?.compress ?? true}
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    clickhouse: { ...(draft.options?.clickhouse ?? {}), compress: e.currentTarget.checked },
+                                  },
+                                })}
+                              />
+                              启用 HTTP 响应压缩 (gzip)
+                            </label>
+                          </div>
+                        </div>
+                      )}
+
+                      {draft.engine === 'elasticsearch' && (
+                        <div className="db-engine-opts-box">
+                          <h4>Elasticsearch 连接选项</h4>
+                          <div className="rd-fields">
+                            <label>
+                              节点协议 (Scheme)
+                              <select
+                                aria-label="Elasticsearch 协议"
+                                value={draft.options?.elasticsearch?.scheme ?? 'http'}
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    elasticsearch: {
+                                      ...(draft.options?.elasticsearch ?? {}),
+                                      scheme: e.currentTarget.value as 'http' | 'https',
+                                    },
+                                  },
+                                })}
+                              >
+                                <option value="http">HTTP (http://)</option>
+                                <option value="https">HTTPS (https://)</option>
+                              </select>
+                            </label>
+                            <label>
+                              默认索引过滤模式（可选）
+                              <input
+                                aria-label="Elasticsearch 默认索引模式"
+                                value={draft.options?.elasticsearch?.indexPattern ?? ''}
+                                placeholder="如 logs-* 或留空"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    elasticsearch: {
+                                      ...(draft.options?.elasticsearch ?? {}),
+                                      indexPattern: e.currentTarget.value,
+                                    },
+                                  },
+                                })}
+                              />
+                            </label>
+                            <label>
+                              请求超时（秒，可选）
+                              <input
+                                type="number"
+                                min={1}
+                                max={3600}
+                                aria-label="Elasticsearch 请求超时"
+                                value={draft.options?.elasticsearch?.requestTimeoutSec ?? ''}
+                                placeholder="默认 30"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    elasticsearch: {
+                                      ...(draft.options?.elasticsearch ?? {}),
+                                      requestTimeoutSec: Number.isNaN(e.currentTarget.valueAsNumber) ? undefined : Math.max(1, e.currentTarget.valueAsNumber),
+                                    },
+                                  },
+                                })}
+                              />
+                            </label>
+                            <label className="rd-check db-align-end">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(draft.options?.elasticsearch?.apiKeyMode)}
+                                disabled={Boolean(pending)}
+                                onChange={(e) => {
+                                  const enabled = e.currentTarget.checked;
+                                  updateDraft({
+                                    authMode: enabled ? 'token' : 'password',
+                                    options: {
+                                      ...(draft.options ?? {}),
+                                      elasticsearch: { ...(draft.options?.elasticsearch ?? {}), apiKeyMode: enabled },
+                                    },
+                                  });
+                                }}
+                              />
+                              使用 API Key 认证模式 (Authorization: ApiKey)
+                            </label>
+                          </div>
+                        </div>
+                      )}
+
+                      {draft.engine === 'tidb' && (
+                        <div className="db-engine-opts-box">
+                          <h4>TiDB 方言选项</h4>
+                          <div className="rd-fields">
+                            <label>
+                              字符集 (charset)
+                              <input
+                                aria-label="TiDB 字符集"
+                                value={draft.options?.tidb?.charset ?? 'utf8mb4'}
+                                placeholder="utf8mb4"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: { ...(draft.options ?? {}), tidb: { ...(draft.options?.tidb ?? {}), charset: e.currentTarget.value } },
+                                })}
+                              />
+                            </label>
+                            <label>
+                              排序规则 (collation，可选)
+                              <input
+                                aria-label="TiDB 排序规则"
+                                value={draft.options?.tidb?.collation ?? ''}
+                                placeholder="如 utf8mb4_bin"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: { ...(draft.options ?? {}), tidb: { ...(draft.options?.tidb ?? {}), collation: e.currentTarget.value } },
+                                })}
+                              />
+                            </label>
+                            <label className="db-span-2">
+                              时区（可选）
+                              <input
+                                aria-label="TiDB 时区"
+                                value={draft.options?.tidb?.timezone ?? ''}
+                                placeholder="如 +08:00 或 Asia/Shanghai"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: { ...(draft.options ?? {}), tidb: { ...(draft.options?.tidb ?? {}), timezone: e.currentTarget.value } },
+                                })}
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      )}
+
+                      {draft.engine === 'oceanbase_mysql' && (
+                        <div className="db-engine-opts-box">
+                          <h4>OceanBase (MySQL 模式) 租户选项</h4>
+                          <div className="rd-fields">
+                            <label>
+                              租户名 (Tenant)
+                              <input
+                                aria-label="OceanBase 租户名"
+                                value={draft.options?.oceanbaseMysql?.tenant ?? ''}
+                                placeholder="如 obmysql / sys"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    oceanbaseMysql: { ...(draft.options?.oceanbaseMysql ?? {}), tenant: e.currentTarget.value },
+                                  },
+                                })}
+                              />
+                            </label>
+                            <label>
+                              集群名 (Cluster，可选)
+                              <input
+                                aria-label="OceanBase 集群名"
+                                value={draft.options?.oceanbaseMysql?.cluster ?? ''}
+                                placeholder="如 obcluster"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    oceanbaseMysql: { ...(draft.options?.oceanbaseMysql ?? {}), cluster: e.currentTarget.value },
+                                  },
+                                })}
+                              />
+                            </label>
+                            <label>
+                              字符集
+                              <input
+                                aria-label="OceanBase MySQL 字符集"
+                                value={draft.options?.oceanbaseMysql?.charset ?? 'utf8mb4'}
+                                placeholder="utf8mb4"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    oceanbaseMysql: { ...(draft.options?.oceanbaseMysql ?? {}), charset: e.currentTarget.value },
+                                  },
+                                })}
+                              />
+                            </label>
+                            <label>
+                              时区（可选）
+                              <input
+                                aria-label="OceanBase MySQL 时区"
+                                value={draft.options?.oceanbaseMysql?.timezone ?? ''}
+                                placeholder="如 +08:00"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    oceanbaseMysql: { ...(draft.options?.oceanbaseMysql ?? {}), timezone: e.currentTarget.value },
+                                  },
+                                })}
+                              />
+                            </label>
+                          </div>
+                          <small className="db-engine-hint">
+                            建连实际发送用户名：<code>{formatOceanBasePreview(draft.username, draft.options?.oceanbaseMysql?.tenant, draft.options?.oceanbaseMysql?.cluster)}</code>
+                          </small>
+                        </div>
+                      )}
+
+                      {draft.engine === 'oceanbase_oracle' && (
+                        <div className="db-engine-opts-box">
+                          <h4>OceanBase (Oracle 模式) 租户选项</h4>
+                          <div className="rd-fields">
+                            <label>
+                              租户名 (Tenant)
+                              <input
+                                aria-label="OceanBase Oracle 租户名"
+                                value={draft.options?.oceanbaseOracle?.tenant ?? ''}
+                                placeholder="如 oboracle"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    oceanbaseOracle: { ...(draft.options?.oceanbaseOracle ?? {}), tenant: e.currentTarget.value },
+                                  },
+                                })}
+                              />
+                            </label>
+                            <label>
+                              集群名 (Cluster，可选)
+                              <input
+                                aria-label="OceanBase Oracle 集群名"
+                                value={draft.options?.oceanbaseOracle?.cluster ?? ''}
+                                placeholder="如 obcluster"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    oceanbaseOracle: { ...(draft.options?.oceanbaseOracle ?? {}), cluster: e.currentTarget.value },
+                                  },
+                                })}
+                              />
+                            </label>
+                            <label>
+                              Service Name（可选）
+                              <input
+                                aria-label="OceanBase Oracle Service Name"
+                                value={draft.options?.oceanbaseOracle?.serviceName ?? ''}
+                                placeholder="如 oboracle"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    oceanbaseOracle: { ...(draft.options?.oceanbaseOracle ?? {}), serviceName: e.currentTarget.value },
+                                  },
+                                })}
+                              />
+                            </label>
+                            <label>
+                              默认 Schema（可选）
+                              <input
+                                aria-label="OceanBase Oracle 默认 Schema"
+                                value={draft.options?.oceanbaseOracle?.schema ?? ''}
+                                placeholder="留空默认使用登录用户 Schema"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    oceanbaseOracle: { ...(draft.options?.oceanbaseOracle ?? {}), schema: e.currentTarget.value },
+                                  },
+                                })}
+                              />
+                            </label>
+                          </div>
+                          <small className="db-engine-hint">
+                            建连实际发送用户名：<code>{formatOceanBasePreview(draft.username, draft.options?.oceanbaseOracle?.tenant, draft.options?.oceanbaseOracle?.cluster)}</code>
+                          </small>
+                        </div>
+                      )}
+
+                      {draft.engine === 'kingbase' && (
+                        <div className="db-engine-opts-box">
+                          <h4>KingbaseES (人大金仓) 兼容选项</h4>
+                          <div className="rd-fields">
+                            <label>
+                              兼容模式
+                              <select
+                                aria-label="KingbaseES 兼容模式"
+                                value={draft.options?.kingbase?.compatibleMode ?? 'pg'}
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    kingbase: { ...(draft.options?.kingbase ?? {}), compatibleMode: e.currentTarget.value as 'pg' | 'oracle' },
+                                  },
+                                })}
+                              >
+                                <option value="pg">PostgreSQL 兼容模式 (pg)</option>
+                                <option value="oracle">Oracle 兼容模式 (oracle)</option>
+                              </select>
+                            </label>
+                            <label>
+                              默认 Schema
+                              <input
+                                aria-label="KingbaseES 默认 Schema"
+                                value={draft.options?.kingbase?.schema ?? 'public'}
+                                placeholder="public"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: { ...(draft.options ?? {}), kingbase: { ...(draft.options?.kingbase ?? {}), schema: e.currentTarget.value } },
+                                })}
+                              />
+                            </label>
+                            <label className="db-span-2">
+                              Search Path（可选）
+                              <input
+                                aria-label="KingbaseES Search Path"
+                                value={draft.options?.kingbase?.searchPath ?? ''}
+                                placeholder="如 public,sys_catalog"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: { ...(draft.options ?? {}), kingbase: { ...(draft.options?.kingbase ?? {}), searchPath: e.currentTarget.value } },
+                                })}
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      )}
+
+                      {draft.engine === 'opengauss' && (
+                        <div className="db-engine-opts-box">
+                          <h4>openGauss 兼容选项</h4>
+                          <div className="rd-fields">
+                            <label>
+                              兼容模式
+                              <select
+                                aria-label="openGauss 兼容模式"
+                                value={draft.options?.opengauss?.compatibleMode ?? 'pg'}
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    opengauss: { ...(draft.options?.opengauss ?? {}), compatibleMode: e.currentTarget.value as 'pg' | 'oracle' },
+                                  },
+                                })}
+                              >
+                                <option value="pg">PostgreSQL 兼容模式 (pg)</option>
+                                <option value="oracle">Oracle 兼容模式 (oracle)</option>
+                              </select>
+                            </label>
+                            <label>
+                              默认 Schema
+                              <input
+                                aria-label="openGauss 默认 Schema"
+                                value={draft.options?.opengauss?.schema ?? 'public'}
+                                placeholder="public"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: { ...(draft.options ?? {}), opengauss: { ...(draft.options?.opengauss ?? {}), schema: e.currentTarget.value } },
+                                })}
+                              />
+                            </label>
+                            <label className="db-span-2">
+                              Search Path（可选）
+                              <input
+                                aria-label="openGauss Search Path"
+                                value={draft.options?.opengauss?.searchPath ?? ''}
+                                placeholder="如 public"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: { ...(draft.options ?? {}), opengauss: { ...(draft.options?.opengauss ?? {}), searchPath: e.currentTarget.value } },
+                                })}
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      )}
+
+                      {draft.engine === 'dm' && (
+                        <div className="db-engine-opts-box">
+                          <h4>达梦 DM8 建模与兼容选项</h4>
+                          <div className="rd-fields">
+                            <label>
+                              兼容方言模式
+                              <select
+                                aria-label="达梦 DM8 兼容模式"
+                                value={draft.options?.dm?.compatibleMode ?? 'dm'}
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: {
+                                    ...(draft.options ?? {}),
+                                    dm: { ...(draft.options?.dm ?? {}), compatibleMode: e.currentTarget.value as 'dm' | 'oracle' | 'mysql' },
+                                  },
+                                })}
+                              >
+                                <option value="dm">达梦原生方言 (dm)</option>
+                                <option value="oracle">Oracle 兼容模式 (oracle)</option>
+                                <option value="mysql">MySQL 兼容模式 (mysql)</option>
+                              </select>
+                            </label>
+                            <label>
+                              默认 Schema
+                              <input
+                                aria-label="达梦 DM8 默认 Schema"
+                                value={draft.options?.dm?.schema ?? 'SYSDBA'}
+                                placeholder="SYSDBA"
+                                disabled={Boolean(pending)}
+                                onChange={(e) => updateDraft({
+                                  options: { ...(draft.options ?? {}), dm: { ...(draft.options?.dm ?? {}), schema: e.currentTarget.value } },
+                                })}
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      )}
+
                       <label>
-                        数据库密码
+                        {draft.engine === 'elasticsearch' && draft.options?.elasticsearch?.apiKeyMode
+                          ? 'API Key / 令牌'
+                          : '数据库密码'}
                         <input
                           type="password"
                           autoComplete="new-password"
                           value={draft.password ?? ''}
-                          placeholder={existing?.passwordSet ? '留空继续使用凭据库中已保存密码' : '请输入密码（可留空）'}
+                          placeholder={
+                            existing?.passwordSet
+                              ? '留空继续使用凭据库中已保存凭据'
+                              : draft.engine === 'elasticsearch' && draft.options?.elasticsearch?.apiKeyMode
+                                ? '请输入 API Key 或 Base64 编码密钥'
+                                : '请输入密码（可留空）'
+                          }
                           disabled={Boolean(pending)}
                           onChange={(e) => updateDraft({ password: e.currentTarget.value, clearPassword: false })}
                         />

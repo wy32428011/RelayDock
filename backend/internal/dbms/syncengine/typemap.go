@@ -75,7 +75,7 @@ func MapColumnTypeForTarget(sourceEngine, targetEngine string, col driver.Column
 	dim1, dim2 := ParseTypeDimensions(col)
 	rawLower := strings.ToLower(strings.TrimSpace(col.Type))
 
-	switch tgtEng {
+	switch driver.BaseSQLFamily(tgtEng) {
 	case "sqlite":
 		switch canon {
 		case "int", "uint", "bool":
@@ -223,7 +223,7 @@ func MapColumnTypeForTarget(sourceEngine, targetEngine string, col driver.Column
 			return "NVARCHAR(MAX)"
 		}
 
-	case "oracle":
+	case "oracle", "dm":
 		switch canon {
 		case "bool":
 			return "NUMBER(1)"
@@ -253,6 +253,31 @@ func MapColumnTypeForTarget(sourceEngine, targetEngine string, col driver.Column
 			return "VARCHAR2(36)"
 		default:
 			return "CLOB"
+		}
+
+	case "clickhouse":
+		switch canon {
+		case "bool":
+			return "Bool"
+		case "uint":
+			return "UInt64"
+		case "int":
+			return "Int64"
+		case "decimal":
+			if dim1 > 0 {
+				return fmt.Sprintf("Decimal(%d,%d)", min(dim1, 38), min(dim2, 38))
+			}
+			return "Decimal(18,4)"
+		case "float":
+			return "Float64"
+		case "date":
+			return "Date"
+		case "datetime", "timestamp", "time":
+			return "DateTime"
+		case "uuid":
+			return "UUID"
+		default:
+			return "String"
 		}
 
 	default:

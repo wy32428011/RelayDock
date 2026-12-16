@@ -98,7 +98,12 @@ async function selection(input: string, purpose: Purpose): Promise<Selection> {
 }
 async function checkSelection(grant: Grant): Promise<void> {
   const current = await selection(grant.file, grant.purpose);
-  if (current.file !== grant.file || !sameObject(current.parent, grant.parent) || !unchanged(current.target, grant.target)) {
+  // A Git sync directory's mtime/size changes when syncRun writes workspace snapshots into it;
+  // verify it remains the exact same real directory object (dev/ino/mode, non-symlink, same parent).
+  const targetMatches = grant.purpose === 'dbGitSyncDir'
+    ? Boolean(current.target && grant.target && sameObject(current.target, grant.target))
+    : unchanged(current.target, grant.target);
+  if (current.file !== grant.file || !sameObject(current.parent, grant.parent) || !targetMatches) {
     throw fileChanged();
   }
 }
@@ -433,6 +438,45 @@ export class FileGrants {
       case 'db.bi.exportReport': {
         const destination = await this.take(params.outputToken, scope, ['dbDiagramExport', 'dbDataExport'], true);
         return { ...params, outputToken: destination.file };
+      }
+      case 'db.workspace.exportEncrypted': {
+        const destination = await this.take(params.outputToken, scope, ['dbWorkspaceExport'], true);
+        return { ...params, outputToken: destination.file };
+      }
+      case 'db.workspace.importPreview': {
+        // Keep grant alive so db.workspace.importApply can immediately reuse the previewed .rdws file.
+        const source = await this.take(params.fileToken, scope, ['dbWorkspaceImport'], false);
+        return { ...params, fileToken: source.file };
+      }
+      case 'db.workspace.importApply': {
+        const source = await this.take(params.fileToken, scope, ['dbWorkspaceImport'], true);
+        return { ...params, fileToken: source.file };
+      }
+      case 'db.workspace.importNcxPreview': {
+        // Keep grant alive so db.workspace.importNcxApply can immediately reuse the previewed .ncx file.
+        const source = await this.take(params.fileToken, scope, ['dbConnImport'], false);
+        return { ...params, fileToken: source.file };
+      }
+      case 'db.workspace.importNcxApply': {
+        const source = await this.take(params.fileToken, scope, ['dbConnImport'], true);
+        return { ...params, fileToken: source.file };
+      }
+      case 'db.workspace.syncConfig.save': {
+        if (params.dirToken !== undefined) {
+          const config = isRecord(params.config) ? params.config : undefined;
+          if (config?.mode !== 'git_dir') throw tokenFault();
+          const syncDir = await this.take(params.dirToken, scope, ['dbGitSyncDir'], true);
+          return { ...params, dirToken: syncDir.file };
+        }
+        break;
+      }
+      case 'db.workspace.syncRun': {
+        if (params.dirToken !== undefined) {
+          // Keep grant alive so repeated status/pull/push runs can reuse the selected Git sync directory.
+          const syncDir = await this.take(params.dirToken, scope, ['dbGitSyncDir'], false);
+          return { ...params, dirToken: syncDir.file };
+        }
+        break;
       }
     }
     return params;

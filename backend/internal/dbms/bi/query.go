@@ -1039,7 +1039,8 @@ func enforceFrameBudget(cols []driver.QueryColumn, rows [][]any, maxBytes int) (
 
 func isSupportedSQLEngine(engine string) bool {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
-	case "mysql", "mariadb", "postgresql", "sqlite", "mssql", "oracle":
+	case "mysql", "mariadb", "postgresql", "sqlite", "mssql", "oracle",
+		"tidb", "oceanbase_mysql", "oceanbase_oracle", "kingbase", "opengauss", "clickhouse":
 		return true
 	default:
 		return false

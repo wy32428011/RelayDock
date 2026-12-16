@@ -247,14 +247,16 @@ func LookupFK(ctx context.Context, conn PinnedConn, spec LookupFKSpec, reg CellR
 		for _, c := range cols {
 			args = append(args, likeVal)
 			ph := d.Placeholder(len(args))
-			switch d.Engine() {
+			switch BaseSQLFamily(d.Engine()) {
 			case "postgresql":
 				conds = append(conds, fmt.Sprintf("CAST(%s AS TEXT) ILIKE %s", d.QuoteIdent(c), ph))
 			case "sqlite":
 				conds = append(conds, fmt.Sprintf("CAST(%s AS TEXT) LIKE %s", d.QuoteIdent(c), ph))
+			case "clickhouse":
+				conds = append(conds, fmt.Sprintf("toString(%s) ILIKE %s", d.QuoteIdent(c), ph))
 			case "mssql":
 				conds = append(conds, fmt.Sprintf("CAST(%s AS NVARCHAR(MAX)) LIKE %s", d.QuoteIdent(c), ph))
-			case "oracle":
+			case "oracle", "dm":
 				conds = append(conds, fmt.Sprintf("TO_CHAR(%s) LIKE %s", d.QuoteIdent(c), ph))
 			default:
 				conds = append(conds, fmt.Sprintf("CAST(%s AS CHAR) LIKE %s", d.QuoteIdent(c), ph))
@@ -531,7 +533,7 @@ func ApplyChanges(ctx context.Context, conn PinnedConn, spec DataApplySpec) (Dat
 // Other SQL dialects use LIMIT ... OFFSET ... .
 func BuildPaginatedSelectSQL(d Dialect, quotedSelect, target, whereClause, orderClause, fallbackOrder string, baseArgs []any, limit, offset int) (string, []any) {
 	queryArgs := append([]any(nil), baseArgs...)
-	switch d.Engine() {
+	switch BaseSQLFamily(d.Engine()) {
 	case "mssql":
 		ord := orderClause
 		if strings.TrimSpace(ord) == "" {

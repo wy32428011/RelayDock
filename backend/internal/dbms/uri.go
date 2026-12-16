@@ -60,6 +60,38 @@ func ParseConnectionURI(rawURI, engineHint string) (ParsedURI, error) {
 		engine = "oracle"
 	case "mongodb", "mongodb+srv":
 		engine = "mongodb"
+	case "tidb":
+		engine = "tidb"
+	case "oceanbase", "oceanbase_mysql", "oceanbase-mysql":
+		engine = "oceanbase_mysql"
+	case "oceanbase_oracle", "oceanbase-oracle":
+		engine = "oceanbase_oracle"
+	case "kingbase", "kingbase8":
+		engine = "kingbase"
+	case "opengauss":
+		engine = "opengauss"
+	case "clickhouse":
+		engine = "clickhouse"
+		tlsFromScheme = "disabled"
+	case "clickhouses":
+		engine = "clickhouse"
+		tlsFromScheme = "required"
+	case "dm", "dm8", "dameng":
+		engine = "dm"
+	case "elasticsearch", "es":
+		engine = "elasticsearch"
+		tlsFromScheme = "disabled"
+	case "http", "https":
+		if engineHint != "" {
+			engine = strings.ToLower(strings.TrimSpace(engineHint))
+			if scheme == "https" {
+				tlsFromScheme = "required"
+			} else {
+				tlsFromScheme = "disabled"
+			}
+		} else {
+			return ParsedURI{}, rpc.Error("DB_URI_INVALID", "无法识别的数据库连接协议头："+scheme)
+		}
 	default:
 		if engineHint != "" {
 			engine = strings.ToLower(strings.TrimSpace(engineHint))

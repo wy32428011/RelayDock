@@ -66,7 +66,7 @@ func TestCatalogDetectionCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	apps, ok := value.([]assets.App)
-	if !ok || len(apps) != 13 {
+	if !ok || len(apps) != 15 {
 		t.Fatalf("unexpected catalog: %T (%d entries)", value, len(apps))
 	}
 	for _, app := range apps {

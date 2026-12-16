@@ -227,7 +227,7 @@ test('Phase 3 数据库契约夹具覆盖比对规划、数据生成预览、服
 
 test('Phase 4 数据库契约夹具覆盖 ER 逆向建模与正推 DDL、BI 只读查询、自动化运行与远端托管预览',async()=>{
   const proto=await loadProtocol();
-  assert.equal(fixtures.length,105);
+  assert.ok(fixtures.length>=105);
 
   const reverseReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.model.reverseEngineer');
   const reverseRes=fixtures.find(frame=>frame.type==='response'&&frame.id===reverseReq?.id&&frame.ok===true);
@@ -281,7 +281,71 @@ test('Phase 4 数据库契约夹具覆盖 ER 逆向建模与正推 DDL、BI 只�
   assert.equal(remotePrevRes.result.files.some(file=>/--password=|MYSQL_PWD=/u.test(file.content)),false);
 });
 
-test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4 全部方法、dialog.pick 用途、错误码与事件主题',async()=>{
+test('Phase 5 数据库契约夹具覆盖加密工作区、NCX 导入预览、协同同步、Elasticsearch 控制台与驱动目录',async()=>{
+  const proto=await loadProtocol();
+  assert.equal(fixtures.length,123);
+
+  const exportReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.workspace.exportEncrypted');
+  const exportRes=fixtures.find(frame=>frame.type==='response'&&frame.id===exportReq?.id&&frame.ok===true);
+  const importPrevReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.workspace.importPreview');
+  const importPrevRes=fixtures.find(frame=>frame.type==='response'&&frame.id===importPrevReq?.id&&frame.ok===true);
+  const invalidFmtErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_WORKSPACE_INVALID_FORMAT');
+  const badPassErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_WORKSPACE_BAD_PASSPHRASE');
+  const ncxPrevReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.workspace.importNcxPreview');
+  const ncxPrevRes=fixtures.find(frame=>frame.type==='response'&&frame.id===ncxPrevReq?.id&&frame.ok===true);
+  const syncRunReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.workspace.syncRun');
+  const syncRunRes=fixtures.find(frame=>frame.type==='response'&&frame.id===syncRunReq?.id&&frame.ok===true);
+  const syncFailedErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_SYNC_REMOTE_FAILED');
+  const esHealthReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.es.clusterHealth');
+  const esHealthRes=fixtures.find(frame=>frame.type==='response'&&frame.id===esHealthReq?.id&&frame.ok===true);
+  const esSearchReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.es.search');
+  const esSearchRes=fixtures.find(frame=>frame.type==='response'&&frame.id===esSearchReq?.id&&frame.ok===true);
+  const esReqFailedErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_ES_REQUEST_FAILED');
+  const driverCatReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.driver.catalog');
+  const driverCatRes=fixtures.find(frame=>frame.type==='response'&&frame.id===driverCatReq?.id&&frame.ok===true);
+
+  assert.ok(exportReq&&exportRes&&exportRes.result.encrypted===true&&exportRes.result.bytesWritten>0);
+  assert.equal(exportRes.result.counts.connections,3);
+  assert.ok(importPrevReq&&importPrevRes&&importPrevRes.result.formatVersion===1&&importPrevRes.result.hasSecrets===true);
+  assert.equal('secrets' in importPrevRes.result,false);
+  assert.equal('passphrase' in importPrevRes.result,false);
+  assert.ok(proto.dbWorkspaceAssetKinds.includes(importPrevRes.result.conflicts[0].kind));
+  assert.ok(invalidFmtErr&&invalidFmtErr.error.retryable===false);
+  assert.ok(badPassErr&&badPassErr.error.retryable===false);
+
+  assert.ok(ncxPrevReq&&ncxPrevRes&&Array.isArray(ncxPrevRes.result.connections)&&ncxPrevRes.result.connections.length===1);
+  const ncxConn=ncxPrevRes.result.connections[0];
+  assert.ok(proto.dbEngines.includes(ncxConn.engine));
+  assert.equal(ncxConn.hasPassword,true);
+  assert.equal(ncxConn.passwordDecryptable,true);
+  assert.equal('password' in ncxConn,false);
+  assert.equal('sshPassword' in ncxConn,false);
+  assert.equal('secret' in ncxConn,false);
+
+  assert.ok(syncRunReq&&syncRunRes&&proto.dbWorkspaceSyncDirections.includes(syncRunRes.result.direction));
+  assert.ok(proto.dbWorkspaceConflictPolicies.includes(syncRunReq.params.conflictPolicy));
+  assert.ok(proto.dbWorkspaceSyncModes.includes(syncRunRes.result.mode));
+  assert.ok(Array.isArray(syncRunRes.result.filesChanged)&&syncRunRes.result.filesChanged.length>=1);
+  assert.ok(syncFailedErr&&syncFailedErr.error.retryable===true);
+
+  assert.ok(esHealthReq&&esHealthRes&&proto.dbEsHealthStatuses.includes(esHealthRes.result.status));
+  assert.equal(esHealthRes.result.numberOfNodes,3);
+  assert.ok(esSearchReq&&esSearchRes&&esSearchRes.result.total===1&&esSearchRes.result.hits.length===1);
+  assert.deepEqual(esSearchRes.result.columns,['orderNo','status','amount']);
+  assert.ok(esReqFailedErr&&esReqFailedErr.error.retryable===false);
+
+  assert.ok(driverCatReq&&driverCatRes&&Array.isArray(driverCatRes.result.drivers)&&driverCatRes.result.drivers.length>=3);
+  for(const driver of driverCatRes.result.drivers){
+    assert.ok(proto.dbEngines.includes(driver.engine),`unknown driver engine ${driver.engine}`);
+    assert.ok(proto.dbDriverCategories.includes(driver.category),`unknown driver category ${driver.category}`);
+    assert.ok(proto.dbDriverSupportLevels.includes(driver.supportLevel),`unknown support level ${driver.supportLevel}`);
+    assert.equal(typeof driver.defaultPort,'number');
+    assert.equal(typeof driver.wireFamily,'string');
+    assert.equal(typeof driver.capabilities.supportsReadOnly,'boolean');
+  }
+});
+
+test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 全部方法、引擎、dialog.pick 用途、错误码与事件主题',async()=>{
   const proto=await loadProtocol();
   const unique=list=>assert.equal(new Set(list).size,list.length);
   unique(proto.coreMethods);
@@ -292,6 +356,7 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4 全部方�
   unique(proto.eventTopics);
   unique(proto.mainProcessEventTopics);
   unique(proto.menuActionIds);
+  unique(proto.dbEngines);
   unique(proto.dbErrorCodes);
   unique(proto.dbDataFileFormats);
   unique(proto.dbProfileKinds);
@@ -321,6 +386,21 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4 全部方�
   unique(proto.dbAutomationRunStates);
   unique(proto.dbAutomationStepStates);
   unique(proto.dbAutomationRemoteMethods);
+  unique(proto.dbWorkspaceConflictPolicies);
+  unique(proto.dbWorkspaceSyncModes);
+  unique(proto.dbWorkspaceSyncDirections);
+  unique(proto.dbWorkspaceAssetKinds);
+  unique(proto.dbEsMethods);
+  unique(proto.dbEsHealthStatuses);
+  unique(proto.dbDriverCategories);
+  unique(proto.dbDriverSupportLevels);
+
+  const expectedEngines=[
+    'mysql','mariadb','postgresql','sqlite','redis','mssql','oracle','mongodb',
+    'tidb','oceanbase_mysql','oceanbase_oracle','kingbase','opengauss','clickhouse','dm','elasticsearch',
+  ];
+  assert.equal(proto.dbEngines.length,16);
+  expectedEngines.forEach(engine=>assert.ok(proto.dbEngines.includes(engine),`missing DbEngine ${engine}`));
 
   const readSet=new Set(proto.dialogReadPurposes);
   const writeSet=new Set(proto.dialogWritePurposes);
@@ -398,14 +478,28 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4 全部方�
     'db.automation.schedule.list','db.automation.schedule.save','db.automation.schedule.delete','db.automation.schedule.toggle','db.automation.schedule.runs',
     'db.automation.remoteDeployPreview','db.automation.remoteDeployApply',
   ];
+  const expectedPhase5DbMethods=[
+    'db.workspace.exportEncrypted','db.workspace.importPreview','db.workspace.importApply',
+    'db.workspace.importNcxPreview','db.workspace.importNcxApply',
+    'db.workspace.syncConfig.get','db.workspace.syncConfig.save','db.workspace.syncRun',
+    'db.es.clusterHealth','db.es.listIndices','db.es.getMapping','db.es.search','db.es.request',
+    'db.driver.catalog',
+  ];
   const coreMethodSet=new Set(proto.coreMethods);
   assert.equal(expectedPhase1DbMethods.length,59);
   assert.equal(expectedPhase2DbMethods.length,21);
   assert.equal(expectedPhase3DbMethods.length,17);
   assert.equal(expectedPhase4DbMethods.length,32);
-  assert.equal(proto.coreMethods.filter(method=>method.startsWith('db.')).length,129);
-  assert.equal(proto.coreMethods.length,189);
-  for(const method of [...expectedPhase1DbMethods,...expectedPhase2DbMethods,...expectedPhase3DbMethods,...expectedPhase4DbMethods]){
+  assert.equal(expectedPhase5DbMethods.length,14);
+  assert.equal(proto.coreMethods.filter(method=>method.startsWith('db.')).length,143);
+  assert.equal(proto.coreMethods.length,203);
+  for(const method of [
+    ...expectedPhase1DbMethods,
+    ...expectedPhase2DbMethods,
+    ...expectedPhase3DbMethods,
+    ...expectedPhase4DbMethods,
+    ...expectedPhase5DbMethods,
+  ]){
     assert.ok(coreMethodSet.has(method),`missing coreMethod ${method}`);
   }
 
@@ -418,9 +512,17 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4 全部方�
   const expectedPhase4ErrorCodes=[
     'DB_MODEL_CONFLICT','DB_BI_QUERY_FORBIDDEN','DB_CRON_INVALID','DB_AUTOMATION_FAILED',
   ];
+  const expectedPhase5ErrorCodes=[
+    'DB_WORKSPACE_INVALID_FORMAT','DB_WORKSPACE_BAD_PASSPHRASE','DB_SYNC_REMOTE_FAILED','DB_ES_REQUEST_FAILED',
+  ];
   const errCodeSet=new Set(proto.dbErrorCodes);
-  assert.equal(proto.dbErrorCodes.length,40);
-  for(const code of [...expectedPhase2ErrorCodes,...expectedPhase3ErrorCodes,...expectedPhase4ErrorCodes]){
+  assert.equal(proto.dbErrorCodes.length,44);
+  for(const code of [
+    ...expectedPhase2ErrorCodes,
+    ...expectedPhase3ErrorCodes,
+    ...expectedPhase4ErrorCodes,
+    ...expectedPhase5ErrorCodes,
+  ]){
     assert.ok(errCodeSet.has(code),`missing DbErrorCode ${code}`);
   }
 
@@ -448,6 +550,11 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4 全部方�
   assert.equal(proto.dbDataGenGenerators.length,20);
   assert.equal(proto.dbAdminChangeActions.length,10);
   assert.equal(proto.dbBiChartTypes.length,13);
+  assert.equal(proto.dbWorkspaceConflictPolicies.length,3);
+  assert.equal(proto.dbWorkspaceSyncModes.length,4);
+  assert.equal(proto.dbEsMethods.length,5);
+  assert.equal(proto.dbDriverCategories.length,4);
+  assert.equal(proto.dbDriverSupportLevels.length,3);
 
   for(const frame of fixtures){
     if(frame.type==='request'&&frame.method!=='hello'){
@@ -520,6 +627,13 @@ test('拒绝数据库与菜单坏消息反例（非法 seq、未知顶层字段�
   const biForbiddenErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_BI_QUERY_FORBIDDEN');
   const cronInvalidErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_CRON_INVALID');
   const autoFailedErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_AUTOMATION_FAILED');
+  const wsExportReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.workspace.exportEncrypted');
+  const esSearchReq=fixtures.find(frame=>frame.type==='request'&&frame.method==='db.es.search');
+  const driverCatRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-driver-catalog-1'&&frame.ok===true);
+  const wsInvalidFmtErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_WORKSPACE_INVALID_FORMAT');
+  const wsBadPassErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_WORKSPACE_BAD_PASSPHRASE');
+  const syncFailedErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_SYNC_REMOTE_FAILED');
+  const esReqFailedErr=fixtures.find(frame=>frame.type==='response'&&frame.ok===false&&frame.error?.code==='DB_ES_REQUEST_FAILED');
 
   for(const frame of [
     {...queryMetaEvt,seq:0},
@@ -556,6 +670,9 @@ test('拒绝数据库与菜单坏消息反例（非法 seq、未知顶层字段�
     {...diffPlanReq,params:[]},
     {...modelReverseReq,params:[]},
     {...biQueryReq,extra:true},
+    {...wsExportReq,params:[]},
+    {...esSearchReq,extra:true},
+    omit(driverCatRes,'result'),
     {...queryExecRes,extra:1},
     {...readOnlyErr,error:{...readOnlyErr.error,detail:'unexpected'}},
     {...readOnlyErr,error:omit(readOnlyErr.error,'retryable')},
@@ -566,6 +683,10 @@ test('拒绝数据库与菜单坏消息反例（非法 seq、未知顶层字段�
     {...biForbiddenErr,error:{...biForbiddenErr.error,code:''}},
     {...cronInvalidErr,error:omit(cronInvalidErr.error,'retryable')},
     {...autoFailedErr,result:{}},
+    {...wsInvalidFmtErr,result:{}},
+    {...wsBadPassErr,error:{...wsBadPassErr.error,code:''}},
+    {...syncFailedErr,error:omit(syncFailedErr.error,'retryable')},
+    {...esReqFailedErr,result:{}},
     {...jobStateEvt,taskId:''},
     {...jobStateEvt,taskId:'j'.repeat(101)},
     {...sessStateEvt,sessionId:''},

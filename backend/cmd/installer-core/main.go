@@ -100,8 +100,12 @@ func run() error {
 					"db.jobs", "db.jobs.remoteDump", "db.jobs.transfer", "db.jobs.schemaSync", "db.jobs.dataSync", "db.jobs.dataGen",
 					"db.diff", "db.datagen", "db.monitor", "db.admin", "db.search",
 					"db.model", "db.bi", "db.automation",
+					"db.workspace", "db.workspace.sync", "db.workspace.ncx", "db.es", "db.driver.catalog",
 					"db.engine.sqlite", "db.engine.mysql", "db.engine.mariadb", "db.engine.postgresql",
 					"db.engine.redis", "db.engine.mssql", "db.engine.oracle", "db.engine.mongodb",
+					"db.engine.tidb", "db.engine.oceanbase_mysql", "db.engine.oceanbase_oracle",
+					"db.engine.kingbase", "db.engine.opengauss", "db.engine.clickhouse",
+					"db.engine.dm", "db.engine.elasticsearch",
 				},
 			}, nil
 		case method == "catalog.list" || strings.HasPrefix(method, "resource."):

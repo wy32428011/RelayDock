@@ -420,7 +420,7 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
     : '独立终端：同时打开多台服务器终端 (Ctrl+2)';
   const dbStatusTitle = dbSummary.connected > 0 || dbSummary.uncommitted > 0
     ? `数据库工作台：${dbSummary.connected} 个活跃连接${dbSummary.uncommitted > 0 ? `，${dbSummary.uncommitted} 个未提交事务` : ''} (Ctrl+3)`
-    : '数据库工作台：管理 MySQL / MariaDB / PostgreSQL / SQLite / SQL Server / Oracle / MongoDB / Redis (Ctrl+3)';
+    : '数据库工作台：支持 16 大关系型、NoSQL、Elasticsearch 与国产云原生引擎 (Ctrl+3)';
 
   return <div className="rd-shell">
     <a className="skip-link" href="#workspace-main">跳到工作区</a>
@@ -542,6 +542,7 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
                 initialFilePath={initialFilePath}
                 onOpenDeploy={() => navigate('deploy')}
                 onOpenDbProfile={(profileId) => dispatchDbRequest({ kind: 'run_profile', profileId })}
+                onOpenDbWorkspaceSync={(section) => dispatchDbRequest({ kind: 'open_workspace_sync', section })}
                 tasks={feed.tasks} dbJobs={dbJobFeed.jobs} catalog={catalog} onTheme={setTheme}
                 onImport={() => setDataRevision((value) => value + 1)} />
             </> : <section className="pane-unavailable"><h2>{pageLabel}</h2><EmptyState icon={<CircleAlert size={22} />} title={statusLabel}>{offlineText}</EmptyState></section>}

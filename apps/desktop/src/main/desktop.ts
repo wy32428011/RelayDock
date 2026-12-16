@@ -10,7 +10,7 @@ import { CALL_CHANNEL, EVENT_CHANNEL } from '../preload/channels';
 import { readClipboardFilePaths } from './clipboard-files';
 import { CoreProcess } from './core';
 import { buildPrintHtmlDocument, isPrintRequestAllowed } from './diagram-export';
-import { buildSaveDialogOptions, isWritePurpose, openDialogOptions } from './dialogs';
+import { buildOpenDialogOptions, buildSaveDialogOptions, isWritePurpose } from './dialogs';
 import { BridgeError, publicFault } from './faults';
 import { FileGrants } from './file-grants';
 import type { GrantScope } from './file-grants';
@@ -245,7 +245,7 @@ async function pick(
       const result = await dialog.showSaveDialog(context.window, buildSaveDialogOptions(purpose, defaultName));
       if (!result.canceled) path = result.filePath;
     } else {
-      const result = await dialog.showOpenDialog(context.window, openDialogOptions[purpose]);
+      const result = await dialog.showOpenDialog(context.window, buildOpenDialogOptions(purpose, defaultName));
       if (!result.canceled && result.filePaths.length === 1) path = result.filePaths[0];
     }
     if (!path) return null;

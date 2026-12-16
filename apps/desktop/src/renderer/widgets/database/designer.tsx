@@ -65,17 +65,34 @@ const COMMON_TYPES_BY_ENGINE: Record<DbEngine, string[]> = {
   oracle: ['NUMBER(19)', 'NUMBER(10)', 'VARCHAR2(255)', 'CLOB', 'NUMBER(18,2)', 'DATE', 'TIMESTAMP', 'BLOB'],
   mongodb: ['string', 'int', 'double', 'bool', 'date', 'object', 'array'],
   redis: ['string'],
+  tidb: ['BIGINT', 'INT', 'VARCHAR(255)', 'TEXT', 'DECIMAL(18,2)', 'DATETIME', 'TIMESTAMP', 'TINYINT(1)', 'JSON'],
+  oceanbase_mysql: ['BIGINT', 'INT', 'VARCHAR(255)', 'TEXT', 'DECIMAL(18,2)', 'DATETIME', 'TIMESTAMP', 'TINYINT(1)', 'JSON'],
+  oceanbase_oracle: ['NUMBER(19)', 'NUMBER(10)', 'VARCHAR2(255)', 'CLOB', 'NUMBER(18,2)', 'DATE', 'TIMESTAMP', 'BLOB'],
+  kingbase: ['BIGSERIAL', 'BIGINT', 'INTEGER', 'VARCHAR(255)', 'TEXT', 'NUMERIC(18,2)', 'BOOLEAN', 'TIMESTAMPTZ', 'JSONB', 'UUID'],
+  opengauss: ['BIGSERIAL', 'BIGINT', 'INTEGER', 'VARCHAR(255)', 'TEXT', 'NUMERIC(18,2)', 'BOOLEAN', 'TIMESTAMPTZ', 'JSONB', 'UUID'],
+  clickhouse: ['UInt64', 'Int64', 'Int32', 'String', 'Float64', 'Decimal(18,2)', 'Date', 'DateTime', 'DateTime64(3)', 'Bool', 'UUID', 'LowCardinality(String)'],
+  dm: ['BIGINT', 'INT', 'VARCHAR(255)', 'VARCHAR2(255)', 'CLOB', 'NUMBER(18,2)', 'DECIMAL(18,2)', 'DATE', 'TIMESTAMP', 'BLOB', 'BIT'],
+  elasticsearch: ['keyword', 'text', 'long', 'integer', 'double', 'boolean', 'date', 'object', 'nested'],
 };
 
 const FK_ACTIONS = ['NO ACTION', 'RESTRICT', 'CASCADE', 'SET NULL', 'SET DEFAULT'];
 
 function dialectForDesigner(engine: DbEngine) {
   switch (engine) {
-    case 'mysql': return MySQL;
-    case 'mariadb': return MariaSQL;
-    case 'postgresql': return PostgreSQL;
-    case 'sqlite': return SQLite;
-    default: return StandardSQL;
+    case 'mysql':
+    case 'tidb':
+    case 'oceanbase_mysql':
+      return MySQL;
+    case 'mariadb':
+      return MariaSQL;
+    case 'postgresql':
+    case 'kingbase':
+    case 'opengauss':
+      return PostgreSQL;
+    case 'sqlite':
+      return SQLite;
+    default:
+      return StandardSQL;
   }
 }
 

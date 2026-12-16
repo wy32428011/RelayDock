@@ -18,18 +18,26 @@ const (
 
 // EngineOptions mirrors DbEngineOptions in packages/protocol/index.ts.
 type EngineOptions struct {
-	MySQL             *MySQLOptions    `json:"mysql,omitempty"`
-	MariaDB           *MySQLOptions    `json:"mariadb,omitempty"`
-	PostgreSQL        *PostgresOptions `json:"postgresql,omitempty"`
-	SQLite            *SQLiteOptions   `json:"sqlite,omitempty"`
-	Redis             *RedisOptions    `json:"redis,omitempty"`
-	MSSQL             *MSSQLOptions    `json:"mssql,omitempty"`
-	Oracle            *OracleOptions   `json:"oracle,omitempty"`
-	MongoDB           *MongoOptions    `json:"mongodb,omitempty"`
-	UseGlobalProxy    bool             `json:"useGlobalProxy,omitempty"`
-	KeepAliveSeconds  int              `json:"keepAliveSeconds,omitempty"`
-	DatabaseWhitelist []string         `json:"databaseWhitelist,omitempty"`
-	DatabaseBlacklist []string         `json:"databaseBlacklist,omitempty"`
+	MySQL             *MySQLOptions           `json:"mysql,omitempty"`
+	MariaDB           *MySQLOptions           `json:"mariadb,omitempty"`
+	PostgreSQL        *PostgresOptions        `json:"postgresql,omitempty"`
+	SQLite            *SQLiteOptions          `json:"sqlite,omitempty"`
+	Redis             *RedisOptions           `json:"redis,omitempty"`
+	MSSQL             *MSSQLOptions           `json:"mssql,omitempty"`
+	Oracle            *OracleOptions          `json:"oracle,omitempty"`
+	MongoDB           *MongoOptions           `json:"mongodb,omitempty"`
+	TiDB              *TiDBOptions            `json:"tidb,omitempty"`
+	OceanBaseMySQL    *OceanBaseMySQLOptions  `json:"oceanbaseMysql,omitempty"`
+	OceanBaseOracle   *OceanBaseOracleOptions `json:"oceanbaseOracle,omitempty"`
+	Kingbase          *KingbaseOptions        `json:"kingbase,omitempty"`
+	OpenGauss         *OpenGaussOptions       `json:"opengauss,omitempty"`
+	ClickHouse        *ClickHouseOptions      `json:"clickhouse,omitempty"`
+	DM                *DMOptions              `json:"dm,omitempty"`
+	Elasticsearch     *ElasticsearchOptions   `json:"elasticsearch,omitempty"`
+	UseGlobalProxy    bool                    `json:"useGlobalProxy,omitempty"`
+	KeepAliveSeconds  int                     `json:"keepAliveSeconds,omitempty"`
+	DatabaseWhitelist []string                `json:"databaseWhitelist,omitempty"`
+	DatabaseBlacklist []string                `json:"databaseBlacklist,omitempty"`
 }
 
 type MySQLOptions struct {
@@ -100,6 +108,78 @@ type MongoOptions struct {
 	MaxPoolSize           int    `json:"maxPoolSize,omitempty"`
 	RetryWrites           *bool  `json:"retryWrites,omitempty"`
 	ConnectTimeoutSeconds int    `json:"connectTimeoutSeconds,omitempty"`
+}
+
+type TiDBOptions struct {
+	Charset               string `json:"charset,omitempty"`
+	Collation             string `json:"collation,omitempty"`
+	Timezone              string `json:"timezone,omitempty"`
+	ConnectTimeoutSeconds int    `json:"connectTimeoutSeconds,omitempty"`
+}
+
+type OceanBaseMySQLOptions struct {
+	Tenant                string `json:"tenant,omitempty"`
+	Cluster               string `json:"cluster,omitempty"`
+	Charset               string `json:"charset,omitempty"`
+	Timezone              string `json:"timezone,omitempty"`
+	ConnectTimeoutSeconds int    `json:"connectTimeoutSeconds,omitempty"`
+}
+
+type OceanBaseOracleOptions struct {
+	Tenant                string `json:"tenant,omitempty"`
+	Cluster               string `json:"cluster,omitempty"`
+	ServiceName           string `json:"serviceName,omitempty"`
+	Schema                string `json:"schema,omitempty"`
+	ConnectTimeoutSeconds int    `json:"connectTimeoutSeconds,omitempty"`
+}
+
+type KingbaseOptions struct {
+	Schema                string `json:"schema,omitempty"`
+	SearchPath            string `json:"searchPath,omitempty"`
+	CompatibleMode        string `json:"compatibleMode,omitempty"`
+	ApplicationName       string `json:"applicationName,omitempty"`
+	ConnectTimeoutSeconds int    `json:"connectTimeoutSeconds,omitempty"`
+}
+
+type OpenGaussOptions struct {
+	Schema                string `json:"schema,omitempty"`
+	SearchPath            string `json:"searchPath,omitempty"`
+	CompatibleMode        string `json:"compatibleMode,omitempty"`
+	ApplicationName       string `json:"applicationName,omitempty"`
+	ConnectTimeoutSeconds int    `json:"connectTimeoutSeconds,omitempty"`
+}
+
+type ClickHouseOptions struct {
+	HTTPScheme            string `json:"httpScheme,omitempty"`
+	Compress              bool   `json:"compress,omitempty"`
+	MaxExecutionTimeSec   int    `json:"maxExecutionTimeSec,omitempty"`
+	ConnectTimeoutSeconds int    `json:"connectTimeoutSeconds,omitempty"`
+}
+
+type DMOptions struct {
+	Schema                string `json:"schema,omitempty"`
+	CompatibleMode        string `json:"compatibleMode,omitempty"`
+	ConnectTimeoutSeconds int    `json:"connectTimeoutSeconds,omitempty"`
+}
+
+type ElasticsearchOptions struct {
+	Scheme                string `json:"scheme,omitempty"`
+	APIKeyMode            bool   `json:"apiKeyMode,omitempty"`
+	IndexPattern          string `json:"indexPattern,omitempty"`
+	RequestTimeoutSec     int    `json:"requestTimeoutSec,omitempty"`
+	ConnectTimeoutSeconds int    `json:"connectTimeoutSeconds,omitempty"`
+}
+
+// DriverDescriptor mirrors DbDriverDescriptor in packages/protocol/index.ts.
+type DriverDescriptor struct {
+	Engine       string       `json:"engine"`
+	Label        string       `json:"label"`
+	Category     string       `json:"category"`
+	DefaultPort  int          `json:"defaultPort"`
+	SupportLevel string       `json:"supportLevel"`
+	WireFamily   string       `json:"wireFamily"`
+	Notes        string       `json:"notes,omitempty"`
+	Capabilities Capabilities `json:"capabilities"`
 }
 
 // ResolvedConfig carries resolved non-persisted runtime parameters into a driver.

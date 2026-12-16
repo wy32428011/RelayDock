@@ -120,11 +120,20 @@ function ExplainPlanTreeNode({ node, depth = 0, maxCost }: { node: DbExplainNode
 
 function dialectForEngine(engine: DbEngine) {
   switch (engine) {
-    case 'mysql': return MySQL;
-    case 'mariadb': return MariaSQL;
-    case 'postgresql': return PostgreSQL;
-    case 'sqlite': return SQLite;
-    default: return StandardSQL;
+    case 'mysql':
+    case 'tidb':
+    case 'oceanbase_mysql':
+      return MySQL;
+    case 'mariadb':
+      return MariaSQL;
+    case 'postgresql':
+    case 'kingbase':
+    case 'opengauss':
+      return PostgreSQL;
+    case 'sqlite':
+      return SQLite;
+    default:
+      return StandardSQL;
   }
 }
 
@@ -132,10 +141,16 @@ function formatSqlLocally(sqlText: string, engine: DbEngine): string {
   const languageMap: Partial<Record<DbEngine, SqlLanguage>> = {
     mysql: 'mysql',
     mariadb: 'mariadb',
+    tidb: 'mysql',
+    oceanbase_mysql: 'mysql',
     postgresql: 'postgresql',
+    kingbase: 'postgresql',
+    opengauss: 'postgresql',
     sqlite: 'sqlite',
     mssql: 'transactsql',
     oracle: 'plsql',
+    oceanbase_oracle: 'plsql',
+    dm: 'plsql',
   };
   return formatSqlLib(sqlText, {
     language: languageMap[engine] ?? 'sql',

@@ -142,7 +142,7 @@ export function generateBuilderSql(params: {
   }
 
   if (hasLimit && engine !== 'mssql') {
-    if (engine === 'oracle') {
+    if (engine === 'oracle' || engine === 'oceanbase_oracle') {
       lines.push(`FETCH FIRST ${limitNum} ROWS ONLY`);
     } else {
       lines.push(`LIMIT ${limitNum}`);
