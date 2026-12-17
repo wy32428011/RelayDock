@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
 import {
   Archive, CircleAlert, CircleCheck, Clock3, CodeXml, Database, Download, Files, LayoutPanelTop, ListTodo, MoonStar,
   Package, RefreshCw, Server, Settings2, Sun, Terminal, Workflow,
@@ -29,6 +30,7 @@ import { WorkspacePane } from './widgets';
 import { SecurityLockOverlay } from './widgets/database/security-lock-modal';
 import type { DbWorkspaceRequest, DbWorkspaceRequestPayload, DbWorkspaceSummary } from './widgets/database/types';
 import type { TerminalOpenRequest, TerminalWorkspaceSummary } from './widgets/terminal';
+import { JewelBadge, NAV_JEWEL_STYLES, NavJewelIcon } from './icons';
 
 const TerminalPane = lazy(() => import('./widgets/terminal').then((module) => ({ default: module.TerminalPane })));
 const DatabaseWorkspace = lazy(() => import('./widgets/database').then((module) => ({ default: module.DatabaseWorkspace })));
@@ -105,11 +107,20 @@ function useCoreHealth(api: Bridge | undefined, revision: number) {
 
 function Brand() {
   return <div className="rd-brand">
-    <svg className="rd-brand-mark" width="33" height="33" viewBox="0 0 36 36" fill="none" aria-hidden="true">
-      <rect x=".75" y=".75" width="34.5" height="34.5" rx="9.25" />
-      <path d="M9 12h10l4 6h4M9 24h10l4-6" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx="9" cy="12" r="2.45" /><circle cx="9" cy="24" r="2.45" /><circle cx="27" cy="18" r="2.45" />
-    </svg>
+    <JewelBadge
+      bg="linear-gradient(135deg, #0284c7 0%, #4f46e5 55%, #9333ea 100%)"
+      glow="rgba(99, 102, 241, 0.65)"
+      size={34}
+      radius={10}
+      className="rd-brand-mark"
+    >
+      <svg width="22" height="22" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <path d="M8 12h9.5l4.2 6H28M8 24h9.5l4.2-6" stroke="#ffffff" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+        <circle cx="8" cy="12" r="3" fill="#38bdf8" stroke="#ffffff" strokeWidth="1.6" />
+        <circle cx="8" cy="24" r="3" fill="#f472b6" stroke="#ffffff" strokeWidth="1.6" />
+        <circle cx="28" cy="18" r="3.2" fill="#34d399" stroke="#ffffff" strokeWidth="1.6" />
+      </svg>
+    </JewelBadge>
     <span className="rd-wordmark">Relay<span>Dock</span></span><span className="rd-brand-divider" /><span className="rd-brand-label">远程安装工作台</span>
   </div>;
 }
@@ -548,8 +559,8 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
   const hostRail = <HostRail hosts={hosts} selectedId={host?.id} ready={ready} loading={ready && loading}
     error={hostError} onAdd={startAdd} onSelect={selectHost} onOpenTerminal={(id) => openTerminalForHost(id, true)}
     hostDbCounts={hostDbCounts} onOpenHostDb={openDbForHost} tools={
-      <nav className="tool-nav" aria-label="全局工具">{toolPages.map(({ id, label, icon: Icon }) =>
-        <button key={id} aria-current={page === id ? 'page' : undefined} onClick={() => navigate(id)}><Icon size={17} aria-hidden="true" />{label}</button>)}</nav>
+      <nav className="tool-nav" aria-label="全局工具">{toolPages.map(({ id, label }) =>
+        <button key={id} aria-current={page === id ? 'page' : undefined} onClick={() => navigate(id)}><NavJewelIcon id={id} size={24} />{label}</button>)}</nav>
     } />;
   const taskRail = <TaskRail tasks={feed.tasks} dbJobs={dbJobFeed.jobs} hosts={hosts} catalog={catalog} ready={ready} loading={feed.loading}
     error={feed.error} onTask={showTask} onDbJob={showDbJob} onHistory={() => navigate('history')} />;
@@ -588,10 +599,10 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
       </div>
       <nav className="topbar-mode" aria-label="功能模式">
         <button type="button" aria-current={!terminalMode && !dbMode ? 'page' : undefined} title="主机工作台 (Ctrl+1)" onClick={() => navigate(lastWorkPage)}>
-          <LayoutPanelTop size={16} aria-hidden="true" /><span>主机工作台</span>
+          <NavJewelIcon id="overview" size={22} /><span>主机工作台</span>
         </button>
         <button type="button" aria-current={terminalMode ? 'page' : undefined} title={terminalStatusTitle} onClick={() => navigate('terminal')}>
-          <Terminal size={16} aria-hidden="true" /><span>终端</span>
+          <NavJewelIcon id="terminal" size={22} /><span>终端</span>
           {terminalSummary.total > 0 && (
             <span className={`rail-count topbar-terminal-count${terminalSummary.connected > 0 ? ' is-connected' : terminalSummary.connecting > 0 ? ' is-connecting' : ''}`}>
               {(terminalSummary.connected > 0 || terminalSummary.connecting > 0) && <span className="topbar-terminal-dot" aria-hidden="true" />}
@@ -600,7 +611,7 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
           )}
         </button>
         <button type="button" aria-current={dbMode ? 'page' : undefined} title={dbStatusTitle} onClick={() => navigate('database')}>
-          <Database size={16} aria-hidden="true" /><span>数据库</span>
+          <NavJewelIcon id="database" size={22} /><span>数据库</span>
           {(dbSummary.connected > 0 || dbSummary.uncommitted > 0) && (
             <span className={`rail-count topbar-db-count${dbSummary.uncommitted > 0 ? ' is-uncommitted' : ' is-connected'}`}>
               <span className="topbar-terminal-dot" aria-hidden="true" />
@@ -629,8 +640,8 @@ export function App({ api = readBridge() }: { api?: Bridge }) {
     <div className="rd-frame" data-host-drawer={hideHostRail} data-task-drawer={hideTaskRail}>
       {!hideHostRail && hostRail}
       <div className="workspace-frame" data-terminal={terminalMode} data-database={dbMode}>
-        {!terminalMode && !dbMode && <nav className="work-nav" aria-label="主机工作区功能">{workPages.map(({ id, label, icon: Icon }) =>
-          <button key={id} aria-current={page === id ? 'page' : undefined} onClick={() => navigate(id)}><Icon size={17} aria-hidden="true" /><span>{label}</span></button>)}</nav>}
+        {!terminalMode && !dbMode && <nav className="work-nav" aria-label="主机工作区功能">{workPages.map(({ id, label }) =>
+          <button key={id} aria-current={page === id ? 'page' : undefined} style={{ '--tab-accent': NAV_JEWEL_STYLES[id]?.bg } as CSSProperties} onClick={() => navigate(id)}><NavJewelIcon id={id} size={22} /><span>{label}</span></button>)}</nav>}
         <main id="workspace-main" className="workspace-main" data-terminal={terminalMode} data-database={dbMode} tabIndex={-1}>
           {feedback && <div className="feedback-strip"><div role="status"><CircleCheck size={17} aria-hidden="true" />{feedback}</div><button className="rd-button text-button" onClick={() => setFeedback('')}>关闭提示</button></div>}
           {(terminalMode || dbMode) && <h1 className="sr-only">{pageLabel}</h1>}

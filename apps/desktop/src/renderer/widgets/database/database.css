@@ -1182,18 +1182,26 @@
 }
 .db-mini-table thead th { background: var(--chrome); color: var(--muted); font-weight: 600; }
 
-/* Context Menu & Submenu */
+/* Context Menu & Submenu (scrollable when exceeding viewport height) */
 .db-context-menu {
   position: fixed;
   z-index: 60;
-  min-width: 195px;
+  min-width: 204px;
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   display: grid;
+  align-content: start;
   gap: 2px;
   padding: 5px;
   border: 1px solid var(--line-control);
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--surface);
-  box-shadow: 0 12px 34px rgb(0 0 0 / 40%);
+  box-shadow: 0 14px 36px rgb(0 0 0 / 44%);
+  animation: rd-pop-in 140ms cubic-bezier(.22, 1, .36, 1) both;
 }
 .db-context-menu button {
   display: flex;
@@ -1202,11 +1210,12 @@
   width: 100%;
   padding: 6px 8px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--text);
   font-size: 0.78rem;
   text-align: start;
+  transition: background 120ms ease, color 120ms ease;
 }
 .db-context-menu button:hover { background: var(--accent-soft); color: var(--accent); }
 .db-context-menu button:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -1214,20 +1223,24 @@
 .db-context-menu button.is-danger { color: var(--danger); }
 .db-context-menu button.is-danger:hover { background: color-mix(in srgb, var(--danger) 15%, var(--surface)); }
 .db-context-menu hr { border: 0; border-top: 1px solid var(--divider); margin: 3px 0; }
-.db-submenu-anchor { position: relative; }
+.db-submenu-anchor { position: relative; display: grid; gap: 2px; }
 .db-menu-right { margin-inline-start: auto; }
 .db-context-submenu {
-  position: absolute;
-  top: -4px;
-  inset-inline-start: calc(100% + 2px);
-  min-width: 175px;
+  position: static;
+  margin: 2px 0 3px 10px;
+  min-width: 0;
+  max-height: 260px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   display: grid;
+  align-content: start;
   gap: 2px;
-  padding: 5px;
-  border: 1px solid var(--line-control);
-  border-radius: 8px;
-  background: var(--surface);
-  box-shadow: 0 12px 30px rgb(0 0 0 / 38%);
+  padding: 4px 4px 4px 6px;
+  border: 1px solid var(--divider);
+  border-inline-start: 2px solid var(--accent-line);
+  border-radius: 7px;
+  background: var(--surface-raised);
 }
 .db-color-swatch-dot {
   width: 11px;
@@ -5469,6 +5482,88 @@ thead th.db-grid-pinned-col {
     flex-direction: column;
     align-items: flex-start;
   }
+}
+
+/* ============================================================
+   Chromatic Dockyard ("彩釉控制台") Database Workbench Polish
+   ============================================================ */
+.db-obj-kind-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+
+.db-status-dot.is-online {
+  position: relative;
+  background: var(--good);
+  box-shadow: 0 0 8px rgb(52 211 153 / 65%);
+}
+.db-status-dot.is-online::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  background: var(--good);
+  animation: rd-pulse-ring 2s cubic-bezier(.22, 1, .36, 1) infinite;
+}
+
+.db-tb-btn {
+  border-radius: 8px;
+  transition: transform 160ms cubic-bezier(.34, 1.56, .64, 1), background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.db-tb-btn:not(:disabled):hover { transform: translateY(-1px); }
+.db-tb-btn.is-primary {
+  background: linear-gradient(135deg, #0ea5e9 0%, #6366f1 100%);
+  border-color: transparent;
+  color: #fff;
+  box-shadow: 0 5px 14px -5px rgb(99 102 241 / 62%), inset 0 1px 0 rgb(255 255 255 / 22%);
+}
+.db-tb-btn.is-primary:not(:disabled):hover {
+  background: linear-gradient(135deg, #0ea5e9 0%, #6366f1 100%);
+  filter: brightness(1.07);
+}
+.db-tb-btn.is-good {
+  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  border-color: transparent;
+  color: #fff;
+  box-shadow: 0 5px 14px -5px rgb(16 185 129 / 60%), inset 0 1px 0 rgb(255 255 255 / 22%);
+}
+.db-tb-btn.is-good:not(:disabled):hover {
+  filter: brightness(1.07);
+  color: #fff;
+}
+
+/* Semantic colors on top toolbar icons */
+.db-toolbar .db-toolbar-group:first-child .db-tb-btn:nth-of-type(1) svg { color: #38bdf8; }
+.db-toolbar .db-toolbar-group:first-child .db-tb-btn:nth-of-type(2) svg { color: #34d399; }
+.db-toolbar .db-toolbar-group:first-child .db-tb-btn:nth-of-type(3) svg { color: #818cf8; }
+.db-toolbar .db-toolbar-group:first-child .db-tb-btn:nth-of-type(4) svg { color: #f59e0b; }
+.db-toolbar .db-toolbar-group:first-child .db-tb-btn:nth-of-type(5) svg { color: #ec4899; }
+.db-toolbar .db-toolbar-group:first-child .db-tb-btn:nth-of-type(6) svg { color: #22d3ee; }
+.db-toolbar .db-toolbar-group:first-child .db-tb-btn:nth-of-type(7) svg { color: #a855f7; }
+.db-toolbar .db-tb-btn.is-primary svg,
+.db-toolbar .db-tb-btn.is-good svg { color: #fff; }
+
+.db-tab.is-active {
+  position: relative;
+  border-top-color: transparent;
+}
+.db-tab.is-active::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  inset-inline: 0;
+  height: 2.5px;
+  background: linear-gradient(90deg, #38bdf8, #818cf8, #ec4899);
+}
+
+.db-tree-row.is-selected {
+  background: linear-gradient(135deg, rgb(14 165 233 / 15%), rgb(99 102 241 / 11%));
+  border-color: rgb(56 189 248 / 38%);
 }
 
 @media (forced-colors: active) {

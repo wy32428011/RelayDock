@@ -4,6 +4,24 @@
 
 ---
 
+## v0.1.23（2026-12-17）
+
+### 变更内容：「彩釉控制台」UI 视觉与动效全面升级及右键菜单超长滚动支持
+
+1. **新增统一的多色立体图标库，告别单调黑白线框**
+   - 新增 `apps/desktop/src/renderer/icons.tsx`，提供 `JewelBadge`、`NavJewelIcon`、`OsJewelIcon`、`AppJewelIcon`、`DbEngineJewelIcon` 与 `DbObjectKindBadge`。
+   - 为顶栏品牌徽标、功能模式（主机工作台 / 终端 / 数据库）、工作区子导航（工作区 / 远端文件 / 脚本库 / 自定义部署）、全局工具（镜像打包 / 离线资源 / 任务历史 / 设置）、主机库操作系统标识（Windows / Ubuntu / Debian / CentOS 等）以及应用目录全部中间件组件（MySQL / MariaDB / PostgreSQL / Redis / MongoDB / Elasticsearch / Nginx / Docker / RabbitMQ / Mosquitto / Consul / Traefik / JDK）赋予专属多色渐变徽章与光晕。
+2. **升级全局暗/亮双色主题色盘与克制交互动效**
+   - 在 `apps/desktop/src/renderer/base.css` 升级深海曜夜与陶瓷清白双色语义令牌，新增图标悬停弹性微浮与釉面扫光（`rd-sheen`）、主机路由单 SSH 隧道流光粒子动效（信任态青紫翠流光 / 待核对态琥珀警示流光）、连接状态呼吸脉冲光环（`rd-pulse-ring`）、活跃任务流光进度条（`rd-shimmer-bar`）及渐变主按钮动效，并完整兼容 `prefers-reduced-motion` 无障碍降级。
+   - 在 `App.tsx`、`hosts.tsx`、`overview.tsx` 与 `tasks.tsx` 全面接入新图标与动效组件。
+3. **升级数据库工作台彩色视觉与全应用超长右键菜单滚动支持**
+   - 在 `apps/desktop/src/renderer/widgets/database/`（`explorer.tsx`、`index.tsx`、`database.css`）接入多引擎立体图标、彩色对象类型徽章（表 / 视图 / 函数 / 过程 / 集合 / 事件）、顶部工具栏语义配色、活跃标签渐变顶条与在线脉冲指示灯。
+   - 在 `database.css`、`widgets.css`、`explorer.tsx`、`data-grid.tsx` 与 `database/index.tsx` 为数据库对象树、数据网格、标签页以及终端与远端文件管理器的所有右键菜单增加视口高度自适应限制（`max-height: calc(100dvh - 16px)` 与动态 `maxHeight` 钳制）及纵向滚动条（`overflow-y: auto`、`overscroll-behavior: contain`），并将嵌套子菜单调整为防裁切可滚动结构，避免菜单项过多时超出屏幕无法点击。
+4. **同步升级版本号为 `0.1.23`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 中的版本号为 `0.1.23`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.22（2026-12-17）
 
 ### 变更内容：数据库右键菜单增强与 Navicat `.nb3` 备份还原、终端右侧文件夹递归下载及 Windows 测试修复

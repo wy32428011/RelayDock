@@ -2947,7 +2947,11 @@ export function DbDataGrid({
             className="db-context-menu"
             role="menu"
             aria-label="数据网格操作菜单"
-            style={{ left: contextMenu.x, top: contextMenu.y }}
+            style={{
+              left: contextMenu.x,
+              top: contextMenu.y,
+              maxHeight: Math.max(140, window.innerHeight - contextMenu.y - 8),
+            }}
             onClick={(e) => e.stopPropagation()}
           >
             <button type="button" role="menuitem" onClick={() => {

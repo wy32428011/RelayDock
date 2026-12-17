@@ -3,6 +3,7 @@ import { Activity, ArrowUpRight, Clock3, Database, ListTodo, ScrollText, Square 
 import type { AppEntry, Bridge, CoreEvent, DbJobLogEntry, DbJobProgressEventData, DbJobSummary, Host, Task, TaskLog } from '@relaydock/protocol';
 import { dbJobKindLabels, faultText, isActive, kindLabel, percent, statusLabel, taskLabels, taskStageLabel, timeLabel } from './core';
 import { Badge, EmptyState, Modal, Notice, Spinner } from './ui';
+import { AppJewelIcon, NavJewelIcon } from './icons';
 
 const RECENT_LIMIT = 200;
 const VIEW_LOG_LIMIT = 600;
@@ -270,7 +271,7 @@ export function TaskRail({ tasks, dbJobs = [], hosts, catalog, ready, loading, e
 
   return <aside className="task-rail" aria-label="任务与事件">
     <p className="sr-only" role="status">{latest && `${target(latest)}：${title(latest)}，${taskLabels[latest.state].label}。${timeLabel(latest.updatedAt)}`}</p>
-    <div className="task-rail-head"><div className="rail-title"><ListTodo size={18} aria-hidden="true" /><h2>任务队列</h2><span className="rail-count" aria-label={`${totalActive} 项活动任务`}>{totalActive}</span></div></div>
+    <div className="task-rail-head"><div className="rail-title"><NavJewelIcon id="tasks" size={24} /><h2>任务队列</h2><span className="rail-count" aria-label={`${totalActive} 项活动任务`}>{totalActive}</span></div></div>
     <div className="task-rail-content" aria-busy={loading}>
       {error && <Notice tone="error">无法同步任务：{error}</Notice>}
       {!ready && tasks.length > 0 && <Notice tone="warn">核心不可用。下方为上次同步的状态。</Notice>}
@@ -283,7 +284,13 @@ export function TaskRail({ tasks, dbJobs = [], hosts, catalog, ready, loading, e
           const state = taskLabels[task.state];
           return <li key={task.id}>
             <button className="active-task" onClick={() => onTask(task.id)}>
-              <div className="task-item-title"><strong>{title(task)}</strong><ArrowUpRight size={15} aria-hidden="true" /></div>
+              <div className="task-item-title">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                  <AppJewelIcon appId={task.appId} size={22} />
+                  <strong>{title(task)}</strong>
+                </span>
+                <ArrowUpRight size={15} aria-hidden="true" />
+              </div>
               <div className="task-item-meta"><small>{target(task)}</small><Badge tone={state.tone}>{state.label}</Badge></div>
               {task.stage !== task.state && <small className="task-stage">{taskStageLabel(task.stage)}</small>}
               <Progress value={task.percent} label={`${kindLabel[task.kind]}任务进度`} />

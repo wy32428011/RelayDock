@@ -29,6 +29,7 @@ import type {
 import { dbMaintainActions } from '@relaydock/protocol';
 import { bytesLabel, timeLabel } from '../../core';
 import { Badge, Spinner } from '../../ui';
+import { DbEngineJewelIcon } from '../../icons';
 import type {
   DbDesignerObjectKind,
   DbEsSubTab,
@@ -236,8 +237,9 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
     if (!menu || !menuRef.current) return;
     const rect = menuRef.current.getBoundingClientRect();
     if (!rect.width && !rect.height) return;
+    const clampedHeight = Math.min(rect.height, Math.max(120, window.innerHeight - 16));
     const clampedX = Math.max(8, Math.min(menu.x, window.innerWidth - rect.width - 8));
-    const clampedY = Math.max(8, Math.min(menu.y, window.innerHeight - rect.height - 8));
+    const clampedY = Math.max(8, Math.min(menu.y, window.innerHeight - clampedHeight - 8));
     setMenuPos((prev) => (prev && prev.x === clampedX && prev.y === clampedY ? prev : { x: clampedX, y: clampedY }));
   }, [menu]);
 
@@ -652,7 +654,7 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
             {expanded ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
           </span>
           <span className={`db-status-dot${isOnline ? ' is-online' : ''}`} title={isOnline ? '已连接' : '未连接'} />
-          <Database size={14} aria-hidden="true" style={conn.color ? { color: conn.color } : undefined} />
+          <DbEngineJewelIcon engine={conn.engine} size={20} />
           <span className="db-tree-label" title={`${conn.name} (${engineMeta.label})`}>{conn.name}</span>
           <span className="db-conn-icons">
             {isRemoteSqlite && <CloudDownload size={11} aria-hidden="true" className="db-icon-accent" />}
@@ -1256,7 +1258,11 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
           className="db-context-menu"
           role="menu"
           aria-label="对象树上下文菜单"
-          style={{ left: menuPos?.x ?? menu.x, top: menuPos?.y ?? menu.y }}
+          style={{
+            left: menuPos?.x ?? menu.x,
+            top: menuPos?.y ?? menu.y,
+            maxHeight: Math.max(140, window.innerHeight - (menuPos?.y ?? menu.y) - 8),
+          }}
           onClick={(e) => e.stopPropagation()}
         >
           {menu.target.type === 'group' && (() => {

@@ -1127,6 +1127,10 @@
   position: fixed;
   z-index: 1200;
   width: 232px;
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   padding: 6px;
   border: 1px solid var(--rd-w-line);
   border-radius: 10px;

@@ -39,6 +39,7 @@ import type {
 import { bytesLabel, dbJobKindLabels, extractFaultCode, faultText, isActive, percent, requestKey, taskLabels, timeLabel } from '../../core';
 import { writeClipboardText } from '../../lib/clipboard';
 import { Badge, EmptyState, Modal, Notice, Spinner } from '../../ui';
+import { DbObjectKindBadge } from '../../icons';
 import { ConnectionModal } from './connection-modal';
 import { DbDataGrid } from './data-grid';
 import { DbObjectDesigner, DependenciesModal } from './designer';
@@ -134,12 +135,7 @@ function isDesignableKind(kind: DbObjectKind): kind is DbDesignerObjectKind {
 }
 
 function renderObjectKindIcon(kind: DbObjectKind, size = 14) {
-  if (kind === 'table') return <Table2 size={size} aria-hidden="true" />;
-  if (kind === 'view') return <Eye size={size} aria-hidden="true" />;
-  if (kind === 'materialized_view' || kind === 'collection') return <Layers size={size} aria-hidden="true" />;
-  if (kind === 'function' || kind === 'procedure') return <Code2 size={size} aria-hidden="true" />;
-  if (kind === 'event') return <Sparkles size={size} aria-hidden="true" />;
-  return <Database size={size} aria-hidden="true" />;
+  return <DbObjectKindBadge kind={kind} size={size} />;
 }
 
 export function buildDetachedTabPayload(tab: DbTab): DetachedTabPayload {
@@ -4696,7 +4692,11 @@ export function DatabaseWorkspace({
             className="db-context-menu"
             role="menu"
             aria-label="标签页操作菜单"
-            style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
+            style={{
+              left: tabContextMenu.x,
+              top: tabContextMenu.y,
+              maxHeight: Math.max(140, window.innerHeight - tabContextMenu.y - 8),
+            }}
             onClick={(e) => e.stopPropagation()}
           >
             <button type="button" role="menuitem" onClick={() => { store.togglePinTab(target.id); setTabContextMenu(undefined); }}>

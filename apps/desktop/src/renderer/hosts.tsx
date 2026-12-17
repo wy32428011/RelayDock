@@ -4,6 +4,7 @@ import { ArrowLeft, ChevronDown, ChevronRight, Database, FileKey, Fingerprint, F
 import type { Bridge, DbConnection, Host, HostDraft, Probe } from '@relaydock/protocol';
 import { endpoint, extractFaultCode, faultText, hostEligibility, osLabel } from './core';
 import { Badge, EmptyState, Modal, Notice, Spinner } from './ui';
+import { NavJewelIcon, OsJewelIcon } from './icons';
 
 export function HostRail({ hosts, selectedId, ready, loading, error, onAdd, onSelect, onOpenTerminal, hostDbCounts, onOpenHostDb, tools }: {
   hosts: Host[]; selectedId?: string; ready: boolean; loading: boolean; error: string;
@@ -36,7 +37,7 @@ export function HostRail({ hosts, selectedId, ready, loading, error, onAdd, onSe
 
   return <aside className="host-rail" aria-label="主机与工具">
     <div className="host-rail-header">
-      <div className="rail-title"><Server size={17} aria-hidden="true" /><h2>主机库</h2><span className="rail-count" aria-label={`${hosts.length} 台主机`}>{hosts.length}</span></div>
+      <div className="rail-title"><NavJewelIcon id="hosts" size={24} /><h2>主机库</h2><span className="rail-count" aria-label={`${hosts.length} 台主机`}>{hosts.length}</span></div>
       <button className="rd-icon add-rail" aria-label="添加主机" title={ready ? '添加主机' : '桌面核心未就绪'} disabled={!ready} onClick={onAdd}><Plus size={19} aria-hidden="true" /></button>
     </div>
     <label className="rd-search host-search"><Search size={16} aria-hidden="true" /><input aria-label="搜索主机" placeholder="名称、地址或分组" value={query} onChange={(e) => setQuery(e.currentTarget.value)} /></label>
@@ -58,7 +59,7 @@ export function HostRail({ hosts, selectedId, ready, loading, error, onAdd, onSe
             const dbCount = hostDbCounts?.get(host.id) ?? 0;
             return <li key={host.id} className="host-list-item">
               <button className="host-row" aria-current={selectedId === host.id ? 'true' : undefined} title={`${host.name} (${endpoint(host)})`} onClick={() => onSelect(host.id)}>
-                <Server size={16} aria-hidden="true" /><span className="host-row-label"><strong>{host.name}</strong><small>{endpoint(host)}</small></span>
+                <OsJewelIcon os={host.os} size={28} /><span className="host-row-label"><strong>{host.name}</strong><small>{endpoint(host)}</small></span>
                 {restriction && <span className="host-attention" title={restriction}><span className="sr-only">{restriction}</span></span>}
               </button>
               {dbCount > 0 && onOpenHostDb && <button type="button" className="host-row-db" disabled={!ready}

@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDownToLine, Box, ChevronDown, ChevronRight, Container, Database, Fingerprint, LaptopMinimal, LockKeyhole,
-  Network, PackageSearch, Pencil, Plus, Radar, Radio, Search, Server, Terminal, Trash2,
+  ArrowDownToLine, ChevronDown, ChevronRight, Database, Fingerprint, LockKeyhole,
+  PackageSearch, Pencil, Plus, Radar, Radio, Search, Terminal, Trash2,
 } from 'lucide-react';
 import type { AppEntry, Host, Kind, Task } from '@relaydock/protocol';
 import type { CoreStatus } from './core';
 import { endpoint, hostEligibility, isActive, isDbManagedApp, kindLabel, osLabel, statusLabel, taskLabels, timeLabel } from './core';
 import { Badge, EmptyState, Notice, Spinner } from './ui';
+import { AppJewelIcon, NavJewelIcon, OsJewelIcon } from './icons';
 
 export function HostRoute({ host, status, ready, loading, preview, onAdd, onEdit, onRemove, onOpenTerminal, onDiscoverDb }: {
   host?: Host; status?: CoreStatus; ready: boolean; loading: boolean; preview: boolean;
@@ -16,17 +17,17 @@ export function HostRoute({ host, status, ready, loading, preview, onAdd, onEdit
   const trust = host?.fingerprint ? '指纹已保存' : host ? '需核对指纹' : '未指定目标';
   return <section className="host-route" aria-labelledby="host-route-title">
     <div className="route-head">
-      <div><span className="route-heading-icon"><Network size={19} aria-hidden="true" /></span><h2 id="host-route-title">主机路由单</h2></div>
+      <div><NavJewelIcon id="route" size={30} /><h2 id="host-route-title">主机路由单</h2></div>
       {host ? <Badge tone={host.fingerprint ? 'good' : 'warn'}>{trust}</Badge> : <span className="route-protocol">SSH / SFTP</span>}
     </div>
     <div className={`route-track${host?.fingerprint ? ' route-trusted' : ''}`}>
       <div className="route-node workstation-node">
-        <span className="route-node-icon"><LaptopMinimal size={23} aria-hidden="true" /></span>
+        <OsJewelIcon os={status?.platform || 'windows'} size={38} />
         <div><span className="route-node-role">工作站</span><strong>{local}</strong><small>{status?.arch ? <code>{status.arch}</code> : 'RelayDock 客户端'}</small></div>
       </div>
       <div className="route-wire"><span className="route-wire-label"><LockKeyhole size={13} aria-hidden="true" />SSH</span></div>
       <div className="route-node remote-node">
-        <span className="route-node-icon"><Server size={23} aria-hidden="true" /></span>
+        {host ? <OsJewelIcon os={host.os} size={38} /> : <NavJewelIcon id="hosts" size={38} />}
         <div><span className="route-node-role">远端主机</span><strong>{host?.name ?? '尚未选择'}</strong><small>{host ? <code>{endpoint(host)}</code> : '连接目标待添加'}</small></div>
       </div>
     </div>
@@ -82,7 +83,7 @@ function CatalogRow({ app, jdk, task, selected, enabled, onToggle, onOperate, on
       {jdk ? <span className="jdk-indent" aria-hidden="true" /> : <label className="catalog-check">
         <input type="checkbox" aria-label={`批量选择 ${app.label}`} checked={selected} disabled={!enabled} onChange={onToggle} />
       </label>}
-      <span className="catalog-symbol"><Box size={18} aria-hidden="true" /></span>
+      <span className="catalog-symbol"><AppJewelIcon appId={app.id} size={36} /></span>
       <div><strong>{app.label}</strong><small>{app.description || categoryName(app.category)}</small></div>
     </div>
     <div className="catalog-state">
@@ -189,7 +190,7 @@ export function Catalog({ catalog, host, tasks, ready, loading, error, onOperate
       {jdk.length > 0 && <li className="jdk-family">
         <button className="jdk-toggle" aria-expanded={expanded} disabled={Boolean(needle)} onClick={() => setJdkOpen(!jdkOpen)}>
           {expanded ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronRight size={16} aria-hidden="true" />}
-          <span className="catalog-symbol"><Container size={18} aria-hidden="true" /></span><span><strong>JDK</strong><small>{jdk.length} 个版本入口，仅单机操作</small></span>
+          <span className="catalog-symbol"><AppJewelIcon appId="jdk" size={36} /></span><span><strong>JDK</strong><small>{jdk.length} 个版本入口，仅单机操作</small></span>
         </button>
         {expanded && <ul>{jdk.map((app) => <CatalogRow key={app.id} app={app} task={observations.get(app.id)} jdk selected={false} enabled={enabled} onToggle={() => {}} onOperate={(kind) => operate(kind, [app], false)} />)}</ul>}
       </li>}
