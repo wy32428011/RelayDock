@@ -557,8 +557,9 @@ func TestSFTPFolderDownloadLocalWindowsNamesCaseCollisionAndLimits(t *testing.T)
 		if validLocalLeaf(winInvalid, true) {
 			t.Fatalf("expected Windows invalid leaf %q to be rejected", winInvalid)
 		}
-		if !validLocalLeaf(winInvalid, false) {
-			t.Fatalf("expected %q to be valid on POSIX local FS", winInvalid)
+		expectPosix := !(filepath.Separator != '/' && strings.ContainsRune(winInvalid, filepath.Separator))
+		if validLocalLeaf(winInvalid, false) != expectPosix {
+			t.Fatalf("expected validLocalLeaf(%q, false) == %v", winInvalid, expectPosix)
 		}
 	}
 	if localPathKey("App/Sub/File.txt", true) != "app/sub/file.txt" || localPathKey("App/Sub/File.txt", false) != "App/Sub/File.txt" {
