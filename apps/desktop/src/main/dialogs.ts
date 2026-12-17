@@ -12,6 +12,7 @@ export const openDialogOptions: Record<DialogReadPurpose | DialogDirectoryPurpos
   key: { title: '选择 SSH 私钥', buttonLabel: '选择私钥', properties: ['openFile', 'showHiddenFiles'] },
   upload: { title: '选择上传文件', buttonLabel: '选择文件', properties: ['openFile'] },
   uploadDirectory: { title: '选择上传文件夹', buttonLabel: '选择文件夹', properties: ['openDirectory'] },
+  downloadDirectory: { title: '选择下载保存目录', buttonLabel: '选择目录', properties: ['openDirectory', 'createDirectory'] },
   resource: { title: '选择离线资源目录', buttonLabel: '选择目录', properties: ['openDirectory'] },
   resourceArchive: {
     title: '选择离线资源压缩包（.zip / .tar.gz）',

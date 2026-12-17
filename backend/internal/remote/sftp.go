@@ -235,10 +235,14 @@ func (f *remoteFS) resolve(p string) (string, error) {
 }
 
 func (f *remoteFS) validLeaf(name string) bool {
+	return validPathLeaf(name, f.windows)
+}
+
+func validPathLeaf(name string, windows bool) bool {
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || !smallText(name, 1024) {
 		return false
 	}
-	if !f.windows {
+	if !windows {
 		return true
 	}
 	if strings.ContainsAny(name, `\:*?"<>|`) || strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {

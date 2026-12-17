@@ -179,3 +179,11 @@
 {"v":1,"type":"request","id":"sec-lock-unlock-1","method":"security.lock.unlock","params":{"password":"SyntheticFixturePass#1"}}
 {"v":1,"type":"response","id":"sec-lock-unlock-1","ok":true,"result":{"unlocked":true}}
 {"v":1,"type":"event","topic":"window.detachedInit","data":{"windowId":2,"title":"订单统计查询","tabKind":"query","connectionId":"db-conn-1","database":"app_prod","sql":"SELECT id, status FROM orders LIMIT 50"}}
+{"v":1,"type":"request","id":"files-download-file-1","method":"files.download","params":{"hostId":"host-alpha","path":"/opt/app/config.yml","token":"lllllllllllllllllllllllllllllllllllllllllll"}}
+{"v":1,"type":"response","id":"files-download-file-1","ok":true,"result":{"ok":true,"files":1,"dirs":0,"bytes":512}}
+{"v":1,"type":"request","id":"files-download-dir-1","method":"files.download","params":{"hostId":"host-alpha","path":"/opt/app","token":"mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm","overwrite":true}}
+{"v":1,"type":"response","id":"files-download-dir-1","ok":true,"result":{"ok":true,"files":4,"dirs":2,"bytes":8192}}
+{"v":1,"type":"response","id":"files-download-exists","ok":false,"error":{"code":"FILE_EXISTS","message":"目标条目已存在，未覆盖；请改名或明确允许覆盖","retryable":false}}
+{"v":1,"type":"response","id":"files-download-link","ok":false,"error":{"code":"FILE_LINK","message":"目录中包含符号链接，已停止操作以防止越界读取","retryable":false}}
+{"v":1,"type":"response","id":"files-download-limit","ok":false,"error":{"code":"DOWNLOAD_LIMIT","message":"目录条目过多或层级过深，请分批下载","retryable":false}}
+{"v":1,"type":"response","id":"files-download-partial","ok":false,"error":{"code":"DOWNLOAD_PARTIAL","message":"仅完成部分下载，请核对本机目标目录后再操作；不会自动回滚或重试","retryable":false}}

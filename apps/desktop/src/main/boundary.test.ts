@@ -1,6 +1,6 @@
 // @vitest-environment node
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -904,11 +904,11 @@ test('protocol decodeFrame blocks Go core from spoofing mainProcessEventTopics a
   }
 });
 
-test('all 35 dialog.pick purposes separate read, write, and directory semantics with Chinese presets', () => fixture(async root => {
-  assert.equal(dialogPurposes.length, 35);
+test('all 36 dialog.pick purposes separate read, write, and directory semantics with Chinese presets', () => fixture(async root => {
+  assert.equal(dialogPurposes.length, 36);
   assert.equal(dialogReadPurposes.length, 17);
   assert.equal(dialogWritePurposes.length, 12);
-  assert.equal(dialogDirectoryPurposes.length, 6);
+  assert.equal(dialogDirectoryPurposes.length, 7);
 
   for (const purpose of dialogPurposes) {
     assert.doesNotThrow(() => validate('dialog.pick', { purpose }), `expected dialog.pick purpose ${purpose} to pass`);
@@ -923,6 +923,7 @@ test('all 35 dialog.pick purposes separate read, write, and directory semantics 
     assert.ok(openDialogOptions[purpose].properties?.includes('openDirectory'), `expected openDirectory for ${purpose}`);
     assert.ok(openDialogOptions[purpose].title && openDialogOptions[purpose].buttonLabel);
   }
+  assert.ok(openDialogOptions.downloadDirectory.properties?.includes('createDirectory'));
   for (const purpose of dialogWritePurposes) {
     assert.equal(isWritePurpose(purpose), true);
     const saveOpts = buildSaveDialogOptions(purpose);
@@ -6919,6 +6920,105 @@ test('coreFault surfaces allowlisted redacted DB diagnostics for DB_QUERY_FAILED
   assert.ok(detailPart.length <= 240, `expected truncated detail <= 240 chars, got ${detailPart.length}`);
   assert.ok(detailPart.endsWith('…'));
 });
+
+test('downloadDirectory grants, files.download overwrite validation, and download error mappings enforce boundaries', () => fixture(async root => {
+  const dirTarget = join(root, 'downloads');
+  const fileTarget = join(root, 'single.txt');
+  const linkTarget = join(root, 'downloads-link');
+  await mkdir(dirTarget);
+  await writeFile(fileTarget, 'sample');
+  await symlink(dirTarget, linkTarget);
+
+  const scope = {};
+  const grants = new FileGrants(() => 0);
+
+  // downloadDirectory accepts real directories and rejects regular files and symlinks.
+  await assert.rejects(grants.issue(scope, 'downloadDirectory', fileTarget), code('LOCAL_PATH_CHANGED'));
+  await assert.rejects(grants.issue(scope, 'downloadDirectory', linkTarget), code('LOCAL_PATH_CHANGED'));
+  const dirGrant = await grants.issue(scope, 'downloadDirectory', dirTarget);
+  assert.equal(dirGrant.name, 'downloads');
+  assert.ok(!dirGrant.token.includes(dirTarget));
+
+  // Validation for files.download accepts optional boolean overwrite and rejects invalid types/extra keys.
+  assert.doesNotThrow(() => validate('files.download', { hostId: 'h1', path: '/opt/app', token: dirGrant.token }));
+  assert.doesNotThrow(() => validate('files.download', { hostId: 'h1', path: '/opt/app', token: dirGrant.token, overwrite: false }));
+  assert.doesNotThrow(() => validate('files.download', { hostId: 'h1', path: '/opt/app', token: dirGrant.token, overwrite: true }));
+  assert.throws(() => validate('files.download', { hostId: 'h1', path: '/opt/app', token: dirGrant.token, overwrite: 'true' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('files.download', { hostId: 'h1', path: '/opt/app', token: dirGrant.token, extra: 1 }), code('BAD_PARAMS'));
+
+  // Cross-purpose and cross-scope isolation for downloadDirectory grants.
+  await assert.rejects(grants.translate('files.download', { hostId: 'h1', path: '/opt/app', token: dirGrant.token }, {}), code('DIALOG_TOKEN_INVALID'));
+  await assert.rejects(grants.translate('files.upload', { hostId: 'h1', path: '/opt/app', token: dirGrant.token, confirmed: true }, scope), code('DIALOG_TOKEN_INVALID'));
+  await assert.rejects(grants.export(scope, dirGrant.token, 'log', () => true), code('DIALOG_TOKEN_INVALID'));
+
+  // uploadDirectory token cannot be used for files.download.
+  const uploadDirGrant = await grants.issue(scope, 'uploadDirectory', dirTarget);
+  await assert.rejects(grants.translate('files.download', { hostId: 'h1', path: '/opt/app', token: uploadDirGrant.token }, scope), code('DIALOG_TOKEN_INVALID'));
+
+  // files.download translates and consumes single-use downloadDirectory and download grants.
+  assert.deepEqual(
+    await grants.translate('files.download', { hostId: 'h1', path: '/opt/app', token: dirGrant.token, overwrite: true }, scope),
+    { hostId: 'h1', path: '/opt/app', token: dirTarget, overwrite: true },
+  );
+  await assert.rejects(
+    grants.translate('files.download', { hostId: 'h1', path: '/opt/app', token: dirGrant.token, overwrite: true }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  const fileDownloadPath = join(root, 'saved.bin');
+  const fileGrant = await grants.issue(scope, 'download', fileDownloadPath);
+  assert.deepEqual(
+    await grants.translate('files.download', { hostId: 'h1', path: '/opt/app.bin', token: fileGrant.token }, scope),
+    { hostId: 'h1', path: '/opt/app.bin', token: fileDownloadPath },
+  );
+  await assert.rejects(
+    grants.translate('files.download', { hostId: 'h1', path: '/opt/app.bin', token: fileGrant.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // All 12 standardized download error codes map to specific Simplified Chinese copy without leaking raw text.
+  const downloadFaultCodes = [
+    'FILE_LINK',
+    'FILE_EXISTS',
+    'FILE_NAME_CONFLICT',
+    'LOCAL_DESTINATION',
+    'PROTECTED_PATH',
+    'DOWNLOAD_LIMIT',
+    'DOWNLOAD_PARTIAL',
+    'DOWNLOAD_FAILED',
+    'FILE_CONFLICT',
+    'NOT_REGULAR_FILE',
+    'NOT_REGULAR',
+    'DIRECTORY_LIMIT',
+  ] as const;
+  const genericFallback = '操作未完成，请检查输入、连接和访问权限。';
+  const genericFileFallback = '文件操作未完成，请检查所选文件、目标路径和权限。';
+  for (const faultCode of downloadFaultCodes) {
+    const mapped = coreFault({ code: faultCode, message: 'raw /secret/path password=topsecret', retryable: false }).fault;
+    assert.equal(mapped.code, faultCode);
+    assert.ok(/\p{Script=Han}/u.test(mapped.message), `expected Chinese fault message for ${faultCode}`);
+    assert.ok(!mapped.message.includes('/secret/path'), `expected raw path stripped for ${faultCode}`);
+    assert.ok(!mapped.message.includes('topsecret'), `expected raw secret stripped for ${faultCode}`);
+    assert.notEqual(mapped.message, genericFallback, `expected dedicated message for ${faultCode}`);
+    assert.notEqual(mapped.message, genericFileFallback, `expected dedicated message for ${faultCode}`);
+  }
+  const sharedOperationCodes = [
+    'FILE_LINK',
+    'FILE_EXISTS',
+    'FILE_NAME_CONFLICT',
+    'LOCAL_DESTINATION',
+    'PROTECTED_PATH',
+    'FILE_CONFLICT',
+    'NOT_REGULAR_FILE',
+    'NOT_REGULAR',
+    'DIRECTORY_LIMIT',
+  ] as const;
+  for (const faultCode of sharedOperationCodes) {
+    const mapped = coreFault({ code: faultCode, message: 'raw detail', retryable: false }).fault;
+    assert.ok(!mapped.message.includes('下载'), `expected operation-agnostic message for shared code ${faultCode}: ${mapped.message}`);
+  }
+}));
+
 
 
 

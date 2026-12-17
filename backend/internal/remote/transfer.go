@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -296,29 +297,106 @@ func (f *remoteFS) uploadFile(ctx context.Context, root *os.Root, spec fileUploa
 	})
 }
 
-func (f *remoteFS) download(ctx context.Context, source, target string) error {
-	before, err := f.regular(source)
-	if err != nil {
-		return err
+type downloadResult struct {
+	OK    bool  `json:"ok"`
+	Files int   `json:"files"`
+	Dirs  int   `json:"dirs"`
+	Bytes int64 `json:"bytes"`
+}
+
+type localDownloadFile struct {
+	remote     string
+	remoteInfo fs.FileInfo
+	localRel   string
+	before     fs.FileInfo
+}
+
+type localDownloadPlan struct {
+	dirs     []string
+	knownDir map[string]bool
+	files    []localDownloadFile
+	dirCount int
+}
+
+func validLocalLeaf(name string, windows bool) bool {
+	if !validPathLeaf(name, windows) {
+		return false
 	}
+	if !windows && filepath.Separator != '/' && strings.ContainsRune(name, filepath.Separator) {
+		return false
+	}
+	return true
+}
+
+func localPathKey(rel string, caseInsensitive bool) string {
+	if caseInsensitive {
+		return strings.ToLower(rel)
+	}
+	return rel
+}
+
+func isLocalCaseInsensitive() bool {
+	return runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+}
+
+func checkLocalDir(root *os.Root, relDir string) error {
+	if relDir == "" || relDir == "." {
+		return nil
+	}
+	current := ""
+	for part := range strings.SplitSeq(relDir, "/") {
+		if current == "" {
+			current = part
+		} else {
+			current += "/" + part
+		}
+		info, err := root.Lstat(filepath.FromSlash(current))
+		if err != nil || isLink(info) || !info.IsDir() {
+			return localDestinationError()
+		}
+	}
+	return nil
+}
+
+func (f *remoteFS) download(ctx context.Context, source, target string, overwrite bool) (downloadResult, error) {
+	if err := f.checkDir(f.parent(source)); err != nil {
+		return downloadResult{}, err
+	}
+	before, err := f.stat(source)
+	if err != nil {
+		return downloadResult{}, err
+	}
+	if isLink(before) {
+		return downloadResult{}, rpc.Error("FILE_LINK", "不支持直接下载符号链接，请选择实际文件或目录")
+	}
+	if before.IsDir() {
+		return f.downloadDir(ctx, source, target, overwrite)
+	}
+	if !before.Mode().IsRegular() {
+		return downloadResult{}, rpc.Error("NOT_REGULAR_FILE", "只允许读取、下载或编辑常规文件或目录，不跟随链接")
+	}
+	return f.downloadFile(ctx, source, before, target)
+}
+
+func (f *remoteFS) downloadFile(ctx context.Context, source string, before fs.FileInfo, target string) (downloadResult, error) {
 	dir, leaf, err := openLocalParent(target)
 	if err != nil {
-		return localDestinationError()
+		return downloadResult{}, localDestinationError()
 	}
 	defer dir.Close()
 	old, err := dir.Lstat(leaf)
 	if (err != nil && !errors.Is(err, fs.ErrNotExist)) || (old != nil && !old.Mode().IsRegular()) {
-		return localDestinationError()
+		return downloadResult{}, localDestinationError()
 	}
 	remote, err := f.client.Open(f.wire(source))
 	if err != nil {
-		return err
+		return downloadResult{}, err
 	}
 	defer remote.Close()
 	tmp := ".remoteinstaller-" + rpc.ID() + ".download"
 	local, err := dir.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return localDestinationError()
+		return downloadResult{}, localDestinationError()
 	}
 	committed := false
 	defer func() {
@@ -333,32 +411,288 @@ func (f *remoteFS) download(ctx context.Context, source, target string) error {
 	}
 	closeErr := local.Close()
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return downloadResult{}, ctx.Err()
 	}
 	if copyErr != nil || syncErr != nil || closeErr != nil {
-		return rpc.Error("DOWNLOAD_FAILED", "传输未完成，未替换本机目标；请检查连接、磁盘空间和权限")
+		return downloadResult{}, rpc.Error("DOWNLOAD_FAILED", "传输未完成，未替换本机目标；请检查连接、磁盘空间和权限")
 	}
 	after, err := f.regular(source)
 	if err != nil {
-		return err
+		return downloadResult{}, err
 	}
 	if n != before.Size() || !sameFileState(before, after) {
-		return fileConflict()
+		return downloadResult{}, fileConflict()
 	}
 	current, err := dir.Lstat(leaf)
 	if old == nil {
 		if !errors.Is(err, fs.ErrNotExist) {
-			return localDestinationError()
+			return downloadResult{}, localDestinationError()
 		}
 	} else if err != nil || !os.SameFile(old, current) || !sameFileState(old, current) {
-		return localDestinationError()
+		return downloadResult{}, localDestinationError()
 	}
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return downloadResult{}, ctx.Err()
 	}
 	if err := dir.Rename(tmp, leaf); err != nil {
-		return localDestinationError()
+		return downloadResult{}, localDestinationError()
 	}
 	committed = true
-	return nil
+	return downloadResult{OK: true, Files: 1, Dirs: 0, Bytes: n}, nil
+}
+
+func (f *remoteFS) downloadDir(ctx context.Context, source, target string, overwrite bool) (downloadResult, error) {
+	return f.downloadDirWithOptions(ctx, source, target, overwrite, runtime.GOOS == "windows", isLocalCaseInsensitive())
+}
+
+func (f *remoteFS) downloadDirWithOptions(ctx context.Context, source, target string, overwrite, windowsLocal, caseInsensitiveLocal bool) (downloadResult, error) {
+	if rootPath(source, f.windows) {
+		return downloadResult{}, protectedPath()
+	}
+	folderName := path.Base(source)
+	if !validLocalLeaf(folderName, windowsLocal) {
+		return downloadResult{}, localDestinationError()
+	}
+
+	parent, leaf, err := openLocalParent(target)
+	if err != nil {
+		return downloadResult{}, localDestinationError()
+	}
+	defer parent.Close()
+	targetInfo, err := parent.Lstat(leaf)
+	if err != nil || isLink(targetInfo) || !targetInfo.IsDir() {
+		return downloadResult{}, localDestinationError()
+	}
+	destRoot, err := parent.OpenRoot(leaf)
+	if err != nil {
+		return downloadResult{}, localDestinationError()
+	}
+	defer destRoot.Close()
+	actualTarget, err := destRoot.Stat(".")
+	if err != nil || !os.SameFile(targetInfo, actualTarget) {
+		return downloadResult{}, localDestinationError()
+	}
+
+	entries, walkedInfo, err := f.walkEntriesWithLimit(ctx, source, "DOWNLOAD_LIMIT")
+	if err != nil {
+		return downloadResult{}, err
+	}
+	if len(entries) == 0 || !walkedInfo.IsDir() {
+		return downloadResult{}, fileConflict()
+	}
+
+	plan, err := planLocalDownload(ctx, destRoot, target, folderName, entries, overwrite, windowsLocal, caseInsensitiveLocal)
+	if err != nil {
+		return downloadResult{}, err
+	}
+
+	changed := false
+	wrapErr := func(err error) error {
+		if err != nil && changed {
+			return rpc.Error("DOWNLOAD_PARTIAL", "仅完成部分下载，请核对本机目标目录后再操作；不会自动回滚或重试")
+		}
+		return err
+	}
+	for _, dir := range plan.dirs {
+		if err := ctx.Err(); err != nil {
+			return downloadResult{}, wrapErr(err)
+		}
+		if parentDir := path.Dir(dir); parentDir != "." {
+			if err := checkLocalDir(destRoot, parentDir); err != nil {
+				return downloadResult{}, wrapErr(err)
+			}
+		}
+		if err := destRoot.Mkdir(filepath.FromSlash(dir), 0o755); err != nil {
+			return downloadResult{}, wrapErr(localDestinationError())
+		}
+		changed = true
+	}
+
+	var totalBytes int64
+	for _, spec := range plan.files {
+		if err := ctx.Err(); err != nil {
+			return downloadResult{}, wrapErr(err)
+		}
+		n, err := f.downloadFileIntoRoot(ctx, destRoot, spec)
+		if err != nil {
+			return downloadResult{}, wrapErr(err)
+		}
+		totalBytes += n
+		changed = true
+	}
+
+	return downloadResult{
+		OK:    true,
+		Files: len(plan.files),
+		Dirs:  plan.dirCount,
+		Bytes: totalBytes,
+	}, nil
+}
+
+func planLocalDownload(ctx context.Context, destRoot *os.Root, target, folderName string, entries []remoteEntry, overwrite, windowsLocal, caseInsensitiveLocal bool) (localDownloadPlan, error) {
+	plan := localDownloadPlan{knownDir: make(map[string]bool)}
+	topNative := filepath.FromSlash(folderName)
+	topKey := localPathKey(folderName, caseInsensitiveLocal)
+	topStat, err := destRoot.Lstat(topNative)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return localDownloadPlan{}, localDestinationError()
+	}
+	if topStat != nil {
+		if isLink(topStat) || !topStat.IsDir() {
+			return localDownloadPlan{}, localDestinationError()
+		}
+		if !overwrite {
+			return localDownloadPlan{}, fileExists()
+		}
+		plan.knownDir[topKey] = true
+	} else {
+		plan.knownDir[topKey] = false
+		plan.dirs = append(plan.dirs, folderName)
+	}
+
+	seen := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return localDownloadPlan{}, err
+		}
+		localRel := folderName
+		if entry.rel != "" {
+			for component := range strings.SplitSeq(entry.rel, "/") {
+				if !validLocalLeaf(component, windowsLocal) {
+					return localDownloadPlan{}, localDestinationError()
+				}
+				localRel += "/" + component
+			}
+		}
+		if len(target)+1+len(localRel) > maxRemotePath {
+			return localDownloadPlan{}, localDestinationError()
+		}
+		key := localPathKey(localRel, caseInsensitiveLocal)
+		if seen[key] {
+			return localDownloadPlan{}, rpc.Error("FILE_NAME_CONFLICT", "远端目录中的名称在本机系统上存在重名冲突，未下载任何文件")
+		}
+		seen[key] = true
+
+		if entry.info.IsDir() {
+			plan.dirCount++
+			if entry.rel == "" {
+				continue
+			}
+			parentKey := localPathKey(path.Dir(localRel), caseInsensitiveLocal)
+			if plan.knownDir[parentKey] {
+				st, err := destRoot.Lstat(filepath.FromSlash(localRel))
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return localDownloadPlan{}, localDestinationError()
+				}
+				if st != nil {
+					if isLink(st) || !st.IsDir() {
+						return localDownloadPlan{}, localDestinationError()
+					}
+					plan.knownDir[key] = true
+					continue
+				}
+			}
+			plan.knownDir[key] = false
+			plan.dirs = append(plan.dirs, localRel)
+			continue
+		}
+
+		var before fs.FileInfo
+		parentKey := localPathKey(path.Dir(localRel), caseInsensitiveLocal)
+		if plan.knownDir[parentKey] {
+			st, err := destRoot.Lstat(filepath.FromSlash(localRel))
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return localDownloadPlan{}, localDestinationError()
+			}
+			if st != nil {
+				if isLink(st) || !st.Mode().IsRegular() {
+					return localDownloadPlan{}, localDestinationError()
+				}
+				if !overwrite {
+					return localDownloadPlan{}, fileExists()
+				}
+				before = st
+			}
+		}
+		plan.files = append(plan.files, localDownloadFile{
+			remote:     entry.path,
+			remoteInfo: entry.info,
+			localRel:   localRel,
+			before:     before,
+		})
+	}
+	return plan, nil
+}
+
+func (f *remoteFS) downloadFileIntoRoot(ctx context.Context, destRoot *os.Root, spec localDownloadFile) (int64, error) {
+	relParent := path.Dir(spec.localRel)
+	if err := checkLocalDir(destRoot, relParent); err != nil {
+		return 0, err
+	}
+	beforeRemote, err := f.regular(spec.remote)
+	if err != nil {
+		return 0, err
+	}
+	if !sameFileState(beforeRemote, spec.remoteInfo) {
+		return 0, fileConflict()
+	}
+	remoteFile, err := f.client.Open(f.wire(spec.remote))
+	if err != nil {
+		return 0, err
+	}
+	defer remoteFile.Close()
+
+	tmpRel := relParent + "/.remoteinstaller-" + rpc.ID() + ".download"
+	tmpNative := filepath.FromSlash(tmpRel)
+	localFile, err := destRoot.OpenFile(tmpNative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return 0, localDestinationError()
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = destRoot.Remove(tmpNative)
+		}
+	}()
+
+	n, copyErr := io.Copy(localFile, contextReader{ctx: ctx, r: remoteFile})
+	var syncErr error
+	if copyErr == nil {
+		syncErr = localFile.Sync()
+	}
+	closeErr := localFile.Close()
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if copyErr != nil || syncErr != nil || closeErr != nil {
+		return 0, rpc.Error("DOWNLOAD_FAILED", "传输未完成，未替换本机目标；请检查连接、磁盘空间和权限")
+	}
+
+	afterRemote, err := f.regular(spec.remote)
+	if err != nil {
+		return 0, err
+	}
+	if n != beforeRemote.Size() || !sameFileState(beforeRemote, afterRemote) {
+		return 0, fileConflict()
+	}
+	if err := checkLocalDir(destRoot, relParent); err != nil {
+		return 0, err
+	}
+	dstNative := filepath.FromSlash(spec.localRel)
+	current, err := destRoot.Lstat(dstNative)
+	if spec.before == nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return 0, localDestinationError()
+		}
+	} else if err != nil || !os.SameFile(spec.before, current) || !sameFileState(spec.before, current) {
+		return 0, localDestinationError()
+	}
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if err := destRoot.Rename(tmpNative, dstNative); err != nil {
+		return 0, localDestinationError()
+	}
+	committed = true
+	return n, nil
 }

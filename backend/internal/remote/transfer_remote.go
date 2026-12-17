@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"sort"
 	"strings"
 
 	"remoteinstaller.local/core/internal/rpc"
@@ -176,6 +177,14 @@ func (s *Service) fileTransfer(ctx context.Context, raw json.RawMessage) (any, e
 }
 
 func (f *remoteFS) walkEntries(ctx context.Context, root string) ([]remoteEntry, fs.FileInfo, error) {
+	return f.walkEntriesWithLimit(ctx, root, "TRANSFER_LIMIT")
+}
+
+func (f *remoteFS) walkEntriesWithLimit(ctx context.Context, root, limitCode string) ([]remoteEntry, fs.FileInfo, error) {
+	return f.walkEntriesBounded(ctx, root, limitCode, maxTreeEntries, maxTreeDepth)
+}
+
+func (f *remoteFS) walkEntriesBounded(ctx context.Context, root, limitCode string, maxEntries, maxDepth int) ([]remoteEntry, fs.FileInfo, error) {
 	if err := f.checkDir(f.parent(root)); err != nil {
 		return nil, nil, err
 	}
@@ -184,13 +193,17 @@ func (f *remoteFS) walkEntries(ctx context.Context, root string) ([]remoteEntry,
 		return nil, nil, err
 	}
 	if isLink(rootInfo) {
-		return nil, nil, rpc.Error("FILE_LINK", "不支持直接复制或压缩符号链接，请选择实际文件或目录")
+		return nil, nil, rpc.Error("FILE_LINK", "不支持直接复制、压缩或下载符号链接，请选择实际文件或目录")
 	}
 	if !rootInfo.IsDir() {
 		if !rootInfo.Mode().IsRegular() {
-			return nil, nil, rpc.Error("NOT_REGULAR", "仅支持复制或压缩普通文件与目录")
+			return nil, nil, rpc.Error("NOT_REGULAR", "仅支持复制、压缩或下载普通文件与目录")
 		}
 		return []remoteEntry{{rel: "", path: root, info: rootInfo}}, rootInfo, nil
+	}
+	limitMsg := "目录条目过多或层级过深，请分批处理"
+	if limitCode == "DOWNLOAD_LIMIT" {
+		limitMsg = "目录条目过多或层级过深，请分批下载"
 	}
 	var entries []remoteEntry
 	var visit func(current, rel string, depth int, info fs.FileInfo) error
@@ -198,8 +211,8 @@ func (f *remoteFS) walkEntries(ctx context.Context, root string) ([]remoteEntry,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if len(entries) >= maxTreeEntries || depth > maxTreeDepth {
-			return rpc.Error("TRANSFER_LIMIT", "目录条目过多或层级过深，请分批处理")
+		if len(entries) >= maxEntries || depth > maxDepth {
+			return rpc.Error(limitCode, limitMsg)
 		}
 		entries = append(entries, remoteEntry{rel: rel, path: current, info: info})
 		if !info.IsDir() {
@@ -209,12 +222,18 @@ func (f *remoteFS) walkEntries(ctx context.Context, root string) ([]remoteEntry,
 		if err != nil {
 			return err
 		}
+		sort.Slice(children, func(i, j int) bool {
+			return children[i].Name() < children[j].Name()
+		})
 		for _, child := range children {
 			if isLink(child) {
 				return rpc.Error("FILE_LINK", "目录中包含符号链接，已停止操作以防止越界读取")
 			}
 			if !child.IsDir() && !child.Mode().IsRegular() {
 				return rpc.Error("NOT_REGULAR", "目录中包含不支持的特殊文件，已停止操作")
+			}
+			if depth+1 > maxDepth {
+				return rpc.Error(limitCode, limitMsg)
 			}
 			childPath, err := f.child(current, child.Name())
 			if err != nil {

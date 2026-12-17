@@ -4,6 +4,28 @@
 
 ---
 
+## v0.1.22（2026-12-17）
+
+### 变更内容：终端右侧文件管理新增文件夹右键与快捷下载功能（跨进程协议、Go SFTP 递归下载与安全防护、Electron 目录授权及界面确认弹窗）
+
+1. **扩展跨进程文件下载协议契约与共用正反例夹具**
+   - 在 `packages/protocol/index.ts` 为 `dialogDirectoryPurposes` 新增 `'downloadDirectory'`，并将 `CoreMethods['files.download']` 扩展为支持可选 `overwrite?: boolean` 请求参数及 `{ ok, files?, dirs?, bytes? }` 下载统计返回（保持单文件下载向后兼容）。
+   - 更新 `testdata/protocol.jsonl`（新增 8 条共用夹具至 189 条）、`tests/protocol.test.mjs` 与 `backend/internal/rpc/rpc_test.go`，覆盖单文件下载、带 `overwrite: true` 的文件夹下载及 `FILE_EXISTS`、`FILE_LINK`、`DOWNLOAD_LIMIT`、`DOWNLOAD_PARTIAL` 等错误契约校验。
+2. **实现 Go 核心 SFTP 递归文件夹下载与全链路安全防护**
+   - 在 `backend/internal/remote/files.go`、`transfer.go`、`transfer_remote.go` 与 `sftp.go` 统一 `files.download` 分发逻辑：常规文件沿用单文件流式下载并返回统计信息，目录走两阶段递归下载（`downloadDir` / `planLocalDownload` / `downloadFileIntoRoot`），拒绝远端与本地符号链接（`FILE_LINK` / `LOCAL_DESTINATION`）、特殊文件（`NOT_REGULAR_FILE`）及远端根目录（`/`、`C:\` → `PROTECTED_PATH`）。
+   - 提取 `validPathLeaf` 复用 Windows/POSIX 路径段校验，所有本地写入严格限制在 `os.Root`（`openLocalParent` + `OpenRoot` + `os.SameFile` + `checkLocalDir`）内；下载前执行全量扫描与本地预检，拦截跨大小写重名冲突（`FILE_NAME_CONFLICT`）、文件/目录类型错配与深度/条目上限（`DOWNLOAD_LIMIT` / `DIRECTORY_LIMIT`），默认禁止覆盖已存在目标目录（`FILE_EXISTS`），勾选覆盖时合并已有目录并以 TOCTOU 校验原子替换文件。
+   - 流式下载经 `contextReader` 写入临时文件并在失败/取消时自动清理，发生局部写入后中断时返回 `DOWNLOAD_PARTIAL`；同步在 `backend/internal/remote/files_test.go` 补充嵌套/空目录、二进制/UTF-8 内容、覆盖与类型冲突、符号链接、Windows 远端/本地命名与取消清理等 5 组单元测试。
+3. **补齐 Electron 主进程目录选择器、文件授权与简体中文错误映射**
+   - 在 `apps/desktop/src/main/dialogs.ts` 新增 `downloadDirectory` 目录选择预设（支持新建目录），在 `file-grants.ts` 让 `files.download` 接受 `download` 与 `downloadDirectory` 单次授权令牌，在 `validation.ts` 放行可选 `overwrite` 布尔参数。
+   - 在 `apps/desktop/src/main/faults.ts` 补齐 12 个下载/文件相关错误码的简体中文映射（其中 7 个共享错误码保持操作无关文案，`DOWNLOAD_LIMIT` / `DOWNLOAD_PARTIAL` / `DOWNLOAD_FAILED` 提供下载专用提示，零敏感路径或原始错误泄漏），并在 `apps/desktop/src/main/boundary.test.ts` 补齐目录授权、隔离及错误映射边界测试。
+4. **升级终端右侧文件管理交互：支持文件夹右键「下载到...」、行级快捷下载与确认弹窗**
+   - 在 `apps/desktop/src/renderer/widgets/terminal-files.tsx` 放开文件夹的右键菜单「下载到...」与行级快捷下载按钮（符号链接与空白区域右键仍保持禁用）；单文件保持原有一步保存与安全默认文件名校验体验。
+   - 文件夹下载选定本地父目录后弹出面板内「确认下载文件夹」弹窗（展示主机、远端目录、目标保存路径及默认不勾选的「覆盖目标目录中已存在的同名文件」选项，支持 Escape 关闭、主机切换自动清理与并发忙态防重入），下载过程展示进度提示，完成后汇总已下载文件数、目录数与字节大小；同步在 `apps/desktop/src/renderer/widgets/widgets.test.tsx` 补齐右键、确认弹窗、取消/Esc、切主机清理与单文件回归单测。
+5. **同步升级版本号至 `0.1.22`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 版本号为 `0.1.22`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.21（2026-12-16）
 
 ### 变更内容：修复数据库工作台打开表报错 `DB_QUERY_FAILED`（并发连接冲突、多库会话错配、跨引擎内省与分页加固及脱敏诊断透出）

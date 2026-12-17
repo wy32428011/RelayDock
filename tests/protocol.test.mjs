@@ -580,7 +580,7 @@ test('Wave R3 数据库契约夹具覆盖分页行级 Diff、备份保留策略�
 
 test('Wave R4 契约夹具覆盖 ER 验证/转换、监控告警/动态调参、NCX 导出、应用主密码锁屏与分离窗口事件',async()=>{
   const proto=await loadProtocol();
-  assert.equal(fixtures.length,181);
+  assert.ok(fixtures.length>=181);
 
   const expectedWaveR4OkIds=[
     'db-model-validate-1',
@@ -817,7 +817,9 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 与 Wave 
   expectedReadDb.forEach(p=>assert.ok(readSet.has(p),`missing read purpose ${p}`));
   expectedWriteDb.forEach(p=>assert.ok(writeSet.has(p),`missing write purpose ${p}`));
   expectedDirDb.forEach(p=>assert.ok(dirSet.has(p),`missing dir purpose ${p}`));
-  assert.equal(proto.dialogPurposes.length,12+23);
+  assert.ok(dirSet.has('uploadDirectory'));
+  assert.ok(dirSet.has('downloadDirectory'));
+  assert.equal(proto.dialogPurposes.length,12+24);
 
   assert.equal(proto.electronMethods.length,17);
   assert.equal(proto.desktopMethods.length,17);
@@ -1235,3 +1237,38 @@ test('拒绝数据库与菜单坏消息反例（非法 seq、未知顶层字段�
   };
   assert.ok(Buffer.byteLength(JSON.stringify(oversizedChunk),'utf8')>=proto.MAX_FRAME);
 });
+
+test('files.download 文件与文件夹下载正反例夹具符合 v1 协议契约',()=>{
+  assert.equal(fixtures.length,189);
+  const fileReq=fixtures.find(frame=>frame.type==='request'&&frame.id==='files-download-file-1');
+  const fileRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='files-download-file-1'&&frame.ok===true);
+  const dirReq=fixtures.find(frame=>frame.type==='request'&&frame.id==='files-download-dir-1');
+  const dirRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='files-download-dir-1'&&frame.ok===true);
+  const existsErr=fixtures.find(frame=>frame.type==='response'&&frame.id==='files-download-exists'&&frame.ok===false);
+  const linkErr=fixtures.find(frame=>frame.type==='response'&&frame.id==='files-download-link'&&frame.ok===false);
+  const limitErr=fixtures.find(frame=>frame.type==='response'&&frame.id==='files-download-limit'&&frame.ok===false);
+  const partialErr=fixtures.find(frame=>frame.type==='response'&&frame.id==='files-download-partial'&&frame.ok===false);
+
+  assert.ok(fileReq&&fileReq.method==='files.download'&&fileReq.params.overwrite===undefined);
+  assert.ok(fileRes&&fileRes.result.ok===true&&fileRes.result.files===1&&fileRes.result.dirs===0&&fileRes.result.bytes===512);
+  assert.ok(dirReq&&dirReq.method==='files.download'&&dirReq.params.overwrite===true);
+  assert.ok(dirRes&&dirRes.result.ok===true&&dirRes.result.files===4&&dirRes.result.dirs===2&&dirRes.result.bytes===8192);
+  assert.ok(existsErr&&existsErr.error.code==='FILE_EXISTS'&&existsErr.error.retryable===false);
+  assert.ok(linkErr&&linkErr.error.code==='FILE_LINK'&&linkErr.error.retryable===false);
+  assert.ok(limitErr&&limitErr.error.code==='DOWNLOAD_LIMIT'&&limitErr.error.retryable===false);
+  assert.ok(partialErr&&partialErr.error.code==='DOWNLOAD_PARTIAL'&&partialErr.error.retryable===false);
+
+  for(const frame of [
+    omit(fileReq,'params'),
+    {...fileReq,params:[]},
+    {...dirReq,extra:true},
+    {...dirReq,id:''},
+    omit(dirRes,'result'),
+    {...dirRes,error:{code:'FILE_EXISTS',message:'err',retryable:false}},
+    {...existsErr,result:{ok:true}},
+    {...linkErr,error:{...linkErr.error,code:''}},
+    {...limitErr,error:omit(limitErr.error,'retryable')},
+    {...partialErr,extra:1},
+  ]) assert.equal(validate(frame),false,JSON.stringify(frame));
+});
+

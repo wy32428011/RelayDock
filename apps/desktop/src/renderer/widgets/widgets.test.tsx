@@ -432,6 +432,189 @@ describe('RelayDock 工作区 · 合成桥接', () => {
     ]));
   });
 
+  it('右侧文件列表右键菜单与行内按钮支持文件夹下载确认流程、进度提示、覆盖开关与符号链接/空白区拦截', async () => {
+    let pickSeq = 0;
+    let resolveFirstDownload!: (result: Methods['files.download'][1]) => void;
+    let downloadCallCount = 0;
+    const { api, call } = fixture({
+      'terminal.open': () => ({ sessionId: 'pty-dl' }),
+      'terminal.close': () => ({ ok: true }),
+      'files.list': () => ({
+        path: '/opt',
+        entries: [
+          { name: 'app-dir', path: '/opt/app-dir', size: 0, directory: true },
+          { name: 'app.jar', path: '/opt/app.jar', size: 512, directory: false },
+          { name: 'current-link', path: '/opt/current-link', size: 0, directory: true, link: true },
+        ],
+      }),
+      'dialog.pick': () => ({ token: `dir-token-${++pickSeq}`, name: 'Downloads' }),
+      'files.download': () => {
+        downloadCallCount += 1;
+        if (downloadCallCount === 1) {
+          return new Promise<Methods['files.download'][1]>(done => { resolveFirstDownload = done; });
+        }
+        return { ok: true, files: 4, dirs: 2, bytes: 2048 };
+      },
+    });
+    const { container } = render(terminalPane(api, { host, hosts: [host] }));
+    const folderCell = await screen.findByText('app-dir');
+
+    // Row quick-action download button is present for folder & file, hidden for symlink.
+    expect(screen.getByRole('button', { name: '下载文件夹 app-dir' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '下载 app.jar' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /下载.*current-link/ })).toBeNull();
+
+    // Right-click empty list area -> "下载到..." is disabled.
+    fireEvent.contextMenu(container.querySelector('.rd-tf-list-wrap')!);
+    const blankMenu = screen.getByRole('menu', { name: '文件操作菜单' });
+    expect((within(blankMenu).getByRole('menuitem', { name: '下载到...' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Right-click symlink -> "下载到..." is disabled.
+    fireEvent.contextMenu(screen.getByText('current-link'));
+    const linkMenu = screen.getByRole('menu', { name: '文件操作菜单' });
+    expect((within(linkMenu).getByRole('menuitem', { name: '下载到...' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Right-click folder -> "下载到..." is enabled and launches directory picker + confirm dialog.
+    fireEvent.contextMenu(folderCell);
+    const folderMenu = screen.getByRole('menu', { name: '文件操作菜单' });
+    const downloadItem = within(folderMenu).getByRole('menuitem', { name: '下载到...' }) as HTMLButtonElement;
+    expect(downloadItem.disabled).toBe(false);
+    fireEvent.click(downloadItem);
+
+    const confirmDialog = await screen.findByRole('dialog', { name: '确认下载文件夹' });
+    expect(call).toHaveBeenCalledWith('dialog.pick', { purpose: 'downloadDirectory' });
+    expect(within(confirmDialog).getByText('/opt/app-dir')).toBeTruthy();
+    expect(within(confirmDialog).getByText('Downloads/app-dir')).toBeTruthy();
+    const overwriteBox = within(confirmDialog).getByLabelText('覆盖目标目录中已存在的同名文件') as HTMLInputElement;
+    expect(overwriteBox.checked).toBe(false);
+    expect(call.mock.calls.some(([m]) => m === 'files.download')).toBe(false);
+
+    // Default confirmation shows pending info notice while in flight, sends overwrite: false, then displays summary.
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '开始下载' }));
+    expect(await screen.findByText('正在下载文件夹 app-dir 到 Downloads/app-dir…')).toBeTruthy();
+    expect(call).toHaveBeenCalledWith('files.download', {
+      hostId: host.id,
+      path: '/opt/app-dir',
+      token: 'dir-token-1',
+      overwrite: false,
+    });
+    await act(async () => resolveFirstDownload({ ok: true, files: 4, dirs: 2, bytes: 2048 }));
+    expect(await screen.findByText('已下载文件夹 app-dir 到 Downloads/app-dir（4 个文件，2 个目录，2 KiB）。')).toBeTruthy();
+
+    // Row quick-action button with overwrite checked sends overwrite: true.
+    fireEvent.click(screen.getByRole('button', { name: '下载文件夹 app-dir' }));
+    const confirmDialog2 = await screen.findByRole('dialog', { name: '确认下载文件夹' });
+    fireEvent.click(within(confirmDialog2).getByLabelText('覆盖目标目录中已存在的同名文件'));
+    fireEvent.click(within(confirmDialog2).getByRole('button', { name: '开始下载' }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('files.download', {
+      hostId: host.id,
+      path: '/opt/app-dir',
+      token: 'dir-token-2',
+      overwrite: true,
+    }));
+  });
+
+  it('右侧文件列表文件夹下载取消选择、按钮/Escape 取消确认与切换主机清理状态', async () => {
+    const hostB: Host = { ...host, id: 'host-b', name: '应用节点 B', address: 'node-b.invalid' };
+    let pickCount = 0;
+    const { api, call } = fixture({
+      'terminal.open': () => ({ sessionId: 'pty-dl-cancel' }),
+      'terminal.close': () => ({ ok: true }),
+      'files.list': params => {
+        const { hostId } = params as { hostId: string };
+        return hostId === hostB.id
+          ? { path: '/srv', entries: [] }
+          : { path: '/opt', entries: [{ name: 'app-dir', path: '/opt/app-dir', size: 0, directory: true }] };
+      },
+      'dialog.pick': () => {
+        pickCount += 1;
+        return pickCount === 1 ? null : { token: `dir-cancel-${pickCount}`, name: 'Downloads' };
+      },
+      'files.download': () => ({ ok: true, files: 1, dirs: 1, bytes: 128 }),
+    });
+    const view = render(terminalPane(api, { host, hosts: [host, hostB] }));
+    await screen.findByText('app-dir');
+
+    // Cancelling directory picker does not open dialog or invoke files.download.
+    fireEvent.click(screen.getByRole('button', { name: '下载文件夹 app-dir' }));
+    await waitFor(() => expect(call.mock.calls.filter(([m]) => m === 'dialog.pick')).toHaveLength(1));
+    expect(screen.queryByRole('dialog', { name: '确认下载文件夹' })).toBeNull();
+    expect(call.mock.calls.some(([m]) => m === 'files.download')).toBe(false);
+
+    // Cancelling confirmation dialog via button closes cleanly without calling files.download.
+    fireEvent.click(screen.getByRole('button', { name: '下载文件夹 app-dir' }));
+    const confirmDialog = await screen.findByRole('dialog', { name: '确认下载文件夹' });
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '取消' }));
+    expect(screen.queryByRole('dialog', { name: '确认下载文件夹' })).toBeNull();
+    expect(call.mock.calls.some(([m]) => m === 'files.download')).toBe(false);
+
+    // Pressing Escape dismisses the confirmation dialog without calling files.download.
+    fireEvent.click(screen.getByRole('button', { name: '下载文件夹 app-dir' }));
+    await screen.findByRole('dialog', { name: '确认下载文件夹' });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '确认下载文件夹' })).toBeNull());
+    expect(call.mock.calls.some(([m]) => m === 'files.download')).toBe(false);
+
+    // Switching host clears an open folder download confirmation dialog.
+    fireEvent.click(screen.getByRole('button', { name: '下载文件夹 app-dir' }));
+    await screen.findByRole('dialog', { name: '确认下载文件夹' });
+    view.rerender(terminalPane(api, { host: hostB, hosts: [host, hostB], openRequest: { hostId: hostB.id, nonce: 2, forceNew: false } }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '确认下载文件夹' })).toBeNull());
+    expect(call.mock.calls.some(([m]) => m === 'files.download')).toBe(false);
+  });
+
+  it('右侧文件列表单文件下载回归与错误反馈展示正常', async () => {
+    let failDownload = false;
+    const { api, call } = fixture({
+      'terminal.open': () => ({ sessionId: 'pty-dl-file' }),
+      'terminal.close': () => ({ ok: true }),
+      'files.list': () => ({
+        path: '/opt',
+        entries: [
+          { name: 'app.jar', path: '/opt/app.jar', size: 1024, directory: false },
+          { name: '配置说明.txt', path: '/opt/配置说明.txt', size: 64, directory: false },
+          { name: 'conflict-dir', path: '/opt/conflict-dir', size: 0, directory: true },
+        ],
+      }),
+      'dialog.pick': params => {
+        const { purpose } = params as Methods['dialog.pick'][0];
+        return purpose === 'downloadDirectory'
+          ? { token: 'dir-err-token', name: 'Downloads' }
+          : { token: 'file-dl-token', name: 'saved.jar' };
+      },
+      'files.download': () => {
+        if (failDownload) throw { code: 'FILE_EXISTS', message: '目标位置已存在同名文件或文件夹；如需覆盖，请勾选覆盖选项后重试。' };
+        return { ok: true, files: 1, dirs: 0, bytes: 1024 };
+      },
+    });
+    render(terminalPane(api, { host, hosts: [host] }));
+
+    // Single ASCII file passes safe defaultName and completes without extra confirm dialog.
+    fireEvent.contextMenu(await screen.findByText('app.jar'));
+    fireEvent.click(within(screen.getByRole('menu', { name: '文件操作菜单' })).getByRole('menuitem', { name: '下载到...' }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('dialog.pick', { purpose: 'download', defaultName: 'app.jar' }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('files.download', {
+      hostId: host.id,
+      path: '/opt/app.jar',
+      token: 'file-dl-token',
+    }));
+    expect(await screen.findByText('已下载 app.jar 到 saved.jar。')).toBeTruthy();
+
+    // Non-ASCII filename omits defaultName so validation.ts safeFileName never rejects it.
+    fireEvent.click(screen.getByRole('button', { name: '下载 配置说明.txt' }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('dialog.pick', { purpose: 'download' }));
+    expect(await screen.findByText('已下载 配置说明.txt 到 saved.jar。')).toBeTruthy();
+
+    // Folder download error surfaces fault message & code cleanly in panel alert notice.
+    failDownload = true;
+    fireEvent.click(screen.getByRole('button', { name: '下载文件夹 conflict-dir' }));
+    const dialog = await screen.findByRole('dialog', { name: '确认下载文件夹' });
+    fireEvent.click(within(dialog).getByRole('button', { name: '开始下载' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('目标位置已存在同名文件或文件夹');
+    expect(alert.textContent).toContain('FILE_EXISTS');
+  });
+
   it('终端快捷键支持 Ctrl+C 选区复制与无选区中断、Ctrl+Shift+C / Ctrl+Insert / Cmd+C 复制及 Alt 透传', async () => {
     const { api, call } = fixture({
       'terminal.open': () => ({ sessionId: 'pty-copy' }),

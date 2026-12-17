@@ -2353,7 +2353,7 @@ const schemas = {
   'files.rename': shape({ ...hostPath, to: path, confirmed: bool }),
   'files.delete': shape({ ...hostPath, confirmed: bool }, { recursive: bool }),
   'files.upload': shape({ ...hostPath, token, confirmed: bool }, { overwrite: bool }),
-  'files.download': shape({ ...hostPath, token }),
+  'files.download': shape({ ...hostPath, token }, { overwrite: bool }),
   'files.transfer': shape({ sourceHostId: id, sourcePath: path, targetHostId: id, targetPath: path, mode: oneOf(['copy', 'move']), confirmed: bool }, { overwrite: bool }),
   'files.archive': shape({ ...hostPath, destination: path, confirmed: bool }, { overwrite: bool }),
   'files.extract': shape({ ...hostPath, destination: path, confirmed: bool }, { overwrite: bool }),

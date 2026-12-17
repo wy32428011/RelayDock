@@ -132,6 +132,18 @@ const messages: Readonly<Record<string, string>> = {
   PROXY_AUTH_FAILED: '代理服务器认证失败，请检查设置中的代理用户名与密码配置。',
   PROXY_UNSUPPORTED: '不支持的代理协议，仅支持 http、https、socks5 或 socks5h 代理。',
   PROXY_CONNECTION: '无法通过代理服务器建立连接，请检查代理地址、网络连通性及目标访问权限。',
+  FILE_LINK: '暂不支持直接操作或遍历符号链接，请改为选择实际文件或目录。',
+  FILE_EXISTS: '目标位置已存在同名文件或文件夹；如需覆盖，请勾选覆盖选项后重试。',
+  FILE_NAME_CONFLICT: '目录中存在在目标系统下大小写冲突的文件名，已停止操作以防相互覆盖。',
+  LOCAL_DESTINATION: '本地保存位置无效、类型冲突、包含不受支持的文件名或符号链接，请重新选择保存位置后重试。',
+  PROTECTED_PATH: '不能直接操作远端根目录或受保护路径，请选择具体的子目录或文件。',
+  DOWNLOAD_LIMIT: '远端目录包含过多条目或层级过深，已超出单次下载上限，请分批下载或先压缩后下载。',
+  DOWNLOAD_PARTIAL: '文件夹下载在中途中断，目标目录中可能已有部分文件，请核对后重新下载。',
+  DOWNLOAD_FAILED: '文件或文件夹下载未完成，请检查网络连接、远端权限和本地磁盘空间后重试。',
+  FILE_CONFLICT: '目标文件在操作过程中发生变化，为避免数据不一致已中止本次操作，请刷新后重试。',
+  NOT_REGULAR_FILE: '所选远端条目不是常规文件，无法按常规文件方式操作。',
+  NOT_REGULAR: '目录中包含非常规文件（如管道、套接字或设备文件），已停止当前操作。',
+  DIRECTORY_LIMIT: '远端目录条目过多或目录列表超出单次读取限制，请分批处理或缩小范围。',
 };
 
 export function redactSensitive(text: string): string {

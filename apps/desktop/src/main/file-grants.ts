@@ -347,7 +347,7 @@ export class FileGrants {
       case 'resource.import': return local(['resource', 'resourceArchive']);
       case 'migration.preview': return local(['migration'], false);
       case 'files.upload': return local(['upload', 'uploadDirectory']);
-      case 'files.download': return local(['download']);
+      case 'files.download': return local(['download', 'downloadDirectory']);
       case 'custom.run':
         if (isUploadAction(params.action)) {
           return local(['upload', 'uploadDirectory']);

@@ -68,6 +68,20 @@ interface ChmodDialogState {
   recursive: boolean;
 }
 
+interface DownloadDialogState {
+  hostId: string;
+  entry: FileEntry;
+  token: string;
+  localDirName: string;
+  overwrite: boolean;
+}
+
+const SAFE_DIALOG_DEFAULT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+
+function dialogDefaultName(name: string): string | undefined {
+  return SAFE_DIALOG_DEFAULT_NAME.test(name) && !name.includes('..') ? name : undefined;
+}
+
 const PERM_GROUPS = [
   { key: 'user', label: '用户', read: 0o400, write: 0o200, exec: 0o100 },
   { key: 'group', label: '组', read: 0o040, write: 0o020, exec: 0o010 },
@@ -183,6 +197,8 @@ export function TerminalFilePanel({
   const [scpDialog, setScpDialog] = useState<ScpDialogState>();
   const [archiveDialog, setArchiveDialog] = useState<ArchiveDialogState>();
   const [chmodDialog, setChmodDialog] = useState<ChmodDialogState>();
+  const [downloadDialog, setDownloadDialog] = useState<DownloadDialogState>();
+  const activeHostIdRef = useRef<string | undefined>(hostId);
   const panelRef = useRef<HTMLElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
   const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
@@ -250,12 +266,14 @@ export function TerminalFilePanel({
   }, []);
 
   useEffect(() => {
+    activeHostIdRef.current = hostId;
     clearSelection();
     setInlineMode(undefined);
     setFilter('');
     setMenu(undefined);
     setOpenSubmenu(undefined);
     setBookmarksOpen(false);
+    setDownloadDialog(undefined);
     if (!hostId) {
       setDirectory(undefined);
       setLoadedHostId(undefined);
@@ -267,6 +285,18 @@ export function TerminalFilePanel({
     setPathInput(remembered);
     loadDirectory(hostId, remembered);
   }, [api, hostId]);
+
+  useEffect(() => {
+    if (!downloadDialog) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setDownloadDialog(undefined);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [downloadDialog]);
 
   useEffect(() => {
     if (!menu) return;
@@ -551,12 +581,54 @@ export function TerminalFilePanel({
   }
 
   function handleDownload(entry: FileEntry) {
-    if (!hostId || entry.directory || entry.link) return;
+    if (!hostId || entry.link) return;
+    const targetHostId = hostId;
+    if (entry.directory) {
+      void action.run(async current => {
+        const picked = await api.call('dialog.pick', { purpose: 'downloadDirectory' });
+        if (!picked || !current() || activeHostIdRef.current !== targetHostId) return;
+        setDownloadDialog({
+          hostId: targetHostId,
+          entry,
+          token: picked.token,
+          localDirName: picked.name,
+          overwrite: false,
+        });
+      });
+      return;
+    }
+    const defaultName = dialogDefaultName(entry.name);
     void action.run(async current => {
-      const picked = await api.call('dialog.pick', { purpose: 'download' });
-      if (!picked || !current()) return;
-      requireOk(await api.call('files.download', { hostId, path: entry.path, token: picked.token }), '核心未确认下载完成。');
-      if (current()) action.setNotice({ tone: 'success', text: `已下载 ${entry.name} 到 ${picked.name}。` });
+      const picked = await api.call('dialog.pick', defaultName ? { purpose: 'download', defaultName } : { purpose: 'download' });
+      if (!picked || !current() || activeHostIdRef.current !== targetHostId) return;
+      action.setNotice({ tone: 'info', text: `正在下载 ${entry.name} 到 ${picked.name}…` });
+      requireOk(await api.call('files.download', { hostId: targetHostId, path: entry.path, token: picked.token }), '核心未确认下载完成。');
+      if (current() && activeHostIdRef.current === targetHostId) {
+        action.setNotice({ tone: 'success', text: `已下载 ${entry.name} 到 ${picked.name}。` });
+      }
+    });
+  }
+
+  function submitDownloadDirectory() {
+    if (!hostId || !downloadDialog || downloadDialog.hostId !== hostId || action.busy) return;
+    const currentDialog = downloadDialog;
+    const targetDisplay = `${currentDialog.localDirName}/${currentDialog.entry.name}`;
+    setDownloadDialog(undefined);
+    void action.run(async current => {
+      action.setNotice({ tone: 'info', text: `正在下载文件夹 ${currentDialog.entry.name} 到 ${targetDisplay}…` });
+      const res = await api.call('files.download', {
+        hostId: currentDialog.hostId,
+        path: currentDialog.entry.path,
+        token: currentDialog.token,
+        overwrite: currentDialog.overwrite,
+      });
+      requireOk(res, '核心未确认下载完成。');
+      if (current() && activeHostIdRef.current === currentDialog.hostId) {
+        action.setNotice({
+          tone: 'success',
+          text: `已下载文件夹 ${currentDialog.entry.name} 到 ${targetDisplay}（${res.files ?? 0} 个文件，${res.dirs ?? 0} 个目录，${formatBytes(res.bytes ?? 0)}）。`,
+        });
+      }
     });
   }
 
@@ -984,7 +1056,7 @@ export function TerminalFilePanel({
 
   function handleKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
     if (!hostId || !activeDir || action.busy) return;
-    if (editor || scpDialog || archiveDialog || chmodDialog) return;
+    if (editor || scpDialog || archiveDialog || chmodDialog || downloadDialog) return;
     const target = event.target as HTMLElement | null;
     const isEditable = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable));
     if (isEditable) {
@@ -1258,7 +1330,9 @@ export function TerminalFilePanel({
               <td className="rd-tf-col-size">{entry.directory ? '—' : formatBytes(entry.size)}</td>
               <td className="rd-tf-col-ops">
                 <div className="rd-tf-row-ops" onClick={e => e.stopPropagation()}>
-                  {!entry.directory && !entry.link && <button type="button" className="rd-tf-op-btn" title={`下载 ${entry.name}`} aria-label={`下载 ${entry.name}`}
+                  {!entry.link && <button type="button" className="rd-tf-op-btn"
+                    title={entry.directory ? `下载文件夹 ${entry.name} 到...` : `下载 ${entry.name} 到...`}
+                    aria-label={entry.directory ? `下载文件夹 ${entry.name}` : `下载 ${entry.name}`}
                     disabled={action.busy} onClick={() => handleDownload(entry)}>
                     <Download size={13} aria-hidden="true" />
                   </button>}
@@ -1340,7 +1414,7 @@ export function TerminalFilePanel({
           <Bookmark size={14} aria-hidden="true" /><span>{isBookmarked ? '取消收藏路径' : '收藏路径'}</span>
         </button>
         <button type="button" role="menuitem" className="rd-tf-menu-item"
-          disabled={!menuEntryEditable || action.busy}
+          disabled={!menuEntryValid || action.busy}
           onClick={() => { closeMenu(); if (menuEntry) handleDownload(menuEntry); }}>
           <Download size={14} aria-hidden="true" /><span>下载到...</span>
         </button>
@@ -1616,6 +1690,34 @@ export function TerminalFilePanel({
           <Button onClick={() => setEditor(undefined)}>关闭</Button>
           <Button variant="primary" disabled={action.busy || editor.content === editor.original} onClick={submitEditorSave}>
             <Check size={14} aria-hidden="true" />保存修改
+          </Button>
+        </div>
+      </div>
+    </div>}
+
+    {downloadDialog && host && <div className="rd-w-dialog-backdrop" role="presentation" onClick={() => setDownloadDialog(undefined)}>
+      <div className="rd-w-dialog rd-tf-modal" role="dialog" aria-modal="true" aria-label="确认下载文件夹" onClick={e => e.stopPropagation()}>
+        <h3>确认下载文件夹</h3>
+        <p className="rd-w-subtle">将递归下载所选远端文件夹及其中的子目录和文件到本地保存目录。</p>
+        <dl className="rd-w-kv">
+          <div><dt>主机</dt><dd>{remoteTarget(host)}</dd></div>
+          <div><dt>远端目录</dt><dd><code>{downloadDialog.entry.path}</code></dd></div>
+          <div><dt>本地保存位置</dt><dd><code>{`${downloadDialog.localDirName}/${downloadDialog.entry.name}`}</code></dd></div>
+        </dl>
+        <div className="rd-tf-modal-fields">
+          <label className="rd-w-check">
+            <input type="checkbox" checked={downloadDialog.overwrite}
+              onChange={e => {
+                const checked = e.currentTarget.checked;
+                setDownloadDialog(prev => prev ? { ...prev, overwrite: checked } : prev);
+              }} />
+            覆盖目标目录中已存在的同名文件
+          </label>
+        </div>
+        <div className="rd-w-dialog-actions">
+          <Button onClick={() => setDownloadDialog(undefined)}>取消</Button>
+          <Button variant="primary" disabled={action.busy} onClick={submitDownloadDirectory}>
+            <Download size={14} aria-hidden="true" />开始下载
           </Button>
         </div>
       </div>

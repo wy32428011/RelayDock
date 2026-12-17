@@ -4112,6 +4112,7 @@ export const dialogWritePurposes = [
 ] as const;
 export const dialogDirectoryPurposes = [
   'uploadDirectory',
+  'downloadDirectory',
   'resource',
   'imageSourceDirectory',
   'dbBackupDir',
@@ -4321,7 +4322,7 @@ export interface CoreMethods {
   'files.rename': [HostPath & {to: string; confirmed: boolean}, {ok: boolean}];
   'files.delete': [HostPath & {recursive?: boolean; confirmed: boolean}, {ok: boolean}];
   'files.upload': [HostPath & {token: string; overwrite?: boolean; confirmed: boolean}, {ok: boolean}];
-  'files.download': [HostPath & {token: string}, {ok: boolean}];
+  'files.download': [HostPath & {token: string; overwrite?: boolean}, {ok: boolean; files?: number; dirs?: number; bytes?: number}];
   'files.transfer': [{sourceHostId: string; sourcePath: string; targetHostId: string; targetPath: string; mode: 'copy'|'move'; overwrite?: boolean; confirmed: boolean}, {ok: boolean; files: number; dirs: number; bytes: number}];
   'files.archive': [HostPath & {destination: string; overwrite?: boolean; confirmed: boolean}, {ok: boolean; path: string; files: number; bytes: number}];
   'files.extract': [HostPath & {destination: string; overwrite?: boolean; confirmed: boolean}, {ok: boolean; path: string; files: number; dirs: number}];

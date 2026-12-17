@@ -63,7 +63,8 @@ func TestSharedProtocolFixture(t *testing.T) {
 					"db-model-validate-1", "db-model-convert-1",
 					"db-monitor-setvar-1", "db-monitor-alert-list-1", "db-monitor-alert-save-1", "db-monitor-alert-del-1",
 					"db-ws-export-ncx-1",
-					"sec-lock-status-1", "sec-lock-config-1", "sec-lock-lock-1", "sec-lock-unlock-1":
+					"sec-lock-status-1", "sec-lock-config-1", "sec-lock-lock-1", "sec-lock-unlock-1",
+					"files-download-file-1", "files-download-dir-1":
 				default:
 					t.Fatalf("unexpected ok response id %q", r.ID)
 				}
@@ -76,7 +77,8 @@ func TestSharedProtocolFixture(t *testing.T) {
 					"DB_PROFILE_CONFLICT", "DB_REMOTE_FILE_CONFLICT",
 					"DB_DIFF_CANCELLED", "DB_MONITOR_UNSUPPORTED", "DB_ADMIN_UNSUPPORTED", "DB_SEARCH_CANCELLED",
 					"DB_MODEL_CONFLICT", "DB_BI_QUERY_FORBIDDEN", "DB_CRON_INVALID", "DB_AUTOMATION_FAILED",
-					"DB_WORKSPACE_INVALID_FORMAT", "DB_WORKSPACE_BAD_PASSPHRASE", "DB_SYNC_REMOTE_FAILED", "DB_ES_REQUEST_FAILED":
+					"DB_WORKSPACE_INVALID_FORMAT", "DB_WORKSPACE_BAD_PASSPHRASE", "DB_SYNC_REMOTE_FAILED", "DB_ES_REQUEST_FAILED",
+					"FILE_EXISTS", "FILE_LINK", "DOWNLOAD_LIMIT", "DOWNLOAD_PARTIAL":
 				default:
 					t.Fatalf("unexpected error response code %q", r.Error.Code)
 				}
@@ -93,7 +95,7 @@ func TestSharedProtocolFixture(t *testing.T) {
 		}
 		count++
 	}
-	if scanner.Err() != nil || count != 181 {
+	if scanner.Err() != nil || count != 189 {
 		t.Fatal(count, scanner.Err())
 	}
 }

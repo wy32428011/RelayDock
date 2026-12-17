@@ -147,7 +147,8 @@ func (s *Service) fileAction(ctx context.Context, method string, raw json.RawMes
 	case "files.download":
 		var p struct {
 			filePath
-			Token string `json:"token"`
+			Token     string `json:"token"`
+			Overwrite bool   `json:"overwrite"`
 		}
 		if err := rpc.Decode(raw, &p); err != nil {
 			return nil, err
@@ -157,7 +158,7 @@ func (s *Service) fileAction(ctx context.Context, method string, raw json.RawMes
 			return nil, localDestinationError()
 		}
 		apply = func(ctx context.Context, f *remoteFS, src string) (any, error) {
-			return okResult{OK: true}, f.download(ctx, src, p.Token)
+			return f.download(ctx, src, p.Token, p.Overwrite)
 		}
 	case "files.archive":
 		var p struct {
