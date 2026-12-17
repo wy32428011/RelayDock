@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import {
-  Activity, Archive, ArrowRightLeft, BarChart3, Bookmark, BookOpen, ChevronDown, ChevronRight, Clock3, Cloud, CloudDownload, CloudUpload, Code2,
-  Columns3, Copy, Database, Download, Edit3, Eye, FileBox, FileCode2, FileKey2, FileText, Folder, FolderGit2,
-  FolderTree, GitBranch, GitCompare, Hash, Key, KeyRound, Layers, LayoutGrid, Link2, ListChecks, Lock, Minimize2, PenTool,
-  Play, Plug, PlugZap, Plus, Radio, RefreshCw, RotateCcw, Search, Server, Shield, Sparkles,
+  Activity, Archive, ArrowRightLeft, BarChart3, Bookmark, BookOpen, Check, ChevronDown, ChevronRight, Clock3, Cloud, CloudDownload, CloudUpload, Code2,
+  Columns3, Copy, Database, Download, Edit3, Eye, FileBox, FileCode2, FileKey2, FileText, Folder, FolderGit2, FolderInput, FolderPlus,
+  FolderTree, GitBranch, GitCompare, Hash, Key, KeyRound, Layers, LayoutGrid, Link2, ListChecks, Lock, Minimize2, Palette, PenTool,
+  Play, PlugZap, Plus, Radio, RefreshCw, RotateCcw, Search, Server, Shield, Sparkles,
   Star, Table2, Terminal, Trash2, Upload, Users, Wrench, Zap,
 } from 'lucide-react';
 import type {
@@ -53,16 +53,42 @@ const TABLE_MAINTAIN_ACTIONS: readonly DbMaintainAction[] = dbMaintainActions.fi
   (a) => a === 'analyze' || a === 'optimize' || a === 'vacuum' || a === 'reindex' || a === 'check' || a === 'repair',
 );
 
+const DB_CONNECTION_COLOR_PRESETS: ReadonlyArray<{ hex: string; label: string }> = [
+  { hex: '#2f9e6f', label: '翡翠绿' },
+  { hex: '#3b82f6', label: '天空蓝' },
+  { hex: '#8b5cf6', label: '紫罗兰' },
+  { hex: '#d97706', label: '琥珀橙' },
+  { hex: '#dc2626', label: '警示红' },
+  { hex: '#0ea5e9', label: '青蓝色' },
+  { hex: '#64748b', label: '石板灰' },
+];
+
+function supportsCreateDatabase(engine: DbConnection['engine']): boolean {
+  return (
+    engine === 'mysql' ||
+    engine === 'mariadb' ||
+    engine === 'tidb' ||
+    engine === 'oceanbase_mysql' ||
+    engine === 'postgresql' ||
+    engine === 'kingbase' ||
+    engine === 'opengauss' ||
+    engine === 'mssql' ||
+    engine === 'clickhouse'
+  );
+}
+
 interface TreeMenuState {
   x: number;
   y: number;
   target:
+    | { type: 'group'; group: DbGroup }
     | { type: 'connection'; conn: DbConnection; session?: DbSessionSummary }
     | { type: 'database'; conn: DbConnection; database: string }
     | { type: 'schema'; conn: DbConnection; database: string; schema: string }
     | { type: 'category'; conn: DbConnection; database?: string; schema?: string; kind: DbObjectKind }
     | { type: 'object'; conn: DbConnection; database?: string; schema?: string; kind: DbObjectKind; name: string }
     | { type: 'saved_query'; query: DbSavedQuery }
+    | { type: 'backup_folder'; conn: DbConnection; database?: string }
     | { type: 'backup'; conn: DbConnection; database?: string; backup: DbBackupRecord };
 }
 
@@ -152,6 +178,13 @@ export interface DbExplorerSidebarProps {
   onDuplicateConnection: (conn: DbConnection) => void;
   onToggleReadOnly: (conn: DbConnection) => void;
   onDeleteConnection: (conn: DbConnection) => void;
+  onCreateDatabase?: (conn: DbConnection) => void;
+  onSetConnectionColor?: (conn: DbConnection, color: string) => void;
+  onMoveConnectionToFolder?: (conn: DbConnection) => void;
+  onRefreshConnection?: (conn: DbConnection) => void;
+  onCreateGroup?: () => void;
+  onEditGroup?: (group: DbGroup) => void;
+  onDeleteGroup?: (group: DbGroup) => void;
   onDeleteSavedQuery: (id: string) => void;
   onAddFavorite: (conn: DbConnection, kind: DbObjectKind, name: string, database?: string, schema?: string) => void;
   onDeleteFavorite: (id: string) => void;
@@ -171,6 +204,10 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
     expandedNodes, treeObjects, treeLoading, selectedNode, inspectedObject,
   } = props;
   const [menu, setMenu] = useState<TreeMenuState>();
+  const [menuPos, setMenuPos] = useState<{ x: number; y: number }>();
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [colorSubmenuOpen, setColorSubmenuOpen] = useState(false);
+  const [toolsSubmenuOpen, setToolsSubmenuOpen] = useState(false);
   const [opsSubmenuOpen, setOpsSubmenuOpen] = useState(false);
   const [maintainSubmenuOpen, setMaintainSubmenuOpen] = useState(false);
   const [profileFilter, setProfileFilter] = useState<DbProfileKind | 'all'>('all');
@@ -181,6 +218,9 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
     if (!menu) return;
     const dismiss = () => {
       setMenu(undefined);
+      setMenuPos(undefined);
+      setColorSubmenuOpen(false);
+      setToolsSubmenuOpen(false);
       setOpsSubmenuOpen(false);
       setMaintainSubmenuOpen(false);
     };
@@ -190,6 +230,15 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
       window.removeEventListener('click', dismiss);
       window.removeEventListener('keydown', dismiss);
     };
+  }, [menu]);
+
+  useLayoutEffect(() => {
+    if (!menu || !menuRef.current) return;
+    const rect = menuRef.current.getBoundingClientRect();
+    if (!rect.width && !rect.height) return;
+    const clampedX = Math.max(8, Math.min(menu.x, window.innerWidth - rect.width - 8));
+    const clampedY = Math.max(8, Math.min(menu.y, window.innerHeight - rect.height - 8));
+    setMenuPos((prev) => (prev && prev.x === clampedX && prev.y === clampedY ? prev : { x: clampedX, y: clampedY }));
   }, [menu]);
 
   const needle = searchQuery.trim().toLowerCase();
@@ -227,13 +276,14 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
   function openMenu(event: ReactMouseEvent, target: TreeMenuState['target']) {
     event.preventDefault();
     event.stopPropagation();
+    setColorSubmenuOpen(false);
+    setToolsSubmenuOpen(false);
     setOpsSubmenuOpen(false);
     setMaintainSubmenuOpen(false);
-    setMenu({
-      x: Math.min(event.clientX, window.innerWidth - 240),
-      y: Math.min(event.clientY, window.innerHeight - 360),
-      target,
-    });
+    const x = Math.max(8, Math.min(event.clientX, window.innerWidth - 240));
+    const y = Math.max(8, Math.min(event.clientY, window.innerHeight - 360));
+    setMenuPos({ x, y });
+    setMenu({ x, y, target });
   }
 
   function renderCategoryBranch(conn: DbConnection, database: string | undefined, schema: string | undefined, kind: DbObjectKind, label: string, Icon: typeof Table2, depth: number) {
@@ -384,6 +434,7 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
             props.onToggleNode(bkKey);
             if (!open) void props.onLoadBackups(conn, database);
           }}
+          onContextMenu={(e) => openMenu(e, { type: 'backup_folder', conn, database })}
         >
           <span className="db-tree-chevron">
             {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
@@ -601,7 +652,7 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
             {expanded ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
           </span>
           <span className={`db-status-dot${isOnline ? ' is-online' : ''}`} title={isOnline ? '已连接' : '未连接'} />
-          <Database size={14} aria-hidden="true" />
+          <Database size={14} aria-hidden="true" style={conn.color ? { color: conn.color } : undefined} />
           <span className="db-tree-label" title={`${conn.name} (${engineMeta.label})`}>{conn.name}</span>
           <span className="db-conn-icons">
             {isRemoteSqlite && <CloudDownload size={11} aria-hidden="true" className="db-icon-accent" />}
@@ -885,7 +936,12 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                   const open = expandedNodes[gKey] !== false;
                   return (
                     <li key={gKey} role="treeitem" aria-expanded={open}>
-                      <button type="button" className="db-tree-row db-group-row" onClick={() => props.onToggleNode(gKey)}>
+                      <button
+                        type="button"
+                        className="db-tree-row db-group-row"
+                        onClick={() => props.onToggleNode(gKey)}
+                        onContextMenu={(e) => openMenu(e, { type: 'group', group })}
+                      >
                         <span className="db-tree-chevron">
                           {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
                         </span>
@@ -1196,194 +1252,323 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
 
       {menu && (
         <div
+          ref={menuRef}
           className="db-context-menu"
           role="menu"
           aria-label="对象树上下文菜单"
-          style={{ left: menu.x, top: menu.y }}
+          style={{ left: menuPos?.x ?? menu.x, top: menuPos?.y ?? menu.y }}
           onClick={(e) => e.stopPropagation()}
         >
+          {menu.target.type === 'group' && (() => {
+            const { group } = menu.target;
+            return (
+              <>
+                <button type="button" role="menuitem" onClick={() => { props.onEditGroup?.(group); setMenu(undefined); }}>
+                  <Edit3 size={13} aria-hidden="true" />重命名文件夹…
+                </button>
+                <button type="button" role="menuitem" onClick={() => { props.onCreateGroup?.(); setMenu(undefined); }}>
+                  <FolderPlus size={13} aria-hidden="true" />新建文件夹…
+                </button>
+                <hr />
+                <button type="button" role="menuitem" className="is-danger" onClick={() => { props.onDeleteGroup?.(group); setMenu(undefined); }}>
+                  <Trash2 size={13} aria-hidden="true" />删除文件夹
+                </button>
+              </>
+            );
+          })()}
+
           {menu.target.type === 'connection' && (() => {
             const { conn, session } = menu.target;
             const hostId = conn.sshHostId ?? conn.sourceHostId;
             const linkedHost = hostId ? hostById.get(hostId) : undefined;
             const isRemoteSqlite = conn.engine === 'sqlite' && conn.transportMode === 'relaydock_host' && Boolean(conn.remoteFilePath);
+            const isRelational = getEngineMeta(conn.engine).isRelational;
+            const canCreateDb = supportsCreateDatabase(conn.engine);
+            const handleRefresh = () => {
+              if (props.onRefreshConnection) {
+                props.onRefreshConnection(conn);
+              } else if (conn.engine === 'elasticsearch') {
+                void props.onLoadEsIndices(conn);
+              } else if (conn.engine === 'sqlite') {
+                void props.onLoadChildren(conn, conn.databaseName || 'main', undefined, 'table');
+              } else if (conn.engine !== 'redis' && conn.engine !== 'dm') {
+                void props.onLoadChildren(conn, undefined, undefined, 'database');
+              }
+              setMenu(undefined);
+            };
             return (
               <>
                 {session ? (
                   <button type="button" role="menuitem" onClick={() => { void props.onDisconnect(conn); setMenu(undefined); }}>
-                    <Plug size={13} aria-hidden="true" />关闭连接
+                    <Database size={13} aria-hidden="true" />关闭连接
                   </button>
                 ) : (
                   <button type="button" role="menuitem" onClick={() => { void props.onConnect(conn); setMenu(undefined); }}>
                     <PlugZap size={13} aria-hidden="true" />打开连接
                   </button>
                 )}
+                {isRelational ? (
+                  <button type="button" role="menuitem" onClick={() => { props.onOpenNewQuery(conn); setMenu(undefined); }}>
+                    <Terminal size={13} aria-hidden="true" />新建查询
+                  </button>
+                ) : conn.engine === 'mongodb' ? (
+                  <button type="button" role="menuitem" onClick={() => { props.onOpenMongo(conn, conn.databaseName || 'admin', undefined, 'documents'); setMenu(undefined); }}>
+                    <Code2 size={13} aria-hidden="true" />打开 MongoDB 工作台
+                  </button>
+                ) : conn.engine === 'elasticsearch' ? (
+                  <button type="button" role="menuitem" onClick={() => { props.onOpenEs(conn, undefined, 'health'); setMenu(undefined); }}>
+                    <Activity size={13} aria-hidden="true" />打开集群健康概览
+                  </button>
+                ) : (
+                  <button type="button" role="menuitem" onClick={() => { props.onOpenRedisDb(conn, conn.options?.redis?.db ?? 0, 'browse'); setMenu(undefined); }}>
+                    <Key size={13} aria-hidden="true" />打开 Redis 控制台
+                  </button>
+                )}
+                {canCreateDb && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={conn.readOnly}
+                    title={conn.readOnly ? '已开启只读保护锁，请先关闭后再新建数据库' : undefined}
+                    onClick={() => { props.onCreateDatabase?.(conn); setMenu(undefined); }}
+                  >
+                    <Plus size={13} aria-hidden="true" />新建数据库…
+                  </button>
+                )}
+                <hr />
                 <button type="button" role="menuitem" onClick={() => { props.onEditConnection(conn); setMenu(undefined); }}>
-                  <Edit3 size={13} aria-hidden="true" />编辑连接
+                  <Edit3 size={13} aria-hidden="true" />编辑连接…
+                </button>
+                <div
+                  className="db-submenu-anchor"
+                  onMouseEnter={() => { setColorSubmenuOpen(true); setToolsSubmenuOpen(false); setOpsSubmenuOpen(false); }}
+                  onMouseLeave={() => setColorSubmenuOpen(false)}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-haspopup="menu"
+                    aria-expanded={colorSubmenuOpen}
+                    onClick={() => setColorSubmenuOpen((v) => !v)}
+                  >
+                    <Palette size={13} aria-hidden="true" />颜色
+                    <ChevronRight size={12} className="db-menu-right" aria-hidden="true" />
+                  </button>
+                  {colorSubmenuOpen && (
+                    <div className="db-context-submenu" role="menu" aria-label="连接颜色选项">
+                      {DB_CONNECTION_COLOR_PRESETS.map((preset) => {
+                        const active = conn.color?.toLowerCase() === preset.hex;
+                        return (
+                          <button
+                            key={preset.hex}
+                            type="button"
+                            role="menuitem"
+                            onClick={() => { props.onSetConnectionColor?.(conn, preset.hex); setMenu(undefined); }}
+                          >
+                            <span className="db-color-swatch-dot" style={{ backgroundColor: preset.hex }} aria-hidden="true" />
+                            <span>{preset.label}</span>
+                            {active && <Check size={12} className="db-menu-right" aria-hidden="true" />}
+                          </button>
+                        );
+                      })}
+                      <hr />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => { props.onSetConnectionColor?.(conn, ''); setMenu(undefined); }}
+                      >
+                        <span className="db-color-swatch-dot is-default" aria-hidden="true" />
+                        <span>默认（环境色标）</span>
+                        {!conn.color && <Check size={12} className="db-menu-right" aria-hidden="true" />}
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <button type="button" role="menuitem" onClick={() => { props.onMoveConnectionToFolder?.(conn); setMenu(undefined); }}>
+                  <FolderInput size={13} aria-hidden="true" />移动到文件夹…
+                </button>
+                <button type="button" role="menuitem" onClick={() => { props.onToggleReadOnly(conn); setMenu(undefined); }}>
+                  <Lock size={13} aria-hidden="true" />{conn.readOnly ? '关闭只读保护锁' : '开启只读保护锁 (防误写)'}
                 </button>
                 <button type="button" role="menuitem" onClick={() => { props.onDuplicateConnection(conn); setMenu(undefined); }}>
                   <Copy size={13} aria-hidden="true" />复制连接
                 </button>
-                <button type="button" role="menuitem" onClick={() => { props.onToggleReadOnly(conn); setMenu(undefined); }}>
-                  <Lock size={13} aria-hidden="true" />{conn.readOnly ? '关闭只读模式' : '切换为只读模式'}
+                <button type="button" role="menuitem" onClick={handleRefresh}>
+                  <RefreshCw size={13} aria-hidden="true" />刷新
                 </button>
-                {isRemoteSqlite && (
-                  <>
-                    <hr />
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenRemoteSqliteSync(conn, 'pull'); setMenu(undefined); }}>
-                      <CloudDownload size={13} aria-hidden="true" />拉取远端快照 (Pull)
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenRemoteSqliteSync(conn, 'push'); setMenu(undefined); }}>
-                      <CloudUpload size={13} aria-hidden="true" />推送回远端 (Push)
-                    </button>
-                  </>
-                )}
-                <hr />
-                {getEngineMeta(conn.engine).isRelational ? (
-                  <>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenNewQuery(conn); setMenu(undefined); }}>
-                      <FileCode2 size={13} aria-hidden="true" />新建查询
-                    </button>
-                    {props.onOpenConsole && conn.engine !== 'dm' && (
-                      <button type="button" role="menuitem" onClick={() => { props.onOpenConsole?.(conn, conn.databaseName); setMenu(undefined); }}>
-                        <Terminal size={13} aria-hidden="true" />命令行界面 (Console)
-                      </button>
-                    )}
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenNewQuery(conn, undefined, undefined, '', undefined, false, 'builder'); setMenu(undefined); }}>
-                      <Layers size={13} aria-hidden="true" />查询创建工具
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenDesigner(conn, 'table', undefined, conn.databaseName, undefined, true); setMenu(undefined); }}>
-                      <PenTool size={13} aria-hidden="true" />新建表（设计器）…
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenImportWizard(conn, conn.databaseName); setMenu(undefined); }}>
-                      <Upload size={13} aria-hidden="true" />导入向导…
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenExportWizard(conn, conn.databaseName); setMenu(undefined); }}>
-                      <Download size={13} aria-hidden="true" />导出向导…
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenBackupRestore(conn, conn.databaseName, 'backup'); setMenu(undefined); }}>
-                      <Archive size={13} aria-hidden="true" />备份与还原…
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onSqlJob('dump_sql', conn); setMenu(undefined); }}>
-                      <FileText size={13} aria-hidden="true" />转储 SQL 文件…
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onSqlJob('run_sql_file', conn); setMenu(undefined); }}>
-                      <Play size={13} aria-hidden="true" />运行 SQL 文件…
-                    </button>
-                    <hr />
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenSyncTransfer('transfer', conn, conn.databaseName); setMenu(undefined); }}>
-                      <ArrowRightLeft size={13} aria-hidden="true" />数据传输…
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenSyncTransfer('schema_sync', conn, conn.databaseName); setMenu(undefined); }}>
-                      <GitCompare size={13} aria-hidden="true" />结构同步 (Schema Diff)…
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenSyncTransfer('data_sync', conn, conn.databaseName); setMenu(undefined); }}>
-                      <GitCompare size={13} aria-hidden="true" />数据同步 (Data Diff)…
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenDataGen(conn, conn.databaseName); setMenu(undefined); }}>
-                      <Sparkles size={13} aria-hidden="true" />外键拓扑数据生成…
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenModeler({ reverseTarget: { connectionId: conn.id, database: conn.databaseName } }); setMenu(undefined); }}>
-                      <LayoutGrid size={13} aria-hidden="true" />逆向工程到 ER 模型…
-                    </button>
-                    {props.onOpenDocGenerator && conn.engine !== 'dm' && (
-                      <button type="button" role="menuitem" onClick={() => { props.onOpenDocGenerator?.(conn, conn.databaseName); setMenu(undefined); }}>
-                        <BookOpen size={13} aria-hidden="true" />生成数据库文档 (.docx/PDF/HTML/MD/XLSX)…
-                      </button>
-                    )}
-                  </>
-                ) : conn.engine === 'mongodb' ? (
-                  <>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenMongo(conn, conn.databaseName || 'admin', undefined, 'documents'); setMenu(undefined); }}>
-                      <Code2 size={13} aria-hidden="true" />打开 MongoDB 工作台
-                    </button>
-                    {props.onOpenConsole && (
-                      <button type="button" role="menuitem" onClick={() => { props.onOpenConsole?.(conn, conn.databaseName || 'admin'); setMenu(undefined); }}>
-                        <Terminal size={13} aria-hidden="true" />命令行界面 (Console)
-                      </button>
-                    )}
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenMongo(conn, conn.databaseName || 'admin', undefined, 'gridfs'); setMenu(undefined); }}>
-                      <FileBox size={13} aria-hidden="true" />打开 GridFS 文件桶
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenBackupRestore(conn, conn.databaseName, 'backup'); setMenu(undefined); }}>
-                      <Archive size={13} aria-hidden="true" />备份与还原…
-                    </button>
-                  </>
-                ) : conn.engine === 'elasticsearch' ? (
-                  <>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenEs(conn, undefined, 'health'); setMenu(undefined); }}>
-                      <Activity size={13} aria-hidden="true" />打开集群健康概览
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenEs(conn, undefined, 'indices'); setMenu(undefined); }}>
-                      <Database size={13} aria-hidden="true" />索引与映射管理
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenEs(conn, undefined, 'search'); setMenu(undefined); }}>
-                      <Search size={13} aria-hidden="true" />DSL 检索控制台
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenEs(conn, undefined, 'rest'); setMenu(undefined); }}>
-                      <Terminal size={13} aria-hidden="true" />REST 控制台
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { void props.onLoadEsIndices(conn); setMenu(undefined); }}>
-                      <RefreshCw size={13} aria-hidden="true" />刷新索引列表
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenRedisDb(conn, conn.options?.redis?.db ?? 0, 'browse'); setMenu(undefined); }}>
-                      <Key size={13} aria-hidden="true" />打开 Redis 控制台
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenRedisDb(conn, conn.options?.redis?.db ?? 0, 'pubsub'); setMenu(undefined); }}>
-                      <Radio size={13} aria-hidden="true" />打开 Pub/Sub 面板
-                    </button>
-                  </>
-                )}
                 {conn.engine !== 'elasticsearch' && conn.engine !== 'dm' && (
                   <>
-                    <hr />
                     <button type="button" role="menuitem" onClick={() => { props.onOpenMonitor(conn); setMenu(undefined); }}>
                       <Activity size={13} aria-hidden="true" />服务器监控
                     </button>
                     <button type="button" role="menuitem" onClick={() => { props.onOpenUserAdmin(conn); setMenu(undefined); }}>
                       <Users size={13} aria-hidden="true" />{conn.engine === 'redis' ? 'Redis ACL 管理' : '用户与权限管理'}
                     </button>
-                    <button type="button" role="menuitem" onClick={() => { props.onOpenGlobalSearch([conn.id]); setMenu(undefined); }}>
-                      <Search size={13} aria-hidden="true" />在此连接中全局搜索…
+                  </>
+                )}
+                <hr />
+                {(isRelational || conn.engine === 'mongodb') && (
+                  <>
+                    {isRelational && (
+                      <button type="button" role="menuitem" onClick={() => { props.onOpenBackupRestore(conn, conn.databaseName, 'restore', 'execute'); setMenu(undefined); }}>
+                        <RotateCcw size={13} aria-hidden="true" />还原备份 (含 Navicat .nb3)…
+                      </button>
+                    )}
+                    <button type="button" role="menuitem" onClick={() => { props.onOpenBackupRestore(conn, conn.databaseName, 'backup'); setMenu(undefined); }}>
+                      <Archive size={13} aria-hidden="true" />备份与还原…
                     </button>
                   </>
                 )}
-                {linkedHost && (
-                  <>
-                    <hr />
-                    <div
-                      className="db-submenu-anchor"
-                      onMouseEnter={() => setOpsSubmenuOpen(true)}
-                      onMouseLeave={() => setOpsSubmenuOpen(false)}
-                    >
-                      <button type="button" role="menuitem" aria-haspopup="menu" aria-expanded={opsSubmenuOpen} onClick={() => setOpsSubmenuOpen((v) => !v)}>
-                        <Server size={13} aria-hidden="true" />运维联动<ChevronRight size={12} className="db-menu-right" aria-hidden="true" />
-                      </button>
-                      {opsSubmenuOpen && (
-                        <div className="db-context-submenu" role="menu">
-                          <button type="button" role="menuitem" onClick={() => { props.onOpenHostTerminal(linkedHost.id); setMenu(undefined); }}>
-                            <Terminal size={13} aria-hidden="true" />打开主机终端
+                <div
+                  className="db-submenu-anchor"
+                  onMouseEnter={() => { setToolsSubmenuOpen(true); setColorSubmenuOpen(false); setOpsSubmenuOpen(false); }}
+                  onMouseLeave={() => setToolsSubmenuOpen(false)}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-haspopup="menu"
+                    aria-expanded={toolsSubmenuOpen}
+                    onClick={() => setToolsSubmenuOpen((v) => !v)}
+                  >
+                    <Wrench size={13} aria-hidden="true" />工具与同步
+                    <ChevronRight size={12} className="db-menu-right" aria-hidden="true" />
+                  </button>
+                  {toolsSubmenuOpen && (
+                    <div className="db-context-submenu" role="menu" aria-label="数据库工具与同步">
+                      {isRelational ? (
+                        <>
+                          {props.onOpenConsole && conn.engine !== 'dm' && (
+                            <button type="button" role="menuitem" onClick={() => { props.onOpenConsole?.(conn, conn.databaseName); setMenu(undefined); }}>
+                              <Terminal size={13} aria-hidden="true" />命令行界面 (Console)
+                            </button>
+                          )}
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenNewQuery(conn, undefined, undefined, '', undefined, false, 'builder'); setMenu(undefined); }}>
+                            <Layers size={13} aria-hidden="true" />查询创建工具
                           </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              props.onOpenHostFiles(linkedHost.id, suggestConfigPathForEngine(conn.engine, linkedHost.os));
-                              setMenu(undefined);
-                            }}
-                          >
-                            <FileCode2 size={13} aria-hidden="true" />编辑远端配置
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenDesigner(conn, 'table', undefined, conn.databaseName, undefined, true); setMenu(undefined); }}>
+                            <PenTool size={13} aria-hidden="true" />新建表（设计器）…
                           </button>
-                          <button type="button" role="menuitem" onClick={() => { props.onFocusHostOverview(linkedHost.id); setMenu(undefined); }}>
-                            <Server size={13} aria-hidden="true" />查看主机组件
+                          <hr />
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenImportWizard(conn, conn.databaseName); setMenu(undefined); }}>
+                            <Upload size={13} aria-hidden="true" />导入向导…
                           </button>
-                        </div>
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenExportWizard(conn, conn.databaseName); setMenu(undefined); }}>
+                            <Download size={13} aria-hidden="true" />导出向导…
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => { props.onSqlJob('dump_sql', conn); setMenu(undefined); }}>
+                            <FileText size={13} aria-hidden="true" />转储 SQL 文件…
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => { props.onSqlJob('run_sql_file', conn); setMenu(undefined); }}>
+                            <Play size={13} aria-hidden="true" />运行 SQL / .nb3 文件…
+                          </button>
+                          {isRemoteSqlite && (
+                            <>
+                              <hr />
+                              <button type="button" role="menuitem" onClick={() => { props.onOpenRemoteSqliteSync(conn, 'pull'); setMenu(undefined); }}>
+                                <CloudDownload size={13} aria-hidden="true" />拉取远端快照 (Pull)
+                              </button>
+                              <button type="button" role="menuitem" onClick={() => { props.onOpenRemoteSqliteSync(conn, 'push'); setMenu(undefined); }}>
+                                <CloudUpload size={13} aria-hidden="true" />推送回远端 (Push)
+                              </button>
+                            </>
+                          )}
+                          <hr />
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenSyncTransfer('transfer', conn, conn.databaseName); setMenu(undefined); }}>
+                            <ArrowRightLeft size={13} aria-hidden="true" />数据传输…
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenSyncTransfer('schema_sync', conn, conn.databaseName); setMenu(undefined); }}>
+                            <GitCompare size={13} aria-hidden="true" />结构同步 (Schema Diff)…
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenSyncTransfer('data_sync', conn, conn.databaseName); setMenu(undefined); }}>
+                            <GitCompare size={13} aria-hidden="true" />数据同步 (Data Diff)…
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenDataGen(conn, conn.databaseName); setMenu(undefined); }}>
+                            <Sparkles size={13} aria-hidden="true" />外键拓扑数据生成…
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenModeler({ reverseTarget: { connectionId: conn.id, database: conn.databaseName } }); setMenu(undefined); }}>
+                            <LayoutGrid size={13} aria-hidden="true" />逆向工程到 ER 模型…
+                          </button>
+                          {conn.engine !== 'dm' && (
+                            <button type="button" role="menuitem" onClick={() => { props.onOpenGlobalSearch([conn.id]); setMenu(undefined); }}>
+                              <Search size={13} aria-hidden="true" />在此连接中全局搜索…
+                            </button>
+                          )}
+                        </>
+                      ) : conn.engine === 'mongodb' ? (
+                        <>
+                          {props.onOpenConsole && (
+                            <button type="button" role="menuitem" onClick={() => { props.onOpenConsole?.(conn, conn.databaseName || 'admin'); setMenu(undefined); }}>
+                              <Terminal size={13} aria-hidden="true" />命令行界面 (Console)
+                            </button>
+                          )}
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenMongo(conn, conn.databaseName || 'admin', undefined, 'gridfs'); setMenu(undefined); }}>
+                            <FileBox size={13} aria-hidden="true" />打开 GridFS 文件桶
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenGlobalSearch([conn.id]); setMenu(undefined); }}>
+                            <Search size={13} aria-hidden="true" />在此连接中全局搜索…
+                          </button>
+                        </>
+                      ) : conn.engine === 'elasticsearch' ? (
+                        <>
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenEs(conn, undefined, 'indices'); setMenu(undefined); }}>
+                            <Database size={13} aria-hidden="true" />索引与映射管理
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenEs(conn, undefined, 'search'); setMenu(undefined); }}>
+                            <Search size={13} aria-hidden="true" />DSL 检索控制台
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenEs(conn, undefined, 'rest'); setMenu(undefined); }}>
+                            <Terminal size={13} aria-hidden="true" />REST 控制台
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenRedisDb(conn, conn.options?.redis?.db ?? 0, 'pubsub'); setMenu(undefined); }}>
+                            <Radio size={13} aria-hidden="true" />打开 Pub/Sub 面板
+                          </button>
+                          <button type="button" role="menuitem" onClick={() => { props.onOpenGlobalSearch([conn.id]); setMenu(undefined); }}>
+                            <Search size={13} aria-hidden="true" />在此连接中全局搜索…
+                          </button>
+                        </>
                       )}
                     </div>
-                  </>
+                  )}
+                </div>
+                {isRelational && props.onOpenDocGenerator && conn.engine !== 'dm' && (
+                  <button type="button" role="menuitem" onClick={() => { props.onOpenDocGenerator?.(conn, conn.databaseName); setMenu(undefined); }}>
+                    <BookOpen size={13} aria-hidden="true" />生成数据库文档 (.docx/PDF/HTML/MD/XLSX)…
+                  </button>
+                )}
+                {linkedHost && (
+                  <div
+                    className="db-submenu-anchor"
+                    onMouseEnter={() => { setOpsSubmenuOpen(true); setColorSubmenuOpen(false); setToolsSubmenuOpen(false); }}
+                    onMouseLeave={() => setOpsSubmenuOpen(false)}
+                  >
+                    <button type="button" role="menuitem" aria-haspopup="menu" aria-expanded={opsSubmenuOpen} onClick={() => setOpsSubmenuOpen((v) => !v)}>
+                      <Server size={13} aria-hidden="true" />运维联动<ChevronRight size={12} className="db-menu-right" aria-hidden="true" />
+                    </button>
+                    {opsSubmenuOpen && (
+                      <div className="db-context-submenu" role="menu">
+                        <button type="button" role="menuitem" onClick={() => { props.onOpenHostTerminal(linkedHost.id); setMenu(undefined); }}>
+                          <Terminal size={13} aria-hidden="true" />打开主机终端
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            props.onOpenHostFiles(linkedHost.id, suggestConfigPathForEngine(conn.engine, linkedHost.os));
+                            setMenu(undefined);
+                          }}
+                        >
+                          <FileCode2 size={13} aria-hidden="true" />编辑远端配置
+                        </button>
+                        <button type="button" role="menuitem" onClick={() => { props.onFocusHostOverview(linkedHost.id); setMenu(undefined); }}>
+                          <Server size={13} aria-hidden="true" />查看主机组件
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 )}
                 <hr />
                 <button type="button" role="menuitem" className="is-danger" onClick={() => { props.onDeleteConnection(conn); setMenu(undefined); }}>
@@ -1442,6 +1627,7 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
             const database = menu.target.database;
             const schema = menu.target.type === 'schema' ? menu.target.schema : undefined;
             const isOracleFamily = conn.engine === 'oracle' || conn.engine === 'oceanbase_oracle';
+            const canCreateDb = menu.target.type === 'database' && supportsCreateDatabase(conn.engine);
             return (
               <>
                 {conn.engine === 'mongodb' ? (
@@ -1473,6 +1659,17 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                     <button type="button" role="menuitem" onClick={() => { props.onOpenNewQuery(conn, database, schema); setMenu(undefined); }}>
                       <FileCode2 size={13} aria-hidden="true" />新建查询
                     </button>
+                    {canCreateDb && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={conn.readOnly}
+                        title={conn.readOnly ? '已开启只读保护锁，请先关闭后再新建数据库' : undefined}
+                        onClick={() => { props.onCreateDatabase?.(conn); setMenu(undefined); }}
+                      >
+                        <Plus size={13} aria-hidden="true" />新建数据库…
+                      </button>
+                    )}
                     {props.onOpenConsole && conn.engine !== 'dm' && (
                       <button type="button" role="menuitem" onClick={() => { props.onOpenConsole?.(conn, database, schema); setMenu(undefined); }}>
                         <Terminal size={13} aria-hidden="true" />命令行界面 (Console)
@@ -1536,6 +1733,11 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                     )}
                   </>
                 )}
+                {conn.engine !== 'mongodb' && (
+                  <button type="button" role="menuitem" onClick={() => { props.onOpenBackupRestore(conn, database, 'restore', 'execute'); setMenu(undefined); }}>
+                    <RotateCcw size={13} aria-hidden="true" />还原备份 (含 Navicat .nb3)…
+                  </button>
+                )}
                 <button type="button" role="menuitem" onClick={() => { props.onOpenBackupRestore(conn, database, 'backup'); setMenu(undefined); }}>
                   <Archive size={13} aria-hidden="true" />备份与还原…
                 </button>
@@ -1545,7 +1747,7 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                       <FileText size={13} aria-hidden="true" />转储 SQL 文件…
                     </button>
                     <button type="button" role="menuitem" onClick={() => { props.onSqlJob('run_sql_file', conn, database); setMenu(undefined); }}>
-                      <Play size={13} aria-hidden="true" />运行 SQL 文件…
+                      <Play size={13} aria-hidden="true" />运行 SQL / .nb3 文件…
                     </button>
                   </>
                 )}
@@ -1737,6 +1939,23 @@ export function DbExplorerSidebar(props: DbExplorerSidebarProps) {
                 )}
                 <button type="button" role="menuitem" className="is-danger" onClick={() => { props.onObjectAction('drop', conn, kind, name, database, schema); setMenu(undefined); }}>
                   <Trash2 size={13} aria-hidden="true" />删除对象 (DROP)…
+                </button>
+              </>
+            );
+          })()}
+
+          {menu.target.type === 'backup_folder' && (() => {
+            const { conn, database } = menu.target;
+            return (
+              <>
+                <button type="button" role="menuitem" onClick={() => { props.onOpenBackupRestore(conn, database, 'backup'); setMenu(undefined); }}>
+                  <Archive size={13} aria-hidden="true" />新建备份…
+                </button>
+                <button type="button" role="menuitem" onClick={() => { props.onOpenBackupRestore(conn, database, 'restore', 'execute'); setMenu(undefined); }}>
+                  <RotateCcw size={13} aria-hidden="true" />还原备份 (含 Navicat .nb3)…
+                </button>
+                <button type="button" role="menuitem" onClick={() => { void props.onLoadBackups(conn, database); setMenu(undefined); }}>
+                  <RefreshCw size={13} aria-hidden="true" />刷新备份列表
                 </button>
               </>
             );

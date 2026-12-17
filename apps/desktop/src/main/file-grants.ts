@@ -410,6 +410,11 @@ export class FileGrants {
         const source = await this.take(params.fileToken, scope, ['dbDataImport'], false);
         return { ...params, fileToken: source.file };
       }
+      case 'db.backup.inspectFile': {
+        // Keep grant alive so BackupRestoreModal / SqlJobModal can follow up with db.job.validate/start.
+        const source = await this.take(params.fileToken, scope, ['dbRestoreFile', 'dbSqlOpen'], false);
+        return { ...params, fileToken: source.file };
+      }
       case 'db.mongo.gridfs.upload': {
         const source = await this.take(params.fileToken, scope, ['dbBlobImport', 'dbDataImport'], true);
         return { ...params, fileToken: source.file };

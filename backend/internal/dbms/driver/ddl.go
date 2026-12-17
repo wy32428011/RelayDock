@@ -46,32 +46,40 @@ func PreviewDDL(d Dialect, spec DDLChangeSpec) (DDLPreview, error) {
 		if engine == "sqlite" {
 			return DDLPreview{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "SQLite 为单文件数据库，请通过新建连接创建 SQLite 文件")
 		}
-		if engine == "oracle" {
-			return DDLPreview{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "Oracle 请使用新建 Schema/用户（create_schema）或 DBA 工具创建数据库")
+		if engine == "oracle" || engine == "dm" {
+			return DDLPreview{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "当前引擎请使用新建 Schema/用户（create_schema）或 DBA 工具创建数据库")
+		}
+		cs := strings.TrimSpace(spec.Charset)
+		col := strings.TrimSpace(spec.Collation)
+		if err := validateCharsetOrCollation(cs); err != nil {
+			return DDLPreview{}, err
+		}
+		if err := validateCharsetOrCollation(col); err != nil {
+			return DDLPreview{}, err
 		}
 		var b strings.Builder
 		b.WriteString("CREATE DATABASE ")
-		if spec.IfNotExists && (engine == "mysql" || engine == "mariadb") {
+		if spec.IfNotExists && (engine == "mysql" || engine == "mariadb" || engine == "clickhouse") {
 			b.WriteString("IF NOT EXISTS ")
 		}
 		b.WriteString(d.QuoteIdent(name))
 		switch engine {
 		case "mysql", "mariadb":
-			if cs := strings.TrimSpace(spec.Charset); cs != "" {
+			if cs != "" {
 				b.WriteString(" CHARACTER SET " + cs)
 			}
-			if col := strings.TrimSpace(spec.Collation); col != "" {
+			if col != "" {
 				b.WriteString(" COLLATE " + col)
 			}
 		case "postgresql":
-			if cs := strings.TrimSpace(spec.Charset); cs != "" {
+			if cs != "" {
 				b.WriteString(" ENCODING " + d.FormatLiteral(cs))
 			}
-			if col := strings.TrimSpace(spec.Collation); col != "" {
+			if col != "" {
 				b.WriteString(" LC_COLLATE " + d.FormatLiteral(col))
 			}
 		case "mssql":
-			if col := strings.TrimSpace(spec.Collation); col != "" {
+			if col != "" {
 				b.WriteString(" COLLATE " + col)
 			}
 		}
@@ -85,14 +93,22 @@ func PreviewDDL(d Dialect, spec DDLChangeSpec) (DDLPreview, error) {
 		if engine == "sqlite" {
 			return DDLPreview{}, rpc.Error("DB_ENGINE_UNSUPPORTED", "SQLite 不支持 ALTER DATABASE")
 		}
+		cs := strings.TrimSpace(spec.Charset)
+		col := strings.TrimSpace(spec.Collation)
+		if err := validateCharsetOrCollation(cs); err != nil {
+			return DDLPreview{}, err
+		}
+		if err := validateCharsetOrCollation(col); err != nil {
+			return DDLPreview{}, err
+		}
 		switch engine {
 		case "mysql", "mariadb":
 			var b strings.Builder
 			b.WriteString("ALTER DATABASE " + d.QuoteIdent(name))
-			if cs := strings.TrimSpace(spec.Charset); cs != "" {
+			if cs != "" {
 				b.WriteString(" CHARACTER SET " + cs)
 			}
-			if col := strings.TrimSpace(spec.Collation); col != "" {
+			if col != "" {
 				b.WriteString(" COLLATE " + col)
 			}
 			preview.Statements = append(preview.Statements, b.String())
@@ -107,7 +123,7 @@ func PreviewDDL(d Dialect, spec DDLChangeSpec) (DDLPreview, error) {
 			if strings.TrimSpace(spec.NewName) != "" {
 				preview.Statements = append(preview.Statements, fmt.Sprintf("ALTER DATABASE %s MODIFY NAME = %s", d.QuoteIdent(name), d.QuoteIdent(spec.NewName)))
 			}
-			if col := strings.TrimSpace(spec.Collation); col != "" {
+			if col != "" {
 				preview.Statements = append(preview.Statements, fmt.Sprintf("ALTER DATABASE %s COLLATE %s", d.QuoteIdent(name), col))
 			}
 		default:
@@ -1821,7 +1837,18 @@ var (
 	reTriggerBeginBody    = regexp.MustCompile(`(?is)\b(?:BEGIN|DECLARE|CALL)\b`)
 	reTriggerWhenClause   = regexp.MustCompile(`(?is)\bWHEN\s+(.+?)\s*$`)
 	reEventDoPrefix       = regexp.MustCompile(`(?is)^\s*DO\s+`)
+	reCharsetOrCollation  = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 )
+
+func validateCharsetOrCollation(val string) error {
+	if val == "" {
+		return nil
+	}
+	if !reCharsetOrCollation.MatchString(val) {
+		return rpc.Error("BAD_PARAMS", "字符集或排序规则名称包含非法字符")
+	}
+	return nil
+}
 
 // StripEventDoPrefix strips a redundant leading "DO " keyword from MySQL/MariaDB event bodies.
 func StripEventDoPrefix(raw string) string {

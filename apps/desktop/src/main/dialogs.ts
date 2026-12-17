@@ -88,11 +88,12 @@ export const openDialogOptions: Record<DialogReadPurpose | DialogDirectoryPurpos
     ],
   },
   dbSqlOpen: {
-    title: '选择 SQL 脚本文件',
-    buttonLabel: '打开 SQL',
+    title: '选择 SQL 脚本或 Navicat 备份文件',
+    buttonLabel: '打开文件',
     properties: ['openFile'],
     filters: [
-      { name: 'SQL 脚本', extensions: ['sql', 'ddl', 'dml', 'txt'] },
+      { name: 'SQL 脚本与 Navicat 备份', extensions: ['sql', 'nb3', 'gz', 'ddl', 'dml', 'txt'] },
+      { name: 'Navicat 备份文件 (*.nb3)', extensions: ['nb3'] },
       { name: '所有文件', extensions: ['*'] },
     ],
   },
@@ -112,11 +113,13 @@ export const openDialogOptions: Record<DialogReadPurpose | DialogDirectoryPurpos
     filters: [{ name: '所有文件', extensions: ['*'] }],
   },
   dbRestoreFile: {
-    title: '选择数据库备份或转储文件',
+    title: '选择数据库备份或 Navicat 备份文件',
     buttonLabel: '选择备份文件',
     properties: ['openFile'],
     filters: [
-      { name: '数据库备份与转储', extensions: ['sql', 'gz', 'zip', 'tar', 'bak', 'dump', 'dmp', 'rdbak'] },
+      { name: '数据库备份与 Navicat 归档', extensions: ['nb3', 'sql', 'gz', 'db', 'sqlite', 'sqlite3', 'zip', 'tar', 'bak', 'dump', 'dmp', 'rdbak'] },
+      { name: 'Navicat 备份文件 (*.nb3)', extensions: ['nb3'] },
+      { name: 'SQL / Gzip 备份 (*.sql, *.sql.gz)', extensions: ['sql', 'gz'] },
       { name: '所有文件', extensions: ['*'] },
     ],
   },

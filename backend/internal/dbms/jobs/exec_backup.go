@@ -323,16 +323,28 @@ func (m *Manager) executeRestore(ctx context.Context, rj *runningJob, job state.
 		return nil, 0, err
 	}
 
-	isSQLitePhysical, magicErr := isSQLitePhysicalBackup(sourcePath, backupFormat)
-	if magicErr != nil {
-		return nil, 0, magicErr
-	}
-
 	var filterObjs []string
 	if spec.RestoreOptions != nil && len(spec.RestoreOptions.Objects) > 0 {
 		filterObjs = spec.RestoreOptions.Objects
 	} else if len(spec.Objects) > 0 {
 		filterObjs = spec.Objects
+	}
+
+	isNB3, nb3Err := IsNavicatNB3File(sourcePath)
+	if nb3Err != nil {
+		return nil, 0, nb3Err
+	}
+	if isNB3 {
+		if mode == "extract_sql" {
+			summary, exErr := m.executeExtractNavicatNB3(ctx, job, spec, sourcePath, filterObjs, dropExisting)
+			return summary, 0, exErr
+		}
+		return m.executeRestoreNavicatNB3(ctx, rj, job, spec, sourcePath, filterObjs, dropExisting)
+	}
+
+	isSQLitePhysical, magicErr := isSQLitePhysicalBackup(sourcePath, backupFormat)
+	if magicErr != nil {
+		return nil, 0, magicErr
 	}
 
 	if mode == "extract_sql" {

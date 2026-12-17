@@ -700,13 +700,13 @@ test('fault mappings provide clear Simplified Chinese messages for terminal and 
   assert.notEqual(unknownTerminal.message, '操作未完成，请检查输入、连接和访问权限。');
 });
 
-test('preload whitelists cover all 231 coreMethods (167 db.*, 4 security.*), 17 electronMethods, 30 eventTopics, and transferMethods', () => {
-  assert.equal(coreMethods.length, 231);
-  assert.equal(coreMethods.filter(method => method.startsWith('db.')).length, 167);
+test('preload whitelists cover all 232 coreMethods (168 db.*, 4 security.*), 17 electronMethods, 30 eventTopics, and transferMethods', () => {
+  assert.equal(coreMethods.length, 232);
+  assert.equal(coreMethods.filter(method => method.startsWith('db.')).length, 168);
   assert.equal(coreMethods.filter(method => method.startsWith('security.')).length, 4);
   assert.equal(electronMethods.length, 17);
   assert.equal(desktopMethods.length, 17);
-  assert.equal(allowedMethods.length, 248);
+  assert.equal(allowedMethods.length, 249);
   assert.equal(eventTopics.length, 30);
   assert.equal(allowedEventTopics.length, 30);
   assert.equal(mainProcessEventTopics.length, 4);
@@ -1917,7 +1917,7 @@ test('FileGrants translates all DB file token fields with strict purpose checks 
   }
 }));
 
-test('notify.show, dialog binary/PDF exports, and all 167 db.* methods enforce strict runtime parameter validation', () => {
+test('notify.show, dialog binary/PDF exports, and all 168 db.* methods enforce strict runtime parameter validation', () => {
   const validToken = 'a'.repeat(43);
 
   // notify.show
@@ -1930,7 +1930,7 @@ test('notify.show, dialog binary/PDF exports, and all 167 db.* methods enforce s
   assert.throws(() => validate('notify.show', { title: 'ok', body: 'bad\x1b[31m' }), code('BAD_PARAMS'));
   assert.throws(() => validate('notify.show', { title: 'ok', body: 'ok', icon: '/etc/passwd' }), code('BAD_PARAMS'));
 
-  // Positive coverage of all 167 db.* methods (59 Phase 1 + 21 Phase 2 + 17 Phase 3 + 32 Phase 4 + 14 Phase 5 + 5 Wave R1 + 9 Wave R2 + 3 Wave R3 + 7 Wave R4)
+  // Positive coverage of all 168 db.* methods (59 Phase 1 + 21 Phase 2 + 17 Phase 3 + 32 Phase 4 + 14 Phase 5 + 5 Wave R1 + 9 Wave R2 + 3 Wave R3 + 7 Wave R4 + 1 backup inspect)
   const validDbCalls: { [K in Extract<keyof CoreMethods, `db.${string}`>]: CoreMethods[K][0] } = {
     'db.group.list': {},
     'db.group.save': { name: '生产环境', color: '#e5484d', sortOrder: 1 },
@@ -2144,6 +2144,7 @@ test('notify.show, dialog binary/PDF exports, and all 167 db.* methods enforce s
     'db.backup.list': { connectionId: 'conn-1', database: 'app' },
     'db.backup.delete': { id: 'bak-1', deleteFile: false },
     'db.backup.prune': { connectionId: 'conn-1', databaseName: 'app', keepCount: 7, keepDays: 30, dryRun: true, deleteFiles: false },
+    'db.backup.inspectFile': { fileToken: validToken, targetConnectionId: 'conn-1' },
     'db.mongo.find': {
       sessionId: 'sess-m1',
       database: 'analytics',
@@ -2814,7 +2815,7 @@ test('notify.show, dialog binary/PDF exports, and all 167 db.* methods enforce s
     },
   };
 
-  assert.equal(Object.keys(validDbCalls).length, 167);
+  assert.equal(Object.keys(validDbCalls).length, 168);
   for (const [method, params] of Object.entries(validDbCalls)) {
     assert.doesNotThrow(
       () => validate(method as keyof CoreMethods, params),
@@ -4684,8 +4685,8 @@ test('notify.show, dialog binary/PDF exports, and all 167 db.* methods enforce s
   }), code('BAD_PARAMS'));
 });
 
-test('fault mappings cover HOST_IN_USE_BY_DB, STATE_MIGRATION_FAILED, and all 44 DB_* error codes safely', () => {
-  assert.equal(dbErrorCodes.length, 44);
+test('fault mappings cover HOST_IN_USE_BY_DB, STATE_MIGRATION_FAILED, and all 49 DB_* error codes safely', () => {
+  assert.equal(dbErrorCodes.length, 49);
   for (const phaseCode of [
     'DB_REMOTE_FILE_CONFLICT',
     'DB_IMPORT_FAILED',
@@ -4704,6 +4705,11 @@ test('fault mappings cover HOST_IN_USE_BY_DB, STATE_MIGRATION_FAILED, and all 44
     'DB_WORKSPACE_BAD_PASSPHRASE',
     'DB_SYNC_REMOTE_FAILED',
     'DB_ES_REQUEST_FAILED',
+    'DB_BACKUP_INVALID',
+    'DB_BACKUP_ENCRYPTED',
+    'DB_BACKUP_ENGINE_MISMATCH',
+    'DB_BACKUP_CORRUPTED',
+    'DB_BACKUP_LEGACY_PSC',
   ] as const) {
     assert.ok(dbErrorCodes.includes(phaseCode), `expected protocol dbErrorCodes to include ${phaseCode}`);
   }
@@ -7016,6 +7022,80 @@ test('downloadDirectory grants, files.download overwrite validation, and downloa
   for (const faultCode of sharedOperationCodes) {
     const mapped = coreFault({ code: faultCode, message: 'raw detail', retryable: false }).fault;
     assert.ok(!mapped.message.includes('下载'), `expected operation-agnostic message for shared code ${faultCode}: ${mapped.message}`);
+  }
+}));
+
+test('db.backup.inspectFile 边界校验、.nb3 文件对话框预设、非消耗令牌复用与 Navicat 备份错误映射', () => fixture(async dir => {
+  const validToken = 'a'.repeat(43);
+  // 1. Dialog filters expose .nb3 on both dbRestoreFile and dbSqlOpen
+  const restoreExts = (openDialogOptions.dbRestoreFile.filters ?? []).flatMap(f => f.extensions);
+  const sqlExts = (openDialogOptions.dbSqlOpen.filters ?? []).flatMap(f => f.extensions);
+  assert.ok(restoreExts.includes('nb3'), 'expected dbRestoreFile dialog filter to include nb3');
+  assert.ok(sqlExts.includes('nb3'), 'expected dbSqlOpen dialog filter to include nb3');
+
+  // 2. Parameter validation
+  assert.doesNotThrow(() => validate('db.backup.inspectFile', { fileToken: validToken }));
+  assert.doesNotThrow(() => validate('db.backup.inspectFile', { fileToken: validToken, targetConnectionId: 'conn-1' }));
+  assert.throws(() => validate('db.backup.inspectFile', { fileToken: '/tmp/foo.nb3' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.backup.inspectFile', { fileToken: validToken, targetConnectionId: '' }), code('BAD_PARAMS'));
+  assert.throws(() => validate('db.backup.inspectFile', { fileToken: validToken, extra: true }), code('BAD_PARAMS'));
+
+  // 3. FileGrants: db.backup.inspectFile accepts dbRestoreFile / dbSqlOpen without consuming token, rejects wrong purpose
+  const nb3Path = join(dir, 'sample.nb3');
+  await writeFile(nb3Path, 'placeholder-nb3');
+  const grants = new FileGrants();
+  const scope = {};
+
+  const restoreGrant = await grants.issue(scope, 'dbRestoreFile', nb3Path);
+  const inspected = await grants.translate('db.backup.inspectFile', { fileToken: restoreGrant.token, targetConnectionId: 'conn-1' }, scope);
+  assert.equal(inspected.fileToken, nb3Path);
+  // Token remains valid for subsequent db.job.validate and db.job.start
+  const validated = await grants.translate('db.job.validate', {
+    kind: 'restore',
+    requestKey: 'rk-nb3-1',
+    targetConnectionId: 'conn-1',
+    sourceToken: restoreGrant.token,
+    confirmed: true,
+  }, scope);
+  assert.equal(validated.sourceToken, nb3Path);
+  const started = await grants.translate('db.job.start', {
+    kind: 'restore',
+    requestKey: 'rk-nb3-1',
+    targetConnectionId: 'conn-1',
+    sourceToken: restoreGrant.token,
+    confirmed: true,
+  }, scope);
+  assert.equal(started.sourceToken, nb3Path);
+  // Consumed after db.job.start
+  await assert.rejects(
+    () => grants.translate('db.backup.inspectFile', { fileToken: restoreGrant.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  const sqlGrant = await grants.issue(scope, 'dbSqlOpen', nb3Path);
+  const inspectedSql = await grants.translate('db.backup.inspectFile', { fileToken: sqlGrant.token }, scope);
+  assert.equal(inspectedSql.fileToken, nb3Path);
+
+  const wrongGrant = await grants.issue(scope, 'upload', nb3Path);
+  await assert.rejects(
+    () => grants.translate('db.backup.inspectFile', { fileToken: wrongGrant.token }, scope),
+    code('DIALOG_TOKEN_INVALID'),
+  );
+
+  // 4. Fault mappings for DB_BACKUP_* never leak raw paths or secrets
+  const backupCodes = [
+    'DB_BACKUP_INVALID',
+    'DB_BACKUP_ENCRYPTED',
+    'DB_BACKUP_ENGINE_MISMATCH',
+    'DB_BACKUP_CORRUPTED',
+    'DB_BACKUP_LEGACY_PSC',
+  ] as const;
+  for (const faultCode of backupCodes) {
+    const mapped = coreFault({ code: faultCode, message: 'raw /secret/file.nb3 password=xyz', retryable: false }).fault;
+    assert.equal(mapped.code, faultCode);
+    assert.ok(/\p{Script=Han}/u.test(mapped.message));
+    assert.ok(!mapped.message.includes('/secret/file.nb3'));
+    assert.ok(!mapped.message.includes('password=xyz'));
   }
 }));
 

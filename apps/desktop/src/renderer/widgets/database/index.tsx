@@ -18,6 +18,7 @@ import type {
   DbDdlPreview,
   DbDependencyEdge,
   DbFavorite,
+  DbGroup,
   DbJobSummary,
   DbMaintainAction,
   DbModelSummary,
@@ -52,8 +53,10 @@ import {
 import { DbInfoInspector } from './info-inspector';
 import {
   CommandPaletteModal,
+  CreateDatabaseModal,
   DiscoverDbModal,
   GroupModal,
+  MoveToFolderModal,
   ObjectActionModal,
   ShortcutsModal,
   SqlJobModal,
@@ -1201,7 +1204,11 @@ export function DatabaseWorkspace({
     warnings?: string[];
   }>();
   const [discoverHost, setDiscoverHost] = useState<Host>();
-  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [groupModal, setGroupModal] = useState<{ existing?: DbGroup }>();
+  const [createDbTarget, setCreateDbTarget] = useState<DbConnection>();
+  const [moveFolderTarget, setMoveFolderTarget] = useState<DbConnection>();
+  const [deleteGroupTarget, setDeleteGroupTarget] = useState<DbGroup>();
+  const [deleteGroupBusy, setDeleteGroupBusy] = useState(false);
   const [sqlJobModal, setSqlJobModal] = useState<{
     mode: 'dump_sql' | 'run_sql_file';
     connectionId?: string;
@@ -2629,9 +2636,117 @@ export function DatabaseWorkspace({
       const saved = await api.call('db.connection.save', { connection: draft });
       useDbStore.getState().upsertConnection(saved);
       onConnectionsChange?.(useDbStore.getState().connections);
-      useDbStore.getState().pushMessage('info', saved.name, saved.readOnly ? '已启用只读模式' : '已关闭只读模式');
+      useDbStore.getState().pushMessage('info', saved.name, saved.readOnly ? '已开启只读保护锁' : '已关闭只读保护锁');
     } catch (cause) {
       setGlobalError(faultText(cause));
+    }
+  }
+
+  async function handleSetConnectionColor(conn: DbConnection, color: string) {
+    try {
+      const draft = cleanConnectionDraftForRpc({
+        ...connectionToDraft(conn),
+        color: color || undefined,
+      });
+      const saved = await api.call('db.connection.save', { connection: draft });
+      useDbStore.getState().upsertConnection(saved);
+      onConnectionsChange?.(useDbStore.getState().connections);
+      useDbStore.getState().pushMessage('info', saved.name, color ? '已更新连接颜色标记' : '已恢复默认环境色标');
+    } catch (cause) {
+      setGlobalError(faultText(cause));
+    }
+  }
+
+  async function handleMoveConnectionToFolder(conn: DbConnection, groupId: string | undefined) {
+    const draft = cleanConnectionDraftForRpc({
+      ...connectionToDraft(conn),
+      groupId: groupId || undefined,
+    });
+    const saved = await api.call('db.connection.save', { connection: draft });
+    useDbStore.getState().upsertConnection(saved);
+    onConnectionsChange?.(useDbStore.getState().connections);
+    if (groupId) {
+      useDbStore.getState().toggleNodeExpanded(`group::${groupId}`, true);
+    }
+    const targetGroup = groupId ? useDbStore.getState().groups.find((g) => g.id === groupId) : undefined;
+    useDbStore.getState().pushMessage(
+      'info',
+      saved.name,
+      targetGroup ? `已移动到文件夹「${targetGroup.name}」` : '已移出文件夹至根目录',
+    );
+  }
+
+  async function handleRefreshConnection(conn: DbConnection) {
+    try {
+      if (conn.engine === 'elasticsearch') {
+        await loadEsIndices(conn);
+        useDbStore.getState().pushMessage('info', conn.name, '已刷新 Elasticsearch 索引列表');
+        return;
+      }
+      if (conn.engine === 'dm') {
+        useDbStore.getState().pushMessage('info', conn.name, '已刷新连接状态');
+        return;
+      }
+      const st = useDbStore.getState();
+      const sid = st.connSessionMap[conn.id];
+      const sess = sid ? st.sessions[sid] : undefined;
+      const isOnline = Boolean(sess && sess.state !== 'closed' && sess.state !== 'disconnected');
+      if (!isOnline) {
+        await connectConnection(conn);
+        return;
+      }
+      st.toggleNodeExpanded(makeNodeKey(conn.id), true);
+      if (conn.engine === 'redis') {
+        useDbStore.getState().pushMessage('info', conn.name, '已刷新 Redis 连接状态');
+        return;
+      }
+      if (conn.engine === 'sqlite') {
+        const db = conn.databaseName || 'main';
+        await loadChildren(conn, db, undefined, 'table');
+        await loadBackups(conn, db);
+      } else {
+        await loadChildren(conn, undefined, undefined, 'database');
+        const dbListKey = makeNodeKey(conn.id, undefined, undefined, 'database');
+        const currentDbs = useDbStore.getState().treeObjects[dbListKey] ?? [];
+        const expanded = useDbStore.getState().expandedNodes;
+        const engineMeta = getEngineMeta(conn.engine);
+        for (const dbObj of currentDbs) {
+          const dbKey = makeNodeKey(conn.id, dbObj.name);
+          if (!expanded[dbKey]) continue;
+          if (engineMeta.hasSchemas) {
+            await loadChildren(conn, dbObj.name, undefined, 'schema');
+          } else {
+            await loadChildren(conn, dbObj.name, undefined, conn.engine === 'mongodb' ? 'collection' : 'table');
+          }
+          if (expanded[makeNodeKey(conn.id, dbObj.name, undefined, 'backups')]) {
+            await loadBackups(conn, dbObj.name);
+          }
+        }
+      }
+      useDbStore.getState().pushMessage('info', conn.name, '已刷新数据库对象树');
+    } catch (cause) {
+      setGlobalError(faultText(cause));
+    }
+  }
+
+  async function handleDeleteGroup() {
+    if (!deleteGroupTarget || deleteGroupBusy) return;
+    setDeleteGroupBusy(true);
+    try {
+      await api.call('db.group.delete', { id: deleteGroupTarget.id });
+      const [nextGroups, nextConns] = await Promise.all([
+        api.call('db.group.list', {}),
+        api.call('db.connection.list', {}),
+      ]);
+      useDbStore.getState().setGroups(nextGroups ?? []);
+      useDbStore.getState().setConnections(nextConns ?? []);
+      onConnectionsChange?.(nextConns ?? []);
+      useDbStore.getState().pushMessage('info', deleteGroupTarget.name, '已删除文件夹（文件夹内连接已移至根目录）');
+      setDeleteGroupTarget(undefined);
+    } catch (cause) {
+      setGlobalError(faultText(cause));
+    } finally {
+      setDeleteGroupBusy(false);
     }
   }
 
@@ -2852,7 +2967,7 @@ export function DatabaseWorkspace({
 
   const paletteActions = useMemo<PaletteItem[]>(() => [
     { id: 'act:new-conn', category: '新建', label: '新建数据库连接', detail: '支持 16 大关系型 / NoSQL / Elasticsearch / 国产与云原生引擎', run: () => setConnModalState({ draft: { engine: 'mysql' } }) },
-    { id: 'act:new-group', category: '新建', label: '新建连接分组', run: () => setGroupModalOpen(true) },
+    { id: 'act:new-group', category: '新建', label: '新建连接分组', run: () => setGroupModal({}) },
     { id: 'act:new-query', category: '查询', label: '新建 SQL 查询标签', detail: shortcutBindings.new_query, run: () => openNewQueryTab() },
     { id: 'act:console', category: '查询', label: '命令行界面 (Console)', detail: `${shortcutBindings.console} · 交互式 SQL / MongoDB 终端`, run: () => openConsoleTab(activeConn, activeTab?.database, activeTab?.schema) },
     { id: 'act:query-builder', category: '查询', label: '可视化查询创建工具', detail: '选表 / JOIN / 聚合 / WHERE', run: () => openNewQueryTab(activeRelationalConn, activeTab?.database, activeTab?.schema, '', undefined, false, 'builder') },
@@ -3726,7 +3841,7 @@ export function DatabaseWorkspace({
             )}
           </div>
 
-          <button type="button" className="db-tb-btn" onClick={() => setGroupModalOpen(true)}>
+          <button type="button" className="db-tb-btn" onClick={() => setGroupModal({})}>
             <FolderPlus size={14} aria-hidden="true" /><span>新建分组</span>
           </button>
           <span className="db-tb-sep" />
@@ -4176,6 +4291,13 @@ export function DatabaseWorkspace({
               }}
               onToggleReadOnly={(conn) => void handleToggleReadOnly(conn)}
               onDeleteConnection={(conn) => setDeleteConnTarget(conn)}
+              onCreateDatabase={(conn) => setCreateDbTarget(conn)}
+              onSetConnectionColor={(conn, color) => void handleSetConnectionColor(conn, color)}
+              onMoveConnectionToFolder={(conn) => setMoveFolderTarget(conn)}
+              onRefreshConnection={(conn) => void handleRefreshConnection(conn)}
+              onCreateGroup={() => setGroupModal({})}
+              onEditGroup={(group) => setGroupModal({ existing: group })}
+              onDeleteGroup={(group) => setDeleteGroupTarget(group)}
               onDeleteSavedQuery={(id) => {
                 void api.call('db.query.saved.delete', { id }).then(() => api.call('db.query.saved.list', {})).then((list) => useDbStore.getState().setSavedQueries(list ?? [])).catch(() => {});
               }}
@@ -4632,16 +4754,76 @@ export function DatabaseWorkspace({
         />
       )}
 
-      {groupModalOpen && (
+      {groupModal && (
         <GroupModal
           api={api}
+          existing={groupModal.existing}
           groups={store.groups}
-          onCancel={() => setGroupModalOpen(false)}
+          onCancel={() => setGroupModal(undefined)}
           onSaved={() => {
-            setGroupModalOpen(false);
+            setGroupModal(undefined);
             void api.call('db.group.list', {}).then((g) => useDbStore.getState().setGroups(g ?? [])).catch(() => {});
           }}
         />
+      )}
+
+      {createDbTarget && (
+        <CreateDatabaseModal
+          api={api}
+          connection={createDbTarget}
+          sessionId={store.connSessionMap[createDbTarget.id]}
+          onCancel={() => setCreateDbTarget(undefined)}
+          onCreated={(dbName) => {
+            const target = createDbTarget;
+            setCreateDbTarget(undefined);
+            useDbStore.getState().pushMessage('success', target.name, `已创建数据库「${dbName}」`);
+            void handleRefreshConnection(target);
+          }}
+        />
+      )}
+
+      {moveFolderTarget && (
+        <MoveToFolderModal
+          api={api}
+          connection={moveFolderTarget}
+          groups={store.groups}
+          connections={store.connections}
+          onCancel={() => setMoveFolderTarget(undefined)}
+          onGroupsChanged={async () => {
+            const nextGroups = await api.call('db.group.list', {});
+            useDbStore.getState().setGroups(nextGroups ?? []);
+          }}
+          onMoved={async (groupId) => {
+            const target = moveFolderTarget;
+            await handleMoveConnectionToFolder(target, groupId);
+            setMoveFolderTarget(undefined);
+          }}
+        />
+      )}
+
+      {deleteGroupTarget && (
+        <Modal
+          title={`删除文件夹 · ${deleteGroupTarget.name}`}
+          description="仅删除文件夹本身，文件夹内的连接不会被删除，将自动移回根目录。"
+          onDismiss={() => setDeleteGroupTarget(undefined)}
+          busy={deleteGroupBusy}
+        >
+          <div className="rd-dialog-body">
+            <dl className="review-data">
+              <div><dt>文件夹名称</dt><dd>{deleteGroupTarget.name}</dd></div>
+              <div>
+                <dt>包含连接数</dt>
+                <dd>{store.connections.filter((c) => c.groupId === deleteGroupTarget.id).length} 个</dd>
+              </div>
+            </dl>
+          </div>
+          <footer className="rd-dialog-footer">
+            <button type="button" className="rd-button" data-focus-initial disabled={deleteGroupBusy} onClick={() => setDeleteGroupTarget(undefined)}>取消</button>
+            <button type="button" className="rd-button danger" disabled={deleteGroupBusy} onClick={() => void handleDeleteGroup()}>
+              {deleteGroupBusy ? <Spinner /> : <Trash2 size={14} aria-hidden="true" />}确认删除
+            </button>
+          </footer>
+        </Modal>
       )}
 
       {sqlJobModal && (

@@ -31,20 +31,34 @@ func (c *countingReader) Read(p []byte) (int, error) {
 }
 
 func (m *Manager) executeRunSQLFile(ctx context.Context, rj *runningJob, job state.DbJob, spec JobSpec) (map[string]any, int, error) {
+	isNB3, nb3Err := IsNavicatNB3File(spec.SourceToken)
+	if nb3Err != nil {
+		return nil, 0, nb3Err
+	}
+	if isNB3 {
+		dropExisting := true
+		var filterObjs []string
+		if spec.RestoreOptions != nil {
+			dropExisting = spec.RestoreOptions.DropExisting
+			if len(spec.RestoreOptions.Objects) > 0 {
+				filterObjs = spec.RestoreOptions.Objects
+			}
+		}
+		if len(filterObjs) == 0 && len(spec.Objects) > 0 {
+			filterObjs = spec.Objects
+		}
+		return m.executeRestoreNavicatNB3(ctx, rj, job, spec, spec.SourceToken, filterObjs, dropExisting)
+	}
+
 	if _, ok := m.transition(job.ID, state.DbJobStatePreflight, "preflight", "正在打开 SQL 文件与目标数据库连接...", 2); !ok {
 		return nil, 0, errors.New("无法更新任务状态")
 	}
 
-	f, err := os.Open(spec.SourceToken)
+	srcReader, closeSrc, totalBytes, err := openBackupSQLReader(spec.SourceToken)
 	if err != nil {
-		return nil, 0, rpc.Error("BAD_PARAMS", "无法打开选定的 SQL 文件")
+		return nil, 0, err
 	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
-		return nil, 0, rpc.Error("BAD_PARAMS", "所选 SQL 文件不可读或不是常规文件")
-	}
-	totalBytes := fi.Size()
+	defer closeSrc()
 
 	connID := m.targetConnID(spec)
 	cfg, err := m.resolve(ctx, connID, spec.DatabaseName, spec.SchemaName, false)
@@ -80,7 +94,7 @@ func (m *Manager) executeRunSQLFile(ctx context.Context, rj *runningJob, job sta
 	}
 	m.appendLog(job.ID, "info", fmt.Sprintf("开始流式执行 %s（%d 字节，引擎：%s）", filepath.Base(spec.SourceToken), totalBytes, cfg.Engine))
 
-	cr := &countingReader{r: f}
+	cr := &countingReader{r: srcReader}
 	scanner := sqlutil.NewStreamScanner(cr, cfg.Engine)
 
 	var (

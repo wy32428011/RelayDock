@@ -358,6 +358,22 @@ func (m *Manager) Validate(ctx context.Context, spec JobSpec) (ValidateResult, e
 		if conn.EnvTag == "prod" {
 			warnings = append(warnings, "目标连接已标记为生产环境（prod），执行 SQL 文件将直接变更线上数据或结构")
 		}
+		isNB3, nb3Err := IsNavicatNB3File(spec.SourceToken)
+		if nb3Err != nil {
+			return ValidateResult{}, nb3Err
+		}
+		if isNB3 {
+			arc, openErr := OpenNavicatNB3(spec.SourceToken, false)
+			if openErr != nil {
+				return ValidateResult{}, openErr
+			}
+			if engErr := arc.CheckTargetEngine(conn.Engine); engErr != nil {
+				return ValidateResult{}, engErr
+			}
+			summary := fmt.Sprintf("将在连接「%s」（%s）上还原 Navicat .nb3 备份 %s（来源：%s，%d 个对象，约 %d 行）",
+				conn.Name, conn.Engine, filepath.Base(spec.SourceToken), arc.manifest.DatabaseType, len(arc.objects), arc.TotalRows())
+			return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: true}, nil
+		}
 		summary := fmt.Sprintf("将在连接「%s」（%s）上流式执行 SQL 文件 %s（%.1f KiB）",
 			conn.Name, conn.Engine, filepath.Base(spec.SourceToken), float64(fi.Size())/1024.0)
 		return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: true}, nil
@@ -483,9 +499,26 @@ func (m *Manager) Validate(ctx context.Context, spec JobSpec) (ValidateResult, e
 		if fi, sErr := os.Stat(srcPath); sErr != nil || !fi.Mode().IsRegular() {
 			return ValidateResult{}, rpc.Error("BAD_PARAMS", "指定的备份文件不存在或不可读")
 		}
+		isNB3, nb3Err := IsNavicatNB3File(srcPath)
+		if nb3Err != nil {
+			return ValidateResult{}, nb3Err
+		}
+		var nb3Arc *NavicatNB3Archive
+		if isNB3 {
+			arc, openErr := OpenNavicatNB3(srcPath, false)
+			if openErr != nil {
+				return ValidateResult{}, openErr
+			}
+			nb3Arc = arc
+		}
 		if mode == "extract_sql" {
 			if strings.TrimSpace(spec.OutputToken) == "" {
 				return ValidateResult{}, rpc.Error("BAD_PARAMS", "从备份提取 SQL 模式（extract_sql）需要指定输出 SQL 文件路径")
+			}
+			if nb3Arc != nil {
+				summary := fmt.Sprintf("将从 Navicat .nb3 备份 %s（来源：%s，%d 个对象，约 %d 行）提取 SQL 到 %s（不修改目标库）",
+					filepath.Base(srcPath), nb3Arc.manifest.DatabaseType, len(nb3Arc.objects), nb3Arc.TotalRows(), filepath.Base(spec.OutputToken))
+				return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: false}, nil
 			}
 			summary := fmt.Sprintf("将从备份 %s 选择性提取 SQL 到 %s（不修改目标库）", filepath.Base(srcPath), filepath.Base(spec.OutputToken))
 			return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: false}, nil
@@ -501,8 +534,18 @@ func (m *Manager) Validate(ctx context.Context, spec JobSpec) (ValidateResult, e
 		if conn.ReadOnly {
 			return ValidateResult{}, rpc.Error("DB_READ_ONLY", "目标数据库连接处于只读模式，禁止执行还原任务")
 		}
+		if nb3Arc != nil {
+			if engErr := nb3Arc.CheckTargetEngine(conn.Engine); engErr != nil {
+				return ValidateResult{}, engErr
+			}
+		}
 		if conn.EnvTag == "prod" {
 			warnings = append(warnings, "目标连接已标记为生产环境（prod），还原操作将直接修改线上数据")
+		}
+		if nb3Arc != nil {
+			summary := fmt.Sprintf("将从 Navicat .nb3 备份 %s（来源：%s，%d 个对象，约 %d 行）还原到连接「%s」（%s）",
+				filepath.Base(srcPath), nb3Arc.manifest.DatabaseType, len(nb3Arc.objects), nb3Arc.TotalRows(), conn.Name, conn.Engine)
+			return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: true}, nil
 		}
 		summary := fmt.Sprintf("将从备份 %s 还原到连接「%s」（%s）", filepath.Base(srcPath), conn.Name, conn.Engine)
 		return ValidateResult{OK: true, Summary: summary, Warnings: warnings, Destructive: true}, nil

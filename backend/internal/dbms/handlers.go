@@ -411,7 +411,15 @@ func (s *Service) handleMeta(ctx context.Context, method string, raw json.RawMes
 			cleanup = release
 			pinnedConn = sess.Conn
 		} else {
-			cfg, err := s.resolveConfigFromModel(ctx, connModel, nil, p.Spec.Database, p.Spec.Schema, false)
+			dbOverride := p.Spec.Database
+			schemaOverride := p.Spec.Schema
+			if p.Spec.Action == "create_database" {
+				dbOverride = ""
+				schemaOverride = ""
+			} else if p.Spec.Action == "create_schema" {
+				schemaOverride = ""
+			}
+			cfg, err := s.resolveConfigFromModel(ctx, connModel, nil, dbOverride, schemaOverride, false)
 			if err != nil {
 				return nil, err
 			}

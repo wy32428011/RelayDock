@@ -3,11 +3,12 @@ import type { FormEvent } from 'react';
 import {
   AlertTriangle, Archive, Bookmark, CheckCircle2, CloudDownload, CloudUpload,
   Download, FileCode2, FileSpreadsheet, FolderOpen, HardDrive, Play, Plus,
-  RefreshCw, RotateCcw, Save, Server, ShieldAlert, Trash2, Upload,
+  RefreshCw, RotateCcw, Save, Search, Server, ShieldAlert, Trash2, Upload,
 } from 'lucide-react';
 import type {
   Bridge,
   DbBackupFormat,
+  DbBackupInspectFileResult,
   DbBackupPruneResult,
   DbBackupRecord,
   DbConnection,
@@ -2165,6 +2166,10 @@ export function BackupRestoreModal({
   const [selectedBackupId, setSelectedBackupId] = useState(initialBackupId ?? '');
   const [restoreSourceToken, setRestoreSourceToken] = useState('');
   const [restorePickedName, setRestorePickedName] = useState('');
+  const [inspectingRestore, setInspectingRestore] = useState(false);
+  const [restoreInspect, setRestoreInspect] = useState<DbBackupInspectFileResult>();
+  const [selectedRestoreObjects, setSelectedRestoreObjects] = useState<string[]>([]);
+  const [restoreObjFilter, setRestoreObjFilter] = useState('');
   const [restoreMode, setRestoreMode] = useState<'execute' | 'extract_sql'>(initialRestoreMode);
   const [extractOutputToken, setExtractOutputToken] = useState('');
   const [extractPickedName, setExtractPickedName] = useState('');
@@ -2263,19 +2268,59 @@ export function BackupRestoreModal({
     }
   }
 
+  const inspectRestoreFile = useCallback(async (fileToken: string, targetConnId: string, resetSelection: boolean) => {
+    if (!fileToken) return;
+    setInspectingRestore(true);
+    try {
+      const info = await api.call('db.backup.inspectFile', {
+        fileToken,
+        ...(targetConnId ? { targetConnectionId: targetConnId } : {}),
+      });
+      setRestoreInspect(info);
+      if (resetSelection) {
+        if (info.format === 'navicat_nb3') {
+          setSelectedRestoreObjects((info.objects ?? []).map((o) => o.name));
+          setRestoreObjFilter('');
+          setDropExisting(true);
+        } else {
+          setSelectedRestoreObjects([]);
+          setRestoreObjFilter('');
+        }
+      }
+    } catch (cause) {
+      const code = extractFaultCode(cause);
+      if (code && code.startsWith('DB_BACKUP_')) {
+        setRestoreInspect(undefined);
+        setSelectedRestoreObjects([]);
+        setError(faultText(cause));
+      }
+    } finally {
+      setInspectingRestore(false);
+    }
+  }, [api]);
+
   async function pickRestoreFile() {
     setError('');
+    setValidation(undefined);
     try {
       const picked = await api.call('dialog.pick', { purpose: 'dbRestoreFile' });
       if (picked) {
         setRestoreSourceToken(picked.token);
         setRestorePickedName(picked.name);
         setSelectedBackupId('');
+        setRestoreInspect(undefined);
+        await inspectRestoreFile(picked.token, connectionId, true);
       }
     } catch (cause) {
       setError(faultText(cause));
     }
   }
+
+  useEffect(() => {
+    if (tab === 'restore' && restoreSourceToken) {
+      void inspectRestoreFile(restoreSourceToken, connectionId, false);
+    }
+  }, [connectionId, inspectRestoreFile, restoreSourceToken, tab]);
 
   async function pickExtractSqlOutput() {
     setError('');
@@ -2420,6 +2465,13 @@ export function BackupRestoreModal({
 
   function buildRestoreSpec(): DbJobSpec {
     const effectiveMode: 'execute' | 'extract_sql' = selectedRemoteBackup ? 'execute' : restoreMode;
+    const allNb3Objs = restoreInspect?.format === 'navicat_nb3' ? (restoreInspect.objects ?? []) : [];
+    const partialObjectFilter =
+      allNb3Objs.length > 0 &&
+      selectedRestoreObjects.length > 0 &&
+      selectedRestoreObjects.length < allNb3Objs.length
+        ? selectedRestoreObjects
+        : undefined;
     return {
       kind: 'restore',
       requestKey: requestKey(),
@@ -2440,6 +2492,7 @@ export function BackupRestoreModal({
       restoreOptions: {
         mode: effectiveMode,
         ...(selectedBackupId ? { backupId: selectedBackupId } : {}),
+        ...(partialObjectFilter ? { objects: partialObjectFilter } : {}),
         continueOnError,
         dropExisting,
         useNativeTool: selectedRemoteBackup ? true : restoreNative,
@@ -2508,6 +2561,22 @@ export function BackupRestoreModal({
         return;
       }
       const effectiveMode = selectedRemoteBackup ? 'execute' : restoreMode;
+      if (restoreInspect?.encrypted) {
+        setError('该 Navicat .nb3 备份已启用加密，暂不支持直接还原或提取 SQL。');
+        return;
+      }
+      if (effectiveMode === 'execute' && restoreInspect?.compatibleWithTarget === false) {
+        setError('备份来源数据库类型与当前所选目标连接引擎不兼容，请切换匹配的连接后再执行还原。');
+        return;
+      }
+      if (
+        restoreInspect?.format === 'navicat_nb3' &&
+        (restoreInspect.objects?.length ?? 0) > 0 &&
+        selectedRestoreObjects.length === 0
+      ) {
+        setError('请至少选择一个要还原或提取的备份对象。');
+        return;
+      }
       if (effectiveMode === 'extract_sql' && !extractOutputToken) {
         setError('提取 SQL 模式请先选择导出的 .sql 保存位置。');
         return;
@@ -2627,7 +2696,7 @@ export function BackupRestoreModal({
   return (
     <Modal
       title="逻辑备份与还原"
-      description="支持全对象本机快照、自动保留策略清理与远端主机原生加速备份，提供直接执行还原与从备份提取 SQL 双模式。"
+      description="支持全对象本机快照、Navicat (.nb3) 备份文件还原、自动保留策略清理与远端主机原生加速备份，提供直接执行还原与从备份提取 SQL 双模式。"
       onDismiss={onCancel}
       busy={busy || pruneBusy}
       className="db-wizard-modal"
@@ -2799,20 +2868,156 @@ export function BackupRestoreModal({
                   <RefreshCw size={12} aria-hidden="true" />刷新列表
                 </button>
                 <button type="button" className="db-tb-btn" disabled={busy} onClick={() => void pickRestoreFile()}>
-                  <Upload size={12} aria-hidden="true" />选择本地备份文件…
+                  <Upload size={12} aria-hidden="true" />选择本地备份文件 (.sql / .nb3)…
                 </button>
               </div>
             </div>
 
-            {restorePickedName && (
+            {restorePickedName && !restoreInspect && !inspectingRestore && (
               <Notice tone="info">已选择外部本地备份文件：<code>{restorePickedName}</code></Notice>
             )}
+
+            {inspectingRestore && (
+              <p className="rd-loading"><Spinner />正在解析备份文件结构与兼容性…</p>
+            )}
+
+            {restoreInspect && (() => {
+              const allObjs = restoreInspect.objects ?? [];
+              const filterNeedle = restoreObjFilter.trim().toLowerCase();
+              const visibleObjs = filterNeedle
+                ? allObjs.filter((o) => o.name.toLowerCase().includes(filterNeedle) || o.type.toLowerCase().includes(filterNeedle))
+                : allObjs;
+              const selectedSet = new Set(selectedRestoreObjects);
+              const fmtLabel =
+                restoreInspect.format === 'navicat_nb3'
+                  ? 'Navicat .nb3'
+                  : restoreInspect.format === 'sql_gz'
+                    ? 'Gzip SQL (.sql.gz)'
+                    : restoreInspect.format === 'sqlite_file'
+                      ? 'SQLite 物理快照 (.db)'
+                      : 'SQL 脚本 (.sql)';
+              const objTypeLabel = (t: string) => {
+                const map: Record<string, string> = {
+                  table: '表',
+                  view: '视图',
+                  materialized_view: '物化视图',
+                  function: '函数',
+                  procedure: '存储过程',
+                  trigger: '触发器',
+                  event: '事件',
+                  sequence: '序列',
+                  extension: '扩展',
+                  type: '类型',
+                  domain: '域',
+                };
+                return map[t] ?? t;
+              };
+              return (
+                <div className="db-nb3-inspect-card" aria-label="备份文件解析详情">
+                  <div className="db-nb3-inspect-head">
+                    <Badge tone="info">{fmtLabel}</Badge>
+                    {restoreInspect.databaseType && <Badge tone="neutral">{restoreInspect.databaseType}</Badge>}
+                    {restoreInspect.encrypted ? (
+                      <Badge tone="error">已加密</Badge>
+                    ) : restoreInspect.compatibleWithTarget === false ? (
+                      <Badge tone="error">与目标引擎不兼容</Badge>
+                    ) : restoreInspect.compatibleWithTarget === true ? (
+                      <Badge tone="good">兼容目标引擎</Badge>
+                    ) : null}
+                    <code className="db-nb3-filename">{restoreInspect.fileName}</code>
+                    <small>{bytesLabel(restoreInspect.sizeBytes)}</small>
+                  </div>
+
+                  {restoreInspect.format === 'navicat_nb3' && (
+                    <div className="db-nb3-meta-grid">
+                      {restoreInspect.sourceDatabase && (
+                        <span>来源库：<code>{restoreInspect.sourceDatabase}{restoreInspect.sourceSchema && restoreInspect.sourceSchema !== restoreInspect.sourceDatabase ? `.${restoreInspect.sourceSchema}` : ''}</code></span>
+                      )}
+                      {restoreInspect.createdAt && <span>备份时间：{timeLabel(restoreInspect.createdAt, 'date')}</span>}
+                      <span>对象数：<strong>{restoreInspect.objectCount ?? allObjs.length}</strong> 项</span>
+                      <span>预计总行数：<strong>{restoreInspect.totalRows ?? 0}</strong> 行</span>
+                      {restoreInspect.comment && <span>备注：{restoreInspect.comment}</span>}
+                    </div>
+                  )}
+
+                  {restoreInspect.warnings && restoreInspect.warnings.length > 0 && (
+                    <Notice tone={restoreInspect.encrypted || restoreInspect.compatibleWithTarget === false ? 'error' : 'warn'}>
+                      {restoreInspect.warnings.join('；')}
+                    </Notice>
+                  )}
+
+                  {restoreInspect.format === 'navicat_nb3' && !restoreInspect.encrypted && allObjs.length > 0 && (
+                    <div className="db-nb3-objects-wrap">
+                      <div className="db-nb3-obj-toolbar">
+                        <strong>选择要还原的对象 ({selectedRestoreObjects.length} / {allObjs.length})</strong>
+                        <div className="db-toolbar-group">
+                          <label className="rd-search db-nb3-obj-search">
+                            <Search size={12} aria-hidden="true" />
+                            <input
+                              aria-label="筛选备份对象"
+                              placeholder="筛选表/视图/函数…"
+                              value={restoreObjFilter}
+                              disabled={busy}
+                              onChange={(e) => setRestoreObjFilter(e.currentTarget.value)}
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            className="db-tb-btn"
+                            disabled={busy}
+                            onClick={() => setSelectedRestoreObjects(allObjs.map((o) => o.name))}
+                          >
+                            全选
+                          </button>
+                          <button
+                            type="button"
+                            className="db-tb-btn"
+                            disabled={busy}
+                            onClick={() => setSelectedRestoreObjects([])}
+                          >
+                            清空
+                          </button>
+                        </div>
+                      </div>
+                      <div className="db-nb3-obj-list" role="group" aria-label="Navicat 备份对象清单">
+                        {visibleObjs.map((obj) => {
+                          const checked = selectedSet.has(obj.name);
+                          return (
+                            <label key={`${obj.type}:${obj.name}`} className="db-nb3-obj-row">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={busy}
+                                onChange={(e) => {
+                                  const nextChecked = e.currentTarget.checked;
+                                  setSelectedRestoreObjects((prev) =>
+                                    nextChecked
+                                      ? Array.from(new Set([...prev, obj.name]))
+                                      : prev.filter((n) => n !== obj.name),
+                                  );
+                                }}
+                              />
+                              <span className="db-nb3-obj-name" title={obj.name}>{obj.name}</span>
+                              <Badge tone="neutral">{objTypeLabel(obj.type)}</Badge>
+                              {obj.rows !== undefined && <small className="db-tree-count">{obj.rows} 行</small>}
+                            </label>
+                          );
+                        })}
+                        {visibleObjs.length === 0 && (
+                          <div className="db-tree-empty">没有匹配的备份对象</div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {loadingBackups ? (
               <p className="rd-loading"><Spinner />正在读取备份快照列表…</p>
             ) : backups.length === 0 ? (
               <EmptyState icon={<Archive size={18} />} title="暂无已记录快照">
-                可切换到「新建逻辑快照备份」创建备份，或点击上方「选择本地备份文件…」还原外部文件。
+                可切换到「新建逻辑快照备份」创建备份，或点击上方「选择本地备份文件 (.sql / .nb3)…」还原外部 SQL 或 Navicat .nb3 备份文件。
               </EmptyState>
             ) : (
               <div className="db-fk-table-wrap">
@@ -2833,6 +3038,9 @@ export function BackupRestoreModal({
                                 setSelectedBackupId(bk.id);
                                 setRestoreSourceToken('');
                                 setRestorePickedName('');
+                                setRestoreInspect(undefined);
+                                setSelectedRestoreObjects([]);
+                                setRestoreObjFilter('');
                                 if (isRemote) setRestoreMode('execute');
                               }}
                             />
@@ -2907,10 +3115,12 @@ export function BackupRestoreModal({
                   <input type="checkbox" checked={dropExisting} disabled={busy} onChange={(e) => setDropExisting(e.currentTarget.checked)} />
                   还原前删除已有同名对象 (DROP)
                 </label>
-                <label className="rd-check">
-                  <input type="checkbox" checked={Boolean(selectedRemoteBackup) || restoreNative} disabled={busy || Boolean(selectedRemoteBackup)} onChange={(e) => setRestoreNative(e.currentTarget.checked)} />
-                  使用原生工具还原
-                </label>
+                {restoreInspect?.format !== 'navicat_nb3' && (
+                  <label className="rd-check">
+                    <input type="checkbox" checked={Boolean(selectedRemoteBackup) || restoreNative} disabled={busy || Boolean(selectedRemoteBackup)} onChange={(e) => setRestoreNative(e.currentTarget.checked)} />
+                    使用原生工具还原
+                  </label>
+                )}
               </div>
             )}
 
@@ -2931,13 +3141,19 @@ export function BackupRestoreModal({
 
       <footer className="rd-dialog-footer">
         <button type="button" className="rd-button" disabled={busy || pruneBusy} onClick={onCancel}>取消</button>
-        <button type="button" className="rd-button" disabled={busy || pruneBusy} onClick={() => void runSubmit(true)}>
+        <button type="button" className="rd-button" disabled={busy || pruneBusy || inspectingRestore} onClick={() => void runSubmit(true)}>
           <FileCode2 size={14} aria-hidden="true" />预检
         </button>
         <button
           type="button"
           className={`rd-button ${tab === 'restore' && restoreMode === 'execute' ? 'danger' : 'primary'}`}
-          disabled={busy || pruneBusy}
+          disabled={
+            busy ||
+            pruneBusy ||
+            inspectingRestore ||
+            (tab === 'restore' && Boolean(restoreInspect?.encrypted)) ||
+            (tab === 'restore' && restoreMode === 'execute' && restoreInspect?.compatibleWithTarget === false)
+          }
           onClick={() => void runSubmit(false)}
         >
           {busy ? <Spinner /> : <Play size={14} aria-hidden="true" />}

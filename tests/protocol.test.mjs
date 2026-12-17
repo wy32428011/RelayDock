@@ -909,6 +909,9 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 与 Wave 
   const expectedWaveR4SecurityMethods=[
     'security.lock.status','security.lock.configure','security.lock.lock','security.lock.unlock',
   ];
+  const expectedNavicatBackupMethods=[
+    'db.backup.inspectFile',
+  ];
   const coreMethodSet=new Set(proto.coreMethods);
   assert.equal(expectedPhase1DbMethods.length,59);
   assert.equal(expectedPhase2DbMethods.length,21);
@@ -920,10 +923,11 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 与 Wave 
   assert.equal(expectedWaveR3DbMethods.length,3);
   assert.equal(expectedWaveR4DbMethods.length,7);
   assert.equal(expectedWaveR4SecurityMethods.length,4);
-  assert.equal(proto.coreMethods.filter(method=>method.startsWith('db.')).length,167);
+  assert.equal(expectedNavicatBackupMethods.length,1);
+  assert.equal(proto.coreMethods.filter(method=>method.startsWith('db.')).length,168);
   assert.equal(proto.coreMethods.filter(method=>method.startsWith('security.')).length,4);
-  assert.equal(proto.coreMethods.length,231);
-  assert.equal(proto.coreMethods.length+proto.desktopMethods.length,248);
+  assert.equal(proto.coreMethods.length,232);
+  assert.equal(proto.coreMethods.length+proto.desktopMethods.length,249);
   for(const method of [
     ...expectedPhase1DbMethods,
     ...expectedPhase2DbMethods,
@@ -935,6 +939,7 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 与 Wave 
     ...expectedWaveR3DbMethods,
     ...expectedWaveR4DbMethods,
     ...expectedWaveR4SecurityMethods,
+    ...expectedNavicatBackupMethods,
   ]){
     assert.ok(coreMethodSet.has(method),`missing coreMethod ${method}`);
   }
@@ -951,13 +956,17 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 与 Wave 
   const expectedPhase5ErrorCodes=[
     'DB_WORKSPACE_INVALID_FORMAT','DB_WORKSPACE_BAD_PASSPHRASE','DB_SYNC_REMOTE_FAILED','DB_ES_REQUEST_FAILED',
   ];
+  const expectedNavicatBackupErrorCodes=[
+    'DB_BACKUP_INVALID','DB_BACKUP_ENCRYPTED','DB_BACKUP_ENGINE_MISMATCH','DB_BACKUP_CORRUPTED','DB_BACKUP_LEGACY_PSC',
+  ];
   const errCodeSet=new Set(proto.dbErrorCodes);
-  assert.equal(proto.dbErrorCodes.length,44);
+  assert.equal(proto.dbErrorCodes.length,49);
   for(const code of [
     ...expectedPhase2ErrorCodes,
     ...expectedPhase3ErrorCodes,
     ...expectedPhase4ErrorCodes,
     ...expectedPhase5ErrorCodes,
+    ...expectedNavicatBackupErrorCodes,
   ]){
     assert.ok(errCodeSet.has(code),`missing DbErrorCode ${code}`);
   }
@@ -1239,7 +1248,7 @@ test('拒绝数据库与菜单坏消息反例（非法 seq、未知顶层字段�
 });
 
 test('files.download 文件与文件夹下载正反例夹具符合 v1 协议契约',()=>{
-  assert.equal(fixtures.length,189);
+  assert.equal(fixtures.length,196);
   const fileReq=fixtures.find(frame=>frame.type==='request'&&frame.id==='files-download-file-1');
   const fileRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='files-download-file-1'&&frame.ok===true);
   const dirReq=fixtures.find(frame=>frame.type==='request'&&frame.id==='files-download-dir-1');
@@ -1269,6 +1278,34 @@ test('files.download 文件与文件夹下载正反例夹具符合 v1 协议契�
     {...linkErr,error:{...linkErr.error,code:''}},
     {...limitErr,error:omit(limitErr.error,'retryable')},
     {...partialErr,extra:1},
+  ]) assert.equal(validate(frame),false,JSON.stringify(frame));
+});
+
+test('db.backup.inspectFile 与 Navicat 备份错误码正反例夹具符合 v1 协议契约',()=>{
+  const inspectReq=fixtures.find(frame=>frame.type==='request'&&frame.id==='db-backup-inspect-1');
+  const inspectRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-backup-inspect-1'&&frame.ok===true);
+  const invalidErr=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-backup-invalid'&&frame.ok===false);
+  const encryptedErr=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-backup-encrypted'&&frame.ok===false);
+  const mismatchErr=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-backup-mismatch'&&frame.ok===false);
+  const corruptedErr=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-backup-corrupted'&&frame.ok===false);
+  const legacyErr=fixtures.find(frame=>frame.type==='response'&&frame.id==='db-backup-legacy-psc'&&frame.ok===false);
+
+  assert.ok(inspectReq&&inspectReq.method==='db.backup.inspectFile'&&typeof inspectReq.params.fileToken==='string');
+  assert.ok(inspectRes&&inspectRes.result.format==='navicat_nb3'&&inspectRes.result.objectCount===2&&inspectRes.result.totalRows===128);
+  assert.ok(invalidErr&&invalidErr.error.code==='DB_BACKUP_INVALID');
+  assert.ok(encryptedErr&&encryptedErr.error.code==='DB_BACKUP_ENCRYPTED');
+  assert.ok(mismatchErr&&mismatchErr.error.code==='DB_BACKUP_ENGINE_MISMATCH');
+  assert.ok(corruptedErr&&corruptedErr.error.code==='DB_BACKUP_CORRUPTED');
+  assert.ok(legacyErr&&legacyErr.error.code==='DB_BACKUP_LEGACY_PSC');
+
+  for(const frame of [
+    omit(inspectReq,'params'),
+    {...inspectReq,params:'nb3'},
+    {...inspectReq,extra:1},
+    omit(inspectRes,'result'),
+    {...invalidErr,result:{}},
+    {...encryptedErr,error:{...encryptedErr.error,code:''}},
+    {...corruptedErr,error:omit(corruptedErr.error,'retryable')},
   ]) assert.equal(validate(frame),false,JSON.stringify(frame));
 });
 

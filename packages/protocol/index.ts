@@ -341,6 +341,11 @@ export const dbErrorCodes = [
   'DB_WORKSPACE_BAD_PASSPHRASE',
   'DB_SYNC_REMOTE_FAILED',
   'DB_ES_REQUEST_FAILED',
+  'DB_BACKUP_INVALID',
+  'DB_BACKUP_ENCRYPTED',
+  'DB_BACKUP_ENGINE_MISMATCH',
+  'DB_BACKUP_CORRUPTED',
+  'DB_BACKUP_LEGACY_PSC',
 ] as const;
 export type DbErrorCode = typeof dbErrorCodes[number];
 
@@ -2323,6 +2328,40 @@ export interface DbRestoreJobOptions {
   continueOnError?: boolean;
   useNativeTool?: boolean;
   dropExisting?: boolean;
+}
+export type DbBackupInspectFormat =
+  | 'navicat_nb3'
+  | 'sql'
+  | 'sql_gz'
+  | 'sqlite_file'
+  | 'unknown';
+export interface DbBackupInspectObject {
+  name: string;
+  type: string;
+  rows?: number;
+  hasData?: boolean;
+}
+export interface DbBackupInspectFileParams {
+  fileToken: string;
+  targetConnectionId?: string;
+}
+export interface DbBackupInspectFileResult {
+  format: DbBackupInspectFormat;
+  fileName: string;
+  sizeBytes: number;
+  databaseType?: string;
+  compatibleEngines?: DbEngine[];
+  compatibleWithTarget?: boolean;
+  sourceDatabase?: string;
+  sourceSchema?: string;
+  createdAt?: string;
+  comment?: string;
+  encrypted?: boolean;
+  metaVersion?: string;
+  objectCount?: number;
+  totalRows?: number;
+  objects?: DbBackupInspectObject[];
+  warnings?: string[];
 }
 
 export type DbDiffKind = 'schema' | 'data';
@@ -4415,6 +4454,7 @@ export interface CoreMethods {
   'db.backup.list': [{connectionId?: string; database?: string}, {backups: DbBackupRecord[]}];
   'db.backup.delete': [{id: string; deleteFile?: boolean}, {deleted: boolean}];
   'db.backup.prune': [DbBackupPruneParams, DbBackupPruneResult];
+  'db.backup.inspectFile': [DbBackupInspectFileParams, DbBackupInspectFileResult];
   'db.mongo.find': [DbMongoFindParams, DbMongoFindResult];
   'db.mongo.aggregate': [DbMongoAggregateParams, DbMongoAggregateResult];
   'db.mongo.mutate': [DbMongoMutateParams, DbMongoMutateResult];
@@ -4548,7 +4588,7 @@ export const coreMethods = [
   'db.data.browse','db.data.lookupFk','db.data.applyChanges',
   'db.import.inspectFile',
   'db.profile.list','db.profile.save','db.profile.delete',
-  'db.backup.list','db.backup.delete','db.backup.prune',
+  'db.backup.list','db.backup.delete','db.backup.prune','db.backup.inspectFile',
   'db.mongo.find','db.mongo.aggregate','db.mongo.mutate','db.mongo.indexes','db.mongo.validation',
   'db.mongo.gridfs.list','db.mongo.gridfs.upload','db.mongo.gridfs.download','db.mongo.gridfs.delete',
   'db.mongo.createCollection','db.mongo.diff','db.mongo.transfer','db.mongo.backup','db.mongo.restore',

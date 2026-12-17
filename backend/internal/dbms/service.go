@@ -179,7 +179,7 @@ func (s *Service) Close() {
 	s.consoleMu.Unlock()
 }
 
-// Handle dispatches all 167 db.* RPC methods defined in packages/protocol/index.ts.
+// Handle dispatches all 168 db.* RPC methods defined in packages/protocol/index.ts.
 func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	if s.store != nil && s.store.IsAppLocked() {
 		return nil, ErrAppLocked()

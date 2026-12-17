@@ -107,9 +107,11 @@ func TestAll167DbMethodsAnd4SecurityLockMethodsDispatched(t *testing.T) {
 		"db.model.validate", "db.model.convert",
 		"db.monitor.setVariable", "db.monitor.alertRule.list", "db.monitor.alertRule.save", "db.monitor.alertRule.delete",
 		"db.workspace.exportNcx",
+		// Backup inspect (1)
+		"db.backup.inspectFile",
 	}
-	if len(all167) != 167 {
-		t.Fatalf("expected 167 db.* methods, got %d", len(all167))
+	if len(all167) != 168 {
+		t.Fatalf("expected 168 db.* methods, got %d", len(all167))
 	}
 	seen := make(map[string]bool, len(all167))
 	for _, m := range all167 {

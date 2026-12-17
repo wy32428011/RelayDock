@@ -2571,6 +2571,7 @@ const schemas = {
     dryRun: bool,
     deleteFiles: bool,
   }),
+  'db.backup.inspectFile': shape({ fileToken: token }, { targetConnectionId: id }),
   'db.mongo.find': shape({ sessionId: id, database: dbIdent, collection: dbIdent }, {
     filterJson: text,
     projectionJson: str(65536),

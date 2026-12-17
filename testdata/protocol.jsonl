@@ -187,3 +187,10 @@
 {"v":1,"type":"response","id":"files-download-link","ok":false,"error":{"code":"FILE_LINK","message":"目录中包含符号链接，已停止操作以防止越界读取","retryable":false}}
 {"v":1,"type":"response","id":"files-download-limit","ok":false,"error":{"code":"DOWNLOAD_LIMIT","message":"目录条目过多或层级过深，请分批下载","retryable":false}}
 {"v":1,"type":"response","id":"files-download-partial","ok":false,"error":{"code":"DOWNLOAD_PARTIAL","message":"仅完成部分下载，请核对本机目标目录后再操作；不会自动回滚或重试","retryable":false}}
+{"v":1,"type":"request","id":"db-backup-inspect-1","method":"db.backup.inspectFile","params":{"fileToken":"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn","targetConnectionId":"db-conn-1"}}
+{"v":1,"type":"response","id":"db-backup-inspect-1","ok":true,"result":{"format":"navicat_nb3","fileName":"20261217120000.nb3","sizeBytes":1048576,"databaseType":"MYSQL","compatibleEngines":["mysql","mariadb","tidb","oceanbase_mysql"],"compatibleWithTarget":true,"sourceDatabase":"shop","sourceSchema":"shop","createdAt":"2026-12-17T04:00:00Z","metaVersion":"30101","objectCount":2,"totalRows":128,"objects":[{"name":"users","type":"Table","rows":128,"hasData":true},{"name":"v_users","type":"View","hasData":false}]}}
+{"v":1,"type":"response","id":"db-backup-invalid","ok":false,"error":{"code":"DB_BACKUP_INVALID","message":"所选文件不是有效的 Navicat .nb3 备份归档","retryable":false}}
+{"v":1,"type":"response","id":"db-backup-encrypted","ok":false,"error":{"code":"DB_BACKUP_ENCRYPTED","message":"不支持还原已加密的 Navicat .nb3 备份，请在 Navicat 中关闭加密后重新备份或提取 SQL","retryable":false}}
+{"v":1,"type":"response","id":"db-backup-mismatch","ok":false,"error":{"code":"DB_BACKUP_ENGINE_MISMATCH","message":"备份来源引擎与目标数据库连接引擎不兼容","retryable":false}}
+{"v":1,"type":"response","id":"db-backup-corrupted","ok":false,"error":{"code":"DB_BACKUP_CORRUPTED","message":"Navicat .nb3 备份归档成员校验失败或文件已损坏","retryable":false}}
+{"v":1,"type":"response","id":"db-backup-legacy-psc","ok":false,"error":{"code":"DB_BACKUP_LEGACY_PSC","message":"暂不支持 Navicat 11 旧版私有二进制 .psc/.psb 备份，请先在 Navicat 中提取为 .sql 或另存为 .nb3","retryable":false}}

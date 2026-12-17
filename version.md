@@ -4,6 +4,26 @@
 
 ---
 
+## v0.1.23（2026-12-17）
+
+### 变更内容：数据库对象树右键菜单增强（新建数据库、颜色标记、移动到文件夹、只读保护锁、刷新）与 Navicat `.nb3` 备份文件还原及 SQL 提取
+
+1. **增强数据库连接与对象树右键菜单，新增新建数据库与文件夹整理弹窗**
+   - 在 `apps/desktop/src/renderer/widgets/database/explorer.tsx` 重构连接节点右键菜单顺序与功能：`关闭连接` / `打开连接`、`新建查询`、`新建数据库…`、`编辑连接…`、`颜色 >`（7 种预设色标与恢复默认环境色标，即时更新连接图标与侧边色条）、`移动到文件夹…`、`开启只读保护锁 (防误写)` / `关闭只读保护锁`、`复制连接`、`刷新`、`服务器监控`、`用户与权限管理`（Redis 显示 `Redis ACL 管理`）、`还原备份 (含 Navicat .nb3)…`、`备份与还原…`、`工具与同步 >`、`生成数据库文档`、`运维联动 >` 及 `删除连接`；同步补齐数据库节点、文件夹分组行与备份目录右键菜单，并增加视口边界自动防裁切。
+   - 在 `apps/desktop/src/renderer/widgets/database/modals.tsx` 新增 `CreateDatabaseModal`（支持 MySQL/MariaDB/TiDB/OceanBase-MySQL 字符集与排序规则、PostgreSQL/Kingbase/openGauss 编码与 `LC_COLLATE`、MSSQL 排序规则及 ClickHouse `IF NOT EXISTS`，实时预览 `CREATE DATABASE` DDL 并受只读锁保护）与 `MoveToFolderModal`（支持移至根目录/指定文件夹及内联新建文件夹），在 `index.tsx` 接通对应状态与刷新逻辑。
+   - 修复 `backend/internal/dbms/handlers.go` 无活跃会话执行 `create_database` 时误连尚未创建库名的问题，并在 `backend/internal/dbms/driver/ddl.go` 增加字符集/排序规则标识符安全校验及 ClickHouse `IF NOT EXISTS` 支持。
+2. **新增 Navicat `.nb3` 备份文件解析、流式还原与 SQL 提取（纯 Go 实现，零新增依赖）**
+   - 新增 `backend/internal/dbms/jobs/navicat_nb3.go`，支持 Navicat 12–18 `.nb3` POSIX tar 归档检测、SHA-1 逐片完整性校验与流式还原，覆盖 MySQL/MariaDB/TiDB/OceanBase-MySQL、PostgreSQL/Kingbase/openGauss 与 SQLite，按依赖拓扑序执行护栏设置、可选逆序 `DROP`、结构 DDL、字符串感知批量多行 `INSERT`、索引/主键/自增、外键、序列校正及视图/触发器/事件，并支持 `extract_sql` 提取标准 SQL 文件。
+   - 准确识别并安全拦截加密 `.nb3`（`DB_BACKUP_ENCRYPTED`）、校验和损坏（`DB_BACKUP_CORRUPTED`）、跨引擎不兼容（`DB_BACKUP_ENGINE_MISMATCH`）、格式损坏（`DB_BACKUP_INVALID`）与旧版 Navicat 11 `.psc/.psb`（`DB_BACKUP_LEGACY_PSC`），报错日志经 `sqlutil.RedactSQL` 脱敏；同步接入 `executeRestore`、`executeRunSQLFile`、`Validate` 与 `db.backup.inspectFile` RPC。
+3. **完善跨进程协议契约、Electron 主进程安全边界与前端 `.nb3` 还原交互**
+   - 在 `packages/protocol/index.ts` 新增 `db.backup.inspectFile` 方法、`DbBackupInspectFileResult` 类型及 5 个 `DB_BACKUP_*` 错误码，同步更新 `testdata/protocol.jsonl`（增至 196 条共用夹具）、`tests/protocol.test.mjs` 与 `backend/internal/rpc/rpc_test.go`。
+   - 在 `apps/desktop/src/main/`（`dialogs.ts`、`file-grants.ts`、`validation.ts`、`faults.ts`）为备份/SQL 选择器加入 `.nb3` 过滤、支持 `db.backup.inspectFile` 非消耗令牌复用并补齐简体中文无泄露错误映射。
+   - 在 `BackupRestoreModal`（`import-export-wizard.tsx`）与 `SqlJobModal`（`modals.tsx`）选定本地 `.nb3` 后自动解析并展示来源引擎、来源库、对象数、行数、兼容性与加密提示，支持按对象勾选局部还原或提取 SQL；同步补齐 Go 单测、主进程边界测试与 Vitest 前端组件测试。
+4. **同步升级版本号至 `0.1.23`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 版本号为 `0.1.23`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.22（2026-12-17）
 
 ### 变更内容：终端右侧文件管理新增文件夹右键与快捷下载功能（跨进程协议、Go SFTP 递归下载与安全防护、Electron 目录授权及界面确认弹窗）

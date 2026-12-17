@@ -2,19 +2,22 @@ import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   AlertTriangle, Check, Command, Container, Copy, Database, Download, FileCode2,
-  FolderPlus, Keyboard, Play, Radar, RotateCcw, Search, Server, Trash2, Upload,
+  Folder, FolderInput, FolderPlus, Keyboard, Play, Plus, Radar, RotateCcw, Search, Server, Trash2, Upload,
 } from 'lucide-react';
 import type {
   Bridge,
+  DbBackupInspectFileResult,
   DbConnection,
   DbConnectionDraft,
+  DbDdlChangeSpec,
+  DbDdlPreview,
   DbDiscoveredDatabase,
   DbGroup,
   DbJobSummary,
   DbObjectKind,
   Host,
 } from '@relaydock/protocol';
-import { endpoint, faultText, requestKey } from '../../core';
+import { bytesLabel, endpoint, extractFaultCode, faultText, requestKey } from '../../core';
 import { writeClipboardText } from '../../lib/clipboard';
 import { Badge, EmptyState, Modal, Notice, Spinner } from '../../ui';
 import {
@@ -202,6 +205,8 @@ export function SqlJobModal({
   const [includeSequences, setIncludeSequences] = useState(true);
   const [continueOnError, setContinueOnError] = useState(false);
   const [validation, setValidation] = useState<{ ok: boolean; summary: string; warnings?: string[]; destructive?: boolean }>();
+  const [inspectInfo, setInspectInfo] = useState<DbBackupInspectFileResult>();
+  const [inspecting, setInspecting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -214,6 +219,34 @@ export function SqlJobModal({
     }
   }, [selectedConn?.sshHostId, remoteHostId]);
 
+  useEffect(() => {
+    if (isDump || executionLocation !== 'local' || !token) {
+      setInspectInfo(undefined);
+      return;
+    }
+    let live = true;
+    setInspecting(true);
+    api.call('db.backup.inspectFile', {
+      fileToken: token,
+      ...(connectionId ? { targetConnectionId: connectionId } : {}),
+    })
+      .then((res) => {
+        if (live) setInspectInfo(res);
+      })
+      .catch((cause) => {
+        if (!live) return;
+        const code = extractFaultCode(cause);
+        if (code && code.startsWith('DB_BACKUP_')) {
+          setInspectInfo(undefined);
+          setError(faultText(cause));
+        }
+      })
+      .finally(() => {
+        if (live) setInspecting(false);
+      });
+    return () => { live = false; };
+  }, [api, connectionId, executionLocation, isDump, token]);
+
   async function pickFile() {
     setError('');
     try {
@@ -225,6 +258,7 @@ export function SqlJobModal({
         setToken(picked.token);
         setPickedName(picked.name);
         setValidation(undefined);
+        setInspectInfo(undefined);
       }
     } catch (cause) {
       setError(faultText(cause));
@@ -271,7 +305,7 @@ export function SqlJobModal({
       return;
     }
     if (executionLocation === 'local' && !token) {
-      setError(isDump ? '请先选择本机保存路径。' : '请先选择要执行的 .sql 文件。');
+      setError(isDump ? '请先选择本机保存路径。' : '请先选择要执行的 SQL 或 Navicat .nb3 文件。');
       return;
     }
     if (executionLocation === 'remote_host' && (!remoteHostId || !remotePath.trim())) {
@@ -297,11 +331,19 @@ export function SqlJobModal({
       return;
     }
     if (executionLocation === 'local' && !token) {
-      setError(isDump ? '请先选择本机保存路径。' : '请先选择要执行的 .sql 文件。');
+      setError(isDump ? '请先选择本机保存路径。' : '请先选择要执行的 SQL 或 Navicat .nb3 文件。');
       return;
     }
     if (executionLocation === 'remote_host' && (!remoteHostId || !remotePath.trim())) {
       setError('请选择远端主机并填写绝对路径。');
+      return;
+    }
+    if (!isDump && inspectInfo?.encrypted) {
+      setError('该 Navicat .nb3 备份已加密，暂不支持直接还原。');
+      return;
+    }
+    if (!isDump && inspectInfo?.compatibleWithTarget === false) {
+      setError('该备份文件的源数据库类型与当前所选目标连接引擎不兼容，请切换匹配的连接后再执行。');
       return;
     }
     setBusy(true);
@@ -316,12 +358,14 @@ export function SqlJobModal({
     }
   }
 
+  const nb3Blocked = !isDump && Boolean(inspectInfo?.encrypted || inspectInfo?.compatibleWithTarget === false);
+
   return (
     <Modal
-      title={isDump ? '转储 SQL 文件' : '运行 SQL 文件'}
+      title={isDump ? '转储 SQL 文件' : '运行 SQL / 备份文件'}
       description={isDump
         ? '通过持久化后台任务流式导出表结构、数据及视图/例程/触发器/事件/序列为 .sql 文件，支持进度追踪、取消与日志复查。'
-        : '通过持久化后台任务流式分句执行超大 .sql 脚本，避免占用主线程与内存溢出。'}
+        : '通过持久化后台任务流式分句执行超大 .sql / .sql.gz 脚本，或直接还原 Navicat .nb3 备份文件，避免占用主线程与内存溢出。'}
       onDismiss={onCancel}
       busy={busy}
       className="db-job-modal"
@@ -360,7 +404,7 @@ export function SqlJobModal({
             <div className="key-picker">
               <button type="button" className="rd-button" disabled={busy} onClick={() => void pickFile()}>
                 {isDump ? <Download size={15} aria-hidden="true" /> : <Upload size={15} aria-hidden="true" />}
-                {isDump ? '选择保存位置 (.sql)' : '选择 .sql 文件'}
+                {isDump ? '选择保存位置 (.sql)' : '选择 .sql / .sql.gz / .nb3 文件'}
               </button>
               <span>{pickedName || '尚未选择本机文件'}</span>
             </div>
@@ -381,6 +425,36 @@ export function SqlJobModal({
                   <input type="checkbox" checked={overwriteConfirmed} disabled={busy} onChange={(e) => setOverwriteConfirmed(e.currentTarget.checked)} />
                   允许覆盖远端同名文件
                 </label>
+              )}
+            </div>
+          )}
+
+          {!isDump && inspecting && (
+            <p className="rd-loading"><Spinner />正在检查备份文件格式…</p>
+          )}
+          {!isDump && inspectInfo?.format === 'navicat_nb3' && (
+            <div className="db-nb3-inspect-card">
+              <div className="db-nb3-inspect-head">
+                <Badge tone="info">Navicat .nb3 备份</Badge>
+                {inspectInfo.databaseType && <Badge tone="neutral">{inspectInfo.databaseType}</Badge>}
+                {inspectInfo.encrypted ? (
+                  <Badge tone="error">已加密</Badge>
+                ) : inspectInfo.compatibleWithTarget === false ? (
+                  <Badge tone="error">引擎不兼容</Badge>
+                ) : inspectInfo.compatibleWithTarget === true ? (
+                  <Badge tone="good">兼容目标引擎</Badge>
+                ) : null}
+                <small>{bytesLabel(inspectInfo.sizeBytes)}</small>
+              </div>
+              <div className="db-nb3-meta-grid">
+                {inspectInfo.sourceDatabase && <span>来源库：<code>{inspectInfo.sourceDatabase}</code></span>}
+                <span>包含对象：<strong>{inspectInfo.objectCount ?? 0}</strong> 项</span>
+                <span>预计数据行：<strong>{inspectInfo.totalRows ?? 0}</strong> 行</span>
+              </div>
+              {inspectInfo.warnings && inspectInfo.warnings.length > 0 && (
+                <Notice tone={inspectInfo.encrypted || inspectInfo.compatibleWithTarget === false ? 'error' : 'warn'}>
+                  {inspectInfo.warnings.join('；')}
+                </Notice>
               )}
             </div>
           )}
@@ -445,9 +519,9 @@ export function SqlJobModal({
         <button type="button" className="rd-button" disabled={busy} onClick={() => void runValidate()}>
           {busy ? <Spinner /> : <FileCode2 size={14} aria-hidden="true" />}预检
         </button>
-        <button type="submit" form="db-sql-job-form" className={`rd-button ${!isDump && selectedConn?.envTag === 'prod' ? 'danger' : 'primary'}`} disabled={busy}>
+        <button type="submit" form="db-sql-job-form" className={`rd-button ${!isDump && selectedConn?.envTag === 'prod' ? 'danger' : 'primary'}`} disabled={busy || nb3Blocked}>
           {busy ? <Spinner /> : <Play size={14} aria-hidden="true" />}
-          {isDump ? '开始转储' : '开始运行 SQL'}
+          {isDump ? '开始转储' : inspectInfo?.format === 'navicat_nb3' ? '开始还原 .nb3' : '开始运行 SQL'}
         </button>
       </footer>
     </Modal>
@@ -1031,5 +1105,411 @@ export function HostLinkBanner({ host, onOpenTerminal }: { host: Host; onOpenTer
       <span>关联主机：{host.name} (<code>{endpoint(host)}</code>)</span>
       <button type="button" className="rd-button text-button" onClick={onOpenTerminal}>打开主机终端</button>
     </div>
+  );
+}
+
+const MYSQL_CHARSET_COLLATIONS: Record<string, string[]> = {
+  utf8mb4: ['utf8mb4_unicode_ci', 'utf8mb4_general_ci', 'utf8mb4_0900_ai_ci', 'utf8mb4_bin'],
+  utf8: ['utf8_general_ci', 'utf8_unicode_ci', 'utf8_bin'],
+  gbk: ['gbk_chinese_ci', 'gbk_bin'],
+  gb18030: ['gb18030_chinese_ci', 'gb18030_bin'],
+  latin1: ['latin1_swedish_ci', 'latin1_general_ci', 'latin1_bin'],
+};
+
+const PG_ENCODINGS = ['UTF8', 'SQL_ASCII', 'LATIN1', 'EUC_CN'];
+const MSSQL_COLLATIONS = ['Chinese_PRC_CI_AS', 'SQL_Latin1_General_CP1_CI_AS', 'Latin1_General_100_CI_AS_SC_UTF8'];
+
+function isMysqlLikeEngine(engine: DbConnection['engine']): boolean {
+  return engine === 'mysql' || engine === 'mariadb' || engine === 'tidb' || engine === 'oceanbase_mysql';
+}
+
+function isPostgresLikeEngine(engine: DbConnection['engine']): boolean {
+  return engine === 'postgresql' || engine === 'kingbase' || engine === 'opengauss';
+}
+
+export function CreateDatabaseModal({
+  api,
+  connection,
+  sessionId,
+  onCancel,
+  onCreated,
+}: {
+  api: Bridge;
+  connection: DbConnection;
+  sessionId?: string;
+  onCancel: () => void;
+  onCreated: (databaseName: string) => void;
+}) {
+  const isMysql = isMysqlLikeEngine(connection.engine);
+  const isPg = isPostgresLikeEngine(connection.engine);
+  const isMssql = connection.engine === 'mssql';
+  const isClickHouse = connection.engine === 'clickhouse';
+  const engineMeta = getEngineMeta(connection.engine);
+
+  const [dbName, setDbName] = useState('');
+  const [charset, setCharset] = useState(isMysql ? 'utf8mb4' : isPg ? 'UTF8' : '');
+  const [collation, setCollation] = useState(isMysql ? 'utf8mb4_unicode_ci' : '');
+  const [ifNotExists, setIfNotExists] = useState(true);
+  const [preview, setPreview] = useState<DbDdlPreview>();
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const ddlSpec = useMemo<DbDdlChangeSpec | undefined>(() => {
+    const trimmed = dbName.trim();
+    if (!trimmed) return undefined;
+    return {
+      action: 'create_database',
+      database: trimmed,
+      objectKind: 'database',
+      objectName: trimmed,
+      ...(charset.trim() ? { charset: charset.trim() } : {}),
+      ...(collation.trim() ? { collation: collation.trim() } : {}),
+      ...((isMysql || isClickHouse) ? { ifNotExists } : {}),
+    };
+  }, [charset, collation, dbName, ifNotExists, isClickHouse, isMysql]);
+
+  useEffect(() => {
+    if (!ddlSpec) {
+      setPreview(undefined);
+      setPreviewError('');
+      return;
+    }
+    let live = true;
+    setPreviewLoading(true);
+    setPreviewError('');
+    api.call('db.meta.previewDDL', {
+      connectionId: connection.id,
+      spec: ddlSpec,
+    })
+      .then((res) => {
+        if (live) setPreview(res);
+      })
+      .catch((cause) => {
+        if (live) {
+          setPreview(undefined);
+          setPreviewError(faultText(cause));
+        }
+      })
+      .finally(() => {
+        if (live) setPreviewLoading(false);
+      });
+    return () => { live = false; };
+  }, [api, connection.id, ddlSpec]);
+
+  async function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (!ddlSpec || busy || connection.readOnly) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api.call('db.meta.applyDDL', {
+        connectionId: connection.id,
+        ...(sessionId ? { sessionId } : {}),
+        spec: ddlSpec,
+        confirmed: true,
+        ...(preview?.sql ? { expectedSql: preview.sql } : {}),
+      });
+      onCreated(ddlSpec.database!);
+    } catch (cause) {
+      setError(faultText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const collationOptions = isMysql ? (MYSQL_CHARSET_COLLATIONS[charset] ?? []) : [];
+
+  return (
+    <Modal
+      title={`新建数据库 · ${connection.name}`}
+      description={`在 ${engineMeta.label} 连接上生成并执行 CREATE DATABASE 语句。`}
+      onDismiss={onCancel}
+      busy={busy}
+      className="db-create-db-modal"
+    >
+      <div className="rd-dialog-body">
+        <form id="db-create-db-form" className="rd-form" onSubmit={(e) => void handleSubmit(e)}>
+          <label>
+            数据库名称
+            <input
+              data-focus-initial
+              required
+              maxLength={128}
+              placeholder="如：app_analytics"
+              value={dbName}
+              disabled={busy || connection.readOnly}
+              onChange={(e) => {
+                setDbName(e.currentTarget.value);
+                setError('');
+              }}
+            />
+          </label>
+
+          {isMysql && (
+            <div className="rd-fields">
+              <label>
+                字符集 (CHARACTER SET)
+                <select
+                  aria-label="字符集"
+                  value={charset}
+                  disabled={busy || connection.readOnly}
+                  onChange={(e) => {
+                    const next = e.currentTarget.value;
+                    setCharset(next);
+                    const opts = MYSQL_CHARSET_COLLATIONS[next] ?? [];
+                    setCollation(opts[0] ?? '');
+                  }}
+                >
+                  <option value="">服务器默认</option>
+                  {Object.keys(MYSQL_CHARSET_COLLATIONS).map((cs) => (
+                    <option key={cs} value={cs}>{cs}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                排序规则 (COLLATE)
+                <select
+                  aria-label="排序规则"
+                  value={collation}
+                  disabled={busy || connection.readOnly || !charset}
+                  onChange={(e) => setCollation(e.currentTarget.value)}
+                >
+                  <option value="">字符集默认</option>
+                  {collationOptions.map((col) => (
+                    <option key={col} value={col}>{col}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
+
+          {isPg && (
+            <div className="rd-fields">
+              <label>
+                字符编码 (ENCODING)
+                <select
+                  aria-label="字符编码"
+                  value={charset}
+                  disabled={busy || connection.readOnly}
+                  onChange={(e) => setCharset(e.currentTarget.value)}
+                >
+                  <option value="">服务器默认</option>
+                  {PG_ENCODINGS.map((enc) => (
+                    <option key={enc} value={enc}>{enc}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                排序规则 (LC_COLLATE，可选)
+                <input
+                  aria-label="排序规则"
+                  placeholder="留空使用模板默认，如 en_US.UTF-8"
+                  value={collation}
+                  disabled={busy || connection.readOnly}
+                  onChange={(e) => setCollation(e.currentTarget.value)}
+                />
+              </label>
+            </div>
+          )}
+
+          {isMssql && (
+            <label>
+              排序规则 (COLLATE，可选)
+              <input
+                aria-label="排序规则"
+                list="db-mssql-collations"
+                placeholder="留空使用实例默认，如 Chinese_PRC_CI_AS"
+                value={collation}
+                disabled={busy || connection.readOnly}
+                onChange={(e) => setCollation(e.currentTarget.value)}
+              />
+              <datalist id="db-mssql-collations">
+                {MSSQL_COLLATIONS.map((col) => <option key={col} value={col} />)}
+              </datalist>
+            </label>
+          )}
+
+          {(isMysql || isClickHouse) && (
+            <label className="rd-check">
+              <input
+                type="checkbox"
+                checked={ifNotExists}
+                disabled={busy || connection.readOnly}
+                onChange={(e) => setIfNotExists(e.currentTarget.checked)}
+              />
+              不存在时才创建 (IF NOT EXISTS)
+            </label>
+          )}
+
+          <div className="db-subform">
+            <span className="db-field-label">SQL 预览</span>
+            {previewLoading ? (
+              <p className="rd-loading"><Spinner />正在生成 DDL 预览…</p>
+            ) : previewError ? (
+              <Notice tone="error">{previewError}</Notice>
+            ) : (
+              <pre className="db-ddl-pre">{preview?.sql || '-- 输入数据库名称后将自动预览 CREATE DATABASE 语句'}</pre>
+            )}
+          </div>
+
+          {connection.readOnly && (
+            <Notice tone="warn">当前连接已开启只读保护锁，请先关闭只读保护锁后再新建数据库。</Notice>
+          )}
+        </form>
+        {error && <Notice tone="error">{error}</Notice>}
+      </div>
+      <footer className="rd-dialog-footer">
+        <button type="button" className="rd-button" disabled={busy} onClick={onCancel}>取消</button>
+        <button
+          type="submit"
+          form="db-create-db-form"
+          className="rd-button primary"
+          disabled={busy || connection.readOnly || !dbName.trim() || Boolean(previewError)}
+        >
+          {busy ? <Spinner /> : <Plus size={14} aria-hidden="true" />}创建数据库
+        </button>
+      </footer>
+    </Modal>
+  );
+}
+
+export function MoveToFolderModal({
+  api,
+  connection,
+  groups,
+  connections,
+  onCancel,
+  onGroupsChanged,
+  onMoved,
+}: {
+  api: Bridge;
+  connection: DbConnection;
+  groups: DbGroup[];
+  connections: DbConnection[];
+  onCancel: () => void;
+  onGroupsChanged: () => Promise<void> | void;
+  onMoved: (groupId: string | undefined) => Promise<void>;
+}) {
+  const [selectedGroupId, setSelectedGroupId] = useState(connection.groupId ?? '');
+  const [newFolderName, setNewFolderName] = useState('');
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const countByGroup = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of connections) {
+      if (c.groupId) counts.set(c.groupId, (counts.get(c.groupId) ?? 0) + 1);
+    }
+    return counts;
+  }, [connections]);
+
+  async function handleCreateFolder() {
+    const trimmed = newFolderName.trim();
+    if (!trimmed || creatingFolder) return;
+    setCreatingFolder(true);
+    setError('');
+    try {
+      const saved = await api.call('db.group.save', { name: trimmed });
+      setNewFolderName('');
+      await onGroupsChanged();
+      if (saved?.id) setSelectedGroupId(saved.id);
+    } catch (cause) {
+      setError(faultText(cause));
+    } finally {
+      setCreatingFolder(false);
+    }
+  }
+
+  async function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await onMoved(selectedGroupId || undefined);
+    } catch (cause) {
+      setError(faultText(cause));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      title={`移动到文件夹 · ${connection.name}`}
+      description="选择目标文件夹对连接进行分组整理，或移至根目录。"
+      onDismiss={onCancel}
+      busy={busy || creatingFolder}
+    >
+      <div className="rd-dialog-body">
+        <form id="db-move-folder-form" className="rd-form" onSubmit={(e) => void handleSubmit(e)}>
+          <div className="db-folder-list" role="radiogroup" aria-label="目标文件夹列表">
+            <label className={`db-folder-item${selectedGroupId === '' ? ' is-selected' : ''}`}>
+              <input
+                type="radio"
+                name="db-move-folder"
+                value=""
+                checked={selectedGroupId === ''}
+                disabled={busy}
+                onChange={() => setSelectedGroupId('')}
+              />
+              <Database size={14} aria-hidden="true" />
+              <span className="db-folder-name">无文件夹（移至根目录）</span>
+              {!connection.groupId && <Badge tone="neutral">当前所在</Badge>}
+            </label>
+            {groups.map((g) => (
+              <label key={g.id} className={`db-folder-item${selectedGroupId === g.id ? ' is-selected' : ''}`}>
+                <input
+                  type="radio"
+                  name="db-move-folder"
+                  value={g.id}
+                  checked={selectedGroupId === g.id}
+                  disabled={busy}
+                  onChange={() => setSelectedGroupId(g.id)}
+                />
+                <Folder size={14} aria-hidden="true" />
+                <span className="db-folder-name">{g.name}</span>
+                <small className="db-tree-count">{countByGroup.get(g.id) ?? 0} 个连接</small>
+                {connection.groupId === g.id && <Badge tone="info">当前所在</Badge>}
+              </label>
+            ))}
+          </div>
+
+          <div className="db-folder-quick-create">
+            <input
+              aria-label="新建文件夹名称"
+              maxLength={128}
+              placeholder="输入新文件夹名称并一键创建…"
+              value={newFolderName}
+              disabled={busy || creatingFolder}
+              onChange={(e) => setNewFolderName(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleCreateFolder();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="rd-button"
+              disabled={busy || creatingFolder || !newFolderName.trim()}
+              onClick={() => void handleCreateFolder()}
+            >
+              {creatingFolder ? <Spinner /> : <FolderPlus size={14} aria-hidden="true" />}新建文件夹
+            </button>
+          </div>
+        </form>
+        {error && <Notice tone="error">{error}</Notice>}
+      </div>
+      <footer className="rd-dialog-footer">
+        <button type="button" className="rd-button" disabled={busy} onClick={onCancel}>取消</button>
+        <button type="submit" form="db-move-folder-form" className="rd-button primary" disabled={busy}>
+          {busy ? <Spinner /> : <FolderInput size={14} aria-hidden="true" />}移动到此处
+        </button>
+      </footer>
+    </Modal>
   );
 }

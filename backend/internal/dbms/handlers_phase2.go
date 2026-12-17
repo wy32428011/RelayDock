@@ -137,6 +137,25 @@ func (s *Service) handleBackup(ctx context.Context, method string, raw json.RawM
 		}
 		return jobs.PruneBackups(ctx, s.store, s.dataDir, p, true)
 
+	case "db.backup.inspectFile":
+		var p struct {
+			FileToken          string `json:"fileToken"`
+			TargetConnectionID string `json:"targetConnectionId"`
+		}
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.FileToken) == "" {
+			return nil, rpc.Error("BAD_PARAMS", "请先选择要检查的备份文件")
+		}
+		targetEngine := ""
+		if strings.TrimSpace(p.TargetConnectionID) != "" {
+			if conn, cErr := s.store.GetDbConnection(ctx, strings.TrimSpace(p.TargetConnectionID)); cErr == nil {
+				targetEngine = conn.Engine
+			}
+		}
+		return jobs.InspectBackupFile(strings.TrimSpace(p.FileToken), targetEngine)
+
 	default:
 		return nil, rpc.Error("UNKNOWN_METHOD", "不受支持的备份记录操作")
 	}
