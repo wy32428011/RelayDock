@@ -29,7 +29,7 @@ const applicationID = 0x52494e53 // RINS
 const schemaVersion = 2
 
 // DefaultVersion is used for standalone core builds that do not set a release version.
-const DefaultVersion = "0.1.23"
+const DefaultVersion = "0.1.24"
 
 type Store struct {
 	DB      *sql.DB

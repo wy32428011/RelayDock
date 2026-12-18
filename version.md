@@ -4,6 +4,19 @@
 
 ---
 
+## v0.1.24（2026-12-18）
+
+### 变更内容：修复数据库新建查询编辑器光标不可见与自动补全提示框配色问题
+
+1. **修复 SQL 查询编辑器输入光标不可见问题**
+   - 在 `apps/desktop/src/renderer/widgets/database/sql-editor.tsx` 的 `editorBaseTheme` 中为 CodeMirror 6 `drawSelection()` 渲染的 `.cm-cursor` 与 `.cm-dropCursor` 显式配置主题强调色（`var(--accent)`）与 `2px` 宽度的左边框，覆盖默认浅色基础主题的黑色光标样式，解决深色背景下输入时看不到光标的问题，并同时适配暗/亮双色主题。
+2. **修复自动补全提示框、诊断悬浮提示与搜索面板文字和底色对比度不足问题**
+   - 在 `editorBaseTheme` 中统一使用语义 CSS 变量（`var(--surface)`、`var(--surface-raised)`、`var(--text)`、`var(--muted)`、`var(--accent)`、`var(--line-control)`、`var(--divider)`）覆盖 `.cm-tooltip`、`.cm-tooltip-autocomplete` 候选列表、选中态 `li[aria-selected]`、匹配高亮 `.cm-completionMatchedText`、详情 `.cm-completionDetail`、文档浮窗 `.cm-completionInfo` 及 `.cm-panels` 搜索栏样式，解决深色模式下补全提示框白底浅字看不清的问题。
+3. **同步升级版本号为 `0.1.24`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 中的版本号为 `0.1.24`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.23（2026-12-17）
 
 ### 变更内容：「彩釉控制台」UI 视觉与动效全面升级及右键菜单超长滚动支持

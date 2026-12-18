@@ -1649,6 +1649,13 @@ const editorBaseTheme = EditorView.theme({
   },
   '.cm-scroller': { overflow: 'auto', fontFamily: 'var(--mono)' },
   '.cm-content': { caretColor: 'var(--accent)', padding: '8px 0' },
+  '&.cm-editor .cm-cursor, &.cm-editor .cm-dropCursor': {
+    borderLeftColor: 'var(--accent)',
+    borderLeftWidth: '2px',
+  },
+  '&.cm-focused .cm-cursor': {
+    borderLeftColor: 'var(--accent)',
+  },
   '.cm-gutters': {
     backgroundColor: 'var(--chrome)',
     color: 'var(--quiet)',
@@ -1663,6 +1670,90 @@ const editorBaseTheme = EditorView.theme({
     backgroundColor: 'color-mix(in srgb, var(--accent) 22%, transparent)',
     outline: '1px solid var(--accent-line)',
     borderRadius: '2px',
+  },
+  '&.cm-editor .cm-tooltip': {
+    backgroundColor: 'var(--surface)',
+    color: 'var(--text)',
+    border: '1px solid var(--line-control)',
+    borderRadius: '6px',
+    boxShadow: '0 8px 24px rgb(0 0 0 / 32%)',
+  },
+  '&.cm-editor .cm-tooltip .cm-tooltip-arrow:before': {
+    borderTopColor: 'var(--line-control)',
+    borderBottomColor: 'var(--line-control)',
+  },
+  '&.cm-editor .cm-tooltip .cm-tooltip-arrow:after': {
+    borderTopColor: 'var(--surface)',
+    borderBottomColor: 'var(--surface)',
+  },
+  '&.cm-editor .cm-tooltip-section:not(:first-child)': {
+    borderTop: '1px solid var(--divider)',
+  },
+  '&.cm-editor .cm-tooltip.cm-tooltip-autocomplete': {
+    backgroundColor: 'var(--surface)',
+    color: 'var(--text)',
+    border: '1px solid var(--line-control)',
+    borderRadius: '6px',
+    overflow: 'hidden',
+  },
+  '&.cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul': {
+    fontFamily: 'var(--mono)',
+    fontSize: '12.5px',
+    padding: '4px 0',
+  },
+  '&.cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li': {
+    color: 'var(--text)',
+    padding: '3px 8px',
+    lineHeight: '1.35',
+  },
+  '&.cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li:hover': {
+    backgroundColor: 'var(--surface-raised)',
+  },
+  '&.cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]': {
+    backgroundColor: 'color-mix(in srgb, var(--accent) 24%, var(--surface))',
+    color: 'var(--text)',
+  },
+  '&.cm-editor .cm-completionLabel': {
+    color: 'inherit',
+  },
+  '&.cm-editor .cm-completionMatchedText': {
+    color: 'var(--accent)',
+    fontWeight: '600',
+    textDecoration: 'underline',
+  },
+  '&.cm-editor .cm-completionDetail': {
+    color: 'var(--muted)',
+    marginLeft: '8px',
+    fontStyle: 'italic',
+  },
+  '&.cm-editor .cm-completionIcon': {
+    color: 'var(--muted)',
+    opacity: '0.9',
+  },
+  '&.cm-editor .cm-completionInfo': {
+    backgroundColor: 'var(--surface-raised)',
+    color: 'var(--text)',
+    border: '1px solid var(--line-control)',
+    borderRadius: '6px',
+    padding: '6px 10px',
+  },
+  '&.cm-editor .cm-panels': {
+    backgroundColor: 'var(--surface)',
+    color: 'var(--text)',
+    borderColor: 'var(--divider)',
+  },
+  '&.cm-editor .cm-panels.cm-panels-top': {
+    borderBottom: '1px solid var(--divider)',
+  },
+  '&.cm-editor .cm-panels.cm-panels-bottom': {
+    borderTop: '1px solid var(--divider)',
+  },
+  '&.cm-editor .cm-searchMatch': {
+    backgroundColor: 'color-mix(in srgb, var(--warn) 28%, transparent)',
+    outline: '1px solid color-mix(in srgb, var(--warn) 65%, transparent)',
+  },
+  '&.cm-editor .cm-searchMatch.cm-searchMatch-selected': {
+    backgroundColor: 'color-mix(in srgb, var(--accent) 34%, transparent)',
   },
   '.db-cm-diag-error': {
     textDecoration: 'underline wavy #ef4444',
