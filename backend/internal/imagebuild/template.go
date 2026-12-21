@@ -121,6 +121,26 @@ func jsonExecArray(parts ...string) string {
 	return string(b)
 }
 
+func escapeCopyGlob(src string) string {
+	if !strings.ContainsAny(src, `*?[]\`) {
+		return src
+	}
+	var b strings.Builder
+	b.Grow(len(src) + 4)
+	for i := 0; i < len(src); i++ {
+		switch src[i] {
+		case '*', '?', '[', ']', '\\':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(src[i])
+	}
+	return b.String()
+}
+
+func writeCopyJSON(b *strings.Builder, src, dst string) {
+	fmt.Fprintf(b, "COPY %s\n", jsonExecArray(escapeCopyGlob(src), dst))
+}
+
 func splitFieldsQuoted(raw string) []string {
 	return strings.Fields(raw)
 }
@@ -240,7 +260,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if spec.JavaOpts != "" {
 			fmt.Fprintf(&b, "ENV JAVA_OPTS=%q\n", spec.JavaOpts)
 		}
-		fmt.Fprintf(&b, "COPY %s %s/app.jar\n", jsonExecArray(jarFile), workDir)
+		writeCopyJSON(&b, jarFile, strings.TrimRight(workDir, "/")+"/app.jar")
 		writeExpose(&b, ports)
 		cmdLine := fmt.Sprintf("exec java $JAVA_OPTS -jar %s/app.jar", workDir)
 		if spec.StartArgs != "" {
@@ -268,7 +288,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 			fmt.Fprintf(&b, "ENV CATALINA_OPTS=%q\n", spec.CatalinaOpts)
 		}
 		fmt.Fprintf(&b, "RUN rm -rf /usr/local/tomcat/webapps/%s /usr/local/tomcat/webapps/%s.war\n", ctxName, ctxName)
-		fmt.Fprintf(&b, "COPY %s /usr/local/tomcat/webapps/%s.war\n", jsonExecArray(warFile), ctxName)
+		writeCopyJSON(&b, warFile, fmt.Sprintf("/usr/local/tomcat/webapps/%s.war", ctxName))
 		writeExpose(&b, ports)
 		b.WriteString(`CMD ["catalina.sh", "run"]` + "\n")
 
@@ -434,7 +454,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		if base == "scratch" {
 			targetBin = "/app"
 		}
-		fmt.Fprintf(&b, "COPY %s %s\n", jsonExecArray(binName), targetBin)
+		writeCopyJSON(&b, binName, targetBin)
 		if base != "scratch" {
 			fmt.Fprintf(&b, "RUN chmod +x %s\n", shellQuote(targetBin))
 		}
@@ -464,7 +484,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 			fmt.Fprintf(&b, "WORKDIR %s\n", workDir)
 			writeEnvAndLabels(&b, spec)
 			b.WriteString("ENV NODE_ENV=production\n")
-			fmt.Fprintf(&b, "COPY %s %s/\n", jsonExecArray(sourceName), workDir)
+			writeCopyJSON(&b, sourceName, strings.TrimRight(workDir, "/")+"/")
 			writeExpose(&b, ports)
 			fmt.Fprintf(&b, "CMD %s\n", jsonExecArray("sh", "-c", "exec "+startCmd))
 			break
@@ -534,7 +554,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 				b.WriteString("COPY . .\n")
 				b.WriteString("RUN pip install --no-cache-dir .\n")
 			} else if deps != "" {
-				fmt.Fprintf(&b, "COPY %s ./\n", jsonExecArray(deps))
+				writeCopyJSON(&b, deps, "./")
 				fmt.Fprintf(&b, "RUN if [ -f %s ]; then pip install --no-cache-dir -r %s; fi\n", shellQuote(deps), shellQuote(deps))
 				b.WriteString("COPY . .\n")
 			} else {
@@ -545,7 +565,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 			if file == "" {
 				file = "app.py"
 			}
-			fmt.Fprintf(&b, "COPY %s %s/\n", jsonExecArray(file), workDir)
+			writeCopyJSON(&b, file, strings.TrimRight(workDir, "/")+"/")
 		}
 		writeExpose(&b, ports)
 		fmt.Fprintf(&b, "CMD %s\n", jsonExecArray("sh", "-c", "exec "+startCmd))
@@ -561,7 +581,7 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		writeEnvAndLabels(&b, spec)
 		b.WriteString("COPY .relaydock.nginx.conf /etc/nginx/conf.d/default.conf\n")
 		if !isDir && sourceName != "" {
-			fmt.Fprintf(&b, "COPY %s /usr/share/nginx/html/index.html\n", jsonExecArray(sourceName))
+			writeCopyJSON(&b, sourceName, "/usr/share/nginx/html/index.html")
 		} else {
 			b.WriteString("COPY . /usr/share/nginx/html/\n")
 			b.WriteString("RUN rm -f /usr/share/nginx/html/.relaydock.nginx.conf /usr/share/nginx/html/Dockerfile /usr/share/nginx/html/.dockerignore\n")

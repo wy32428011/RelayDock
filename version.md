@@ -4,6 +4,22 @@
 
 ---
 
+## v0.1.26（2026-12-21）
+
+### 变更内容：修复镜像打包 Dockerfile COPY 语法错误导致 BuildKit 构建失败
+
+1. **统一修复 7 处混用 JSON 数组与外置目标路径的 `COPY` 模板**
+   - 在 `backend/internal/imagebuild/template.go` 新增 `writeCopyJSON`，将 `java-jar`、`java-war`、`go-binary`、`node-backend` 单文件、`python-backend` 依赖文件、`python-backend` 单文件与 `frontend-static` 单文件全部改为标准 Dockerfile JSON 数组形式 `COPY ["<src>","<dst>"]`（并对根目录 `workDir` 做尾斜杠规范化），解决 BuildKit 回退为 Shell 解析后将 `["..."]` 当作 glob 字符类并触发 `failed to match includepatterns: syntax error in pattern` 的问题。
+2. **新增 `COPY` 源文件名特殊字符 glob 转义**
+   - 在 `backend/internal/imagebuild/template.go` 新增 `escapeCopyGlob`，仅对字面源路径中的 `*`、`?`、`[`、`]`、`\` 进行反斜杠转义（普通文件名保持原样），避免文件名包含方括号或通配符时再次触发 BuildKit 匹配错误。
+3. **补齐单测与回归校验**
+   - 在 `backend/internal/imagebuild/imagebuild_test.go` 更新 `server.js` 与 `landing.html` 单文件模板断言，新增 `TestRenderDockerfileCopyJSONForm` 覆盖全部 7 种 `COPY` 场景（含连字符、空格及方括号 `my app [v2-1].jar`）并用 `json.Unmarshal` 与 `path.Match` 校验。
+   - 在 `apps/desktop/src/renderer/widgets/image-workspace.test.tsx` 同步修正 `samplePreview.dockerfile` 的 `COPY` 格式。
+4. **同步升级版本号为 `0.1.26`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 中的版本号为 `0.1.26`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.25（2026-12-21）
 
 ### 变更内容：镜像打包支持按应用文件从 Docker Hub 选择运行与构建基础镜像

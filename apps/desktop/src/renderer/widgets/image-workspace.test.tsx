@@ -48,7 +48,7 @@ const jarInspection: ImageSourceInspection = {
 };
 
 const samplePreview: ImageBuildPreview = {
-  dockerfile: 'FROM eclipse-temurin:17-jre\nCOPY ["orders-service.jar"] /app/app.jar\nEXPOSE 8080\n',
+  dockerfile: 'FROM eclipse-temurin:17-jre\nCOPY ["orders-service.jar","/app/app.jar"]\nEXPOSE 8080\n',
   dockerignore: '.git\n.env\n',
   dockerRun: 'docker run -d --name orders-service --restart unless-stopped -p 8080:8080 orders-service:1.0.0',
   dockerStop: 'docker stop orders-service && docker rm orders-service',

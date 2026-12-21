@@ -15,6 +15,7 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1355,7 +1356,7 @@ dependencies { compileOnly("jakarta.servlet:jakarta.servlet-api:6.0.0") }`), 064
 	if err != nil {
 		t.Fatalf("RenderPreview(.js): %v", err)
 	}
-	if strings.Contains(jsPrev.Dockerfile, "package*.json") || strings.Contains(jsPrev.Dockerfile, "npm ci") || !strings.Contains(jsPrev.Dockerfile, `COPY ["server.js"] /app/`) {
+	if strings.Contains(jsPrev.Dockerfile, "package*.json") || strings.Contains(jsPrev.Dockerfile, "npm ci") || !strings.Contains(jsPrev.Dockerfile, `COPY ["server.js","/app/"]`) {
 		t.Fatalf("expected single-stage Dockerfile for single .js file, got:\n%s", jsPrev.Dockerfile)
 	}
 
@@ -1370,7 +1371,7 @@ dependencies { compileOnly("jakarta.servlet:jakarta.servlet-api:6.0.0") }`), 064
 	if err != nil {
 		t.Fatalf("RenderPreview(.html): %v", err)
 	}
-	if !strings.Contains(htmlPrev.Dockerfile, `COPY ["landing.html"] /usr/share/nginx/html/index.html`) || htmlPrev.NginxConf == "" {
+	if !strings.Contains(htmlPrev.Dockerfile, `COPY ["landing.html","/usr/share/nginx/html/index.html"]`) || htmlPrev.NginxConf == "" {
 		t.Fatalf("unexpected .html preview: df=%s nginx=%s", htmlPrev.Dockerfile, htmlPrev.NginxConf)
 	}
 	htmlCtx := filepath.Join(root, "html-ctx.tar.gz")
@@ -1463,4 +1464,158 @@ dependencies { compileOnly("jakarta.servlet:jakarta.servlet-api:6.0.0") }`), 064
 		t.Fatalf("unexpected .python-version inspection: %+v err=%v", pyVerInsp, err)
 	}
 }
+
+func TestRenderDockerfileCopyJSONForm(t *testing.T) {
+	root := t.TempDir()
+
+	touchFile := func(name string) string {
+		p := filepath.Join(root, name)
+		if err := os.WriteFile(p, []byte("synthetic"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	jarHyphen := touchFile("orders-service-1.0.0.jar")
+	jarSpecial := touchFile("my app [v2-1].jar")
+	warHyphen := touchFile("portal-1.war")
+	binHyphen := touchFile("worker-amd64")
+	jsSingle := touchFile("app-server.js")
+	pySingle := touchFile("run-api.py")
+	htmlSingle := touchFile("landing-page.html")
+	pyDir := filepath.Join(root, "py-svc")
+	if err := os.MkdirAll(pyDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pyDir, "requirements.txt"), []byte("flask\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name        string
+		spec        BuildSpec
+		sourcePath  string
+		expectedSrc string
+		expectedDst string
+	}{
+		{
+			name: "java-jar hyphenated name",
+			spec: BuildSpec{
+				ProjectKind: "java-jar", ImageName: "orders", ImageTag: "1.0.0",
+				TargetArch: "amd64", EngineMode: "local", ArchiveFormat: "tar.gz", WorkDir: "/app",
+			},
+			sourcePath:  jarHyphen,
+			expectedSrc: "orders-service-1.0.0.jar",
+			expectedDst: "/app/app.jar",
+		},
+		{
+			name: "java-jar spaces and brackets",
+			spec: BuildSpec{
+				ProjectKind: "java-jar", ImageName: "orders", ImageTag: "1.0.0",
+				TargetArch: "amd64", EngineMode: "local", ArchiveFormat: "tar.gz", WorkDir: "/app",
+			},
+			sourcePath:  jarSpecial,
+			expectedSrc: "my app [v2-1].jar",
+			expectedDst: "/app/app.jar",
+		},
+		{
+			name: "java-war hyphenated name",
+			spec: BuildSpec{
+				ProjectKind: "java-war", ImageName: "portal", ImageTag: "1.0.0",
+				TargetArch: "amd64", EngineMode: "local", ArchiveFormat: "tar.gz", WarContextPath: "ROOT",
+			},
+			sourcePath:  warHyphen,
+			expectedSrc: "portal-1.war",
+			expectedDst: "/usr/local/tomcat/webapps/ROOT.war",
+		},
+		{
+			name: "go-binary hyphenated name",
+			spec: BuildSpec{
+				ProjectKind: "go-binary", ImageName: "worker", ImageTag: "1.0.0",
+				TargetArch: "amd64", EngineMode: "local", ArchiveFormat: "tar.gz", WorkDir: "/app",
+			},
+			sourcePath:  binHyphen,
+			expectedSrc: "worker-amd64",
+			expectedDst: "/app/app",
+		},
+		{
+			name: "node-backend single file",
+			spec: BuildSpec{
+				ProjectKind: "node-backend", ImageName: "node-svc", ImageTag: "1.0.0",
+				TargetArch: "amd64", EngineMode: "local", ArchiveFormat: "tar.gz", WorkDir: "/app",
+				StartCommand: "node app-server.js",
+			},
+			sourcePath:  jsSingle,
+			expectedSrc: "app-server.js",
+			expectedDst: "/app/",
+		},
+		{
+			name: "python-backend single file",
+			spec: BuildSpec{
+				ProjectKind: "python-backend", ImageName: "py-single", ImageTag: "1.0.0",
+				TargetArch: "amd64", EngineMode: "local", ArchiveFormat: "tar.gz", WorkDir: "/app",
+				StartCommand: "python run-api.py",
+			},
+			sourcePath:  pySingle,
+			expectedSrc: "run-api.py",
+			expectedDst: "/app/",
+		},
+		{
+			name: "python-backend directory requirements.txt",
+			spec: BuildSpec{
+				ProjectKind: "python-backend", ImageName: "py-svc", ImageTag: "1.0.0",
+				TargetArch: "amd64", EngineMode: "local", ArchiveFormat: "tar.gz", WorkDir: "/app",
+				PythonDepsFile: "requirements.txt", StartCommand: "python main.py",
+			},
+			sourcePath:  pyDir,
+			expectedSrc: "requirements.txt",
+			expectedDst: "./",
+		},
+		{
+			name: "frontend-static single html file",
+			spec: BuildSpec{
+				ProjectKind: "frontend-static", ImageName: "landing", ImageTag: "1.0.0",
+				TargetArch: "amd64", EngineMode: "local", ArchiveFormat: "tar.gz",
+			},
+			sourcePath:  htmlSingle,
+			expectedSrc: "landing-page.html",
+			expectedDst: "/usr/share/nginx/html/index.html",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prev, err := RenderPreview(tc.spec, tc.sourcePath)
+			if err != nil {
+				t.Fatalf("RenderPreview failed: %v", err)
+			}
+			var found int
+			for _, line := range strings.Split(prev.Dockerfile, "\n") {
+				trimmed := strings.TrimSpace(line)
+				if !strings.HasPrefix(trimmed, "COPY [") {
+					continue
+				}
+				found++
+				raw := strings.TrimPrefix(trimmed, "COPY ")
+				var arr []string
+				if err := json.Unmarshal([]byte(raw), &arr); err != nil {
+					t.Fatalf("invalid COPY JSON array %q: %v", trimmed, err)
+				}
+				if len(arr) != 2 {
+					t.Fatalf("expected 2-element COPY JSON array, got %q", trimmed)
+				}
+				matched, err := path.Match(arr[0], tc.expectedSrc)
+				if err != nil || !matched {
+					t.Fatalf("COPY pattern %q failed to match %q (matched=%v, err=%v)", arr[0], tc.expectedSrc, matched, err)
+				}
+				if arr[1] != tc.expectedDst {
+					t.Fatalf("COPY destination = %q, want %q", arr[1], tc.expectedDst)
+				}
+			}
+			if found == 0 {
+				t.Fatalf("expected at least one JSON-form COPY line in Dockerfile:\n%s", prev.Dockerfile)
+			}
+		})
+	}
+}
+
 
