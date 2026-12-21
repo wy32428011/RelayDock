@@ -1,6 +1,6 @@
 import type {
-  ImageBuildProxy, ImageBuildSpec, ImagePortMapping, ImageProjectKind,
-  ImageProxyMode, ImageTargetArch, TaskState,
+  ImageBuildProxy, ImageBuildSpec, ImageHubRepoItem, ImageHubRole,
+  ImagePortMapping, ImageProjectKind, ImageProxyMode, ImageTargetArch, TaskState,
 } from '@relaydock/protocol';
 
 export const MAX_IMAGE_PORTS = 32;
@@ -670,3 +670,456 @@ export function formatRegistryMirrorSummary(registryMirror?: string): string {
   return redactProxyUrl(trimmed);
 }
 
+function dedupeStrings(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const val = raw.trim();
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+  }
+  return out;
+}
+
+function detectJdkVersion(detectedRuntime?: string): '8' | '11' | '17' | '21' {
+  const text = (detectedRuntime ?? '').trim();
+  if (!text) return '17';
+  const explicit = /(?:jdk|java|jre|temurin|corretto)\s*[:/-]?\s*(?:1\.)?(21|17|11|8)\b/i.exec(text);
+  if (explicit) return explicit[1] as '8' | '11' | '17' | '21';
+  if (/\b1\.8\b/.test(text)) return '8';
+  const fallback = /\b(21|17|11|8)\b/.exec(text);
+  return fallback ? (fallback[1] as '8' | '11' | '17' | '21') : '17';
+}
+
+function detectTomcatVersion(detectedRuntime?: string): '10.1' | '9' {
+  const text = (detectedRuntime ?? '').toLowerCase();
+  if (text.includes('tomcat 10') || text.includes('10.1') || text.includes('jakarta')) {
+    return '10.1';
+  }
+  return '9';
+}
+
+function detectNodeVersion(detectedRuntime?: string): string {
+  const text = (detectedRuntime ?? '').trim();
+  const match = /(?:node(?:\.js)?\s*v?|v)?(24|22|20|18)(?:\.\d+)?\b/i.exec(text);
+  return match ? match[1] : '20';
+}
+
+function detectPythonVersion(detectedRuntime?: string): string {
+  const text = (detectedRuntime ?? '').trim();
+  const match = /(?:python\s*)?(3\.(?:13|12|11|10|9))\b/i.exec(text);
+  return match ? match[1] : '3.12';
+}
+
+function detectGoVersion(detectedRuntime?: string): string {
+  const text = (detectedRuntime ?? '').trim();
+  const match = /(?:go\s*)?(1\.(?:26|25|24|23|22|21|20))\b/i.exec(text);
+  return match ? match[1] : '1.24';
+}
+
+function makeHubRepo(
+  repository: string,
+  description: string,
+  isOfficial: boolean,
+  starCount: number,
+  pullCount: number,
+  recommendedReason: string,
+  suggestedTags: string[],
+): ImageHubRepoItem {
+  const slash = repository.indexOf('/');
+  const namespace = slash >= 0 ? repository.slice(0, slash) : (repository === 'scratch' ? '' : 'library');
+  const name = slash >= 0 ? repository.slice(slash + 1) : repository;
+  return {
+    repository,
+    namespace,
+    name,
+    description,
+    isOfficial,
+    starCount,
+    pullCount,
+    recommended: true,
+    recommendedReason,
+    suggestedTags: dedupeStrings(suggestedTags),
+  };
+}
+
+export function recommendedBaseImagesFor(
+  kind: ImageProjectKind,
+  role: ImageHubRole,
+  detectedRuntime?: string,
+  javaBuildTool?: 'maven' | 'gradle',
+  javaPackaging?: 'jar' | 'war',
+): ImageHubRepoItem[] {
+  if (role === 'builder') {
+    const jdk = detectJdkVersion(detectedRuntime);
+    switch (kind) {
+      case 'java-source':
+        if (javaBuildTool === 'gradle') {
+          return [
+            makeHubRepo(
+              'gradle',
+              'Gradle 官方构建镜像，预置 Gradle 与多版本 JDK。',
+              true,
+              4000,
+              500_000_000,
+              `适配当前 Gradle 项目（JDK ${jdk}）`,
+              [`8-jdk${jdk}`, `8-jdk${jdk}-alpine`, `8-jdk${jdk}-jammy`],
+            ),
+          ];
+        }
+        return [
+          makeHubRepo(
+            'maven',
+            'Apache Maven 官方构建镜像，适合 Java 源码多阶段编译。',
+            true,
+            4000,
+            1_000_000_000,
+            `适配当前 Maven 项目（JDK ${jdk}）`,
+            [`3.9-eclipse-temurin-${jdk}`, `3.9-eclipse-temurin-${jdk}-alpine`, `3.9-amazoncorretto-${jdk}`],
+          ),
+        ];
+      case 'go-source': {
+        const goVer = detectGoVersion(detectedRuntime);
+        return [
+          makeHubRepo(
+            'golang',
+            'Go 官方编译镜像，适合跨架构静态编译。',
+            true,
+            5100,
+            1_000_000_000,
+            `适配当前 Go 源码项目（Go ${goVer}）`,
+            [`${goVer}-alpine`, `${goVer}-bookworm`, '1.24-alpine', '1.23-alpine'],
+          ),
+        ];
+      }
+      case 'frontend-source': {
+        const nodeVer = detectNodeVersion(detectedRuntime);
+        return [
+          makeHubRepo(
+            'node',
+            'Node.js 官方镜像，用于执行前端打包构建。',
+            true,
+            13_000,
+            1_000_000_000,
+            `适配当前前端源码项目（Node ${nodeVer}）`,
+            [`${nodeVer}-alpine`, '22-alpine', '20-alpine', '18-alpine'],
+          ),
+        ];
+      }
+      default:
+        return [];
+    }
+  }
+
+  switch (kind) {
+    case 'java-jar':
+    case 'java-source':
+      if (kind === 'java-source' && javaPackaging === 'war') {
+        const jdk = detectJdkVersion(detectedRuntime);
+        const tv = detectTomcatVersion(detectedRuntime);
+        return [
+          makeHubRepo(
+            'tomcat',
+            'Apache Tomcat 官方镜像，用于托管 Java WAR Web 应用。',
+            true,
+            3700,
+            1_000_000_000,
+            `适配 WAR 包（Tomcat ${tv} / JDK ${jdk}）`,
+            [`${tv}-jre${jdk}-temurin`, `${tv}-jre${jdk}-temurin-jammy`, `${tv}-jdk${jdk}-corretto`],
+          ),
+          makeHubRepo(
+            'tomee',
+            'Apache TomEE 官方镜像，兼容 Jakarta EE / Java EE 规范。',
+            true,
+            400,
+            50_000_000,
+            `备选 WAR 应用服务器（JDK ${jdk}）`,
+            [`9-jre${jdk}-temurin`, `10-jre${jdk}-temurin`],
+          ),
+        ];
+      }
+      {
+        const jdk = detectJdkVersion(detectedRuntime);
+        return [
+          makeHubRepo(
+            'eclipse-temurin',
+            'Eclipse Adoptium OpenJDK 官方镜像，多架构支持完善。',
+            true,
+            1500,
+            500_000_000,
+            `首选 Java 运行时（JDK ${jdk}）`,
+            [`${jdk}-jre`, `${jdk}-jre-alpine`, `${jdk}-jre-jammy`, `${jdk}-jdk`],
+          ),
+          makeHubRepo(
+            'amazoncorretto',
+            'Amazon Corretto OpenJDK 发行版，长期安全维护。',
+            true,
+            900,
+            500_000_000,
+            `备选轻量 OpenJDK（JDK ${jdk}）`,
+            [`${jdk}-alpine-jdk`, `${jdk}-al2023-headless`, jdk],
+          ),
+          makeHubRepo(
+            'azul/zulu-openjdk-alpine',
+            'Azul Zulu OpenJDK Alpine 镜像，体积精简。',
+            false,
+            260,
+            100_000_000,
+            `精简 Alpine 镜像（JDK ${jdk}）`,
+            [`${jdk}-jre`, jdk],
+          ),
+          makeHubRepo(
+            'bellsoft/liberica-openjre-alpine',
+            'BellSoft Liberica OpenJRE Alpine 运行时。',
+            false,
+            120,
+            50_000_000,
+            `精简 OpenJRE 镜像（JDK ${jdk}）`,
+            [jdk, 'latest'],
+          ),
+          makeHubRepo(
+            'ibm-semeru-runtimes',
+            'IBM Semeru OpenJ9 运行时，内存占用更低。',
+            true,
+            150,
+            10_000_000,
+            `低内存占用运行时（JDK ${jdk}）`,
+            [`open-${jdk}-jre`, `open-${jdk}-jre-jammy`],
+          ),
+        ];
+      }
+    case 'java-war': {
+      const jdk = detectJdkVersion(detectedRuntime);
+      const tv = detectTomcatVersion(detectedRuntime);
+      return [
+        makeHubRepo(
+          'tomcat',
+          'Apache Tomcat 官方镜像，用于托管 Java WAR Web 应用。',
+          true,
+          3700,
+          1_000_000_000,
+          `适配 WAR 包（Tomcat ${tv} / JDK ${jdk}）`,
+          [`${tv}-jre${jdk}-temurin`, `${tv}-jre${jdk}-temurin-jammy`, `${tv}-jdk${jdk}-corretto`],
+        ),
+        makeHubRepo(
+          'tomee',
+          'Apache TomEE 官方镜像，兼容 Jakarta EE / Java EE 规范。',
+          true,
+          400,
+          50_000_000,
+          `备选 WAR 应用服务器（JDK ${jdk}）`,
+          [`9-jre${jdk}-temurin`, `10-jre${jdk}-temurin`],
+        ),
+      ];
+    }
+    case 'go-binary':
+    case 'go-source': {
+      const isGlibc = /(?:glibc|ld-linux)/i.test(detectedRuntime ?? '');
+      if (isGlibc) {
+        return [
+          makeHubRepo(
+            'debian',
+            'Debian 官方精简镜像，原生兼容 glibc 动态链接二进制。',
+            true,
+            5200,
+            1_000_000_000,
+            '检测到 glibc 动态链接，首选 Debian Slim',
+            ['bookworm-slim', 'stable-slim', 'trixie-slim'],
+          ),
+          makeHubRepo(
+            'ubuntu',
+            'Ubuntu 官方基础镜像，适合依赖常见系统库的可执行文件。',
+            true,
+            17_000,
+            1_000_000_000,
+            '兼容 glibc 动态链接的常见发行版',
+            ['24.04', '22.04'],
+          ),
+          makeHubRepo(
+            'alpine',
+            'Alpine Linux 轻量镜像（基于 musl libc）。',
+            true,
+            11_000,
+            1_000_000_000,
+            '仅静态/musl 兼容，glibc 二进制不可直接运行',
+            ['3.20', '3.21'],
+          ),
+          makeHubRepo(
+            'busybox',
+            'BusyBox 极简工具集镜像（提供 glibc 与 musl 变体）。',
+            true,
+            3400,
+            1_000_000_000,
+            '极简运行时（glibc 动态链接请选 glibc 标签）',
+            ['glibc', 'musl'],
+          ),
+        ];
+      }
+      return [
+        makeHubRepo(
+          'alpine',
+          'Alpine Linux 极简镜像，适合静态编译 Go / musl 二进制。',
+          true,
+          11_000,
+          1_000_000_000,
+          '体积小且含基础 Shell 与 CA 证书',
+          ['3.20', '3.21', '3.19'],
+        ),
+        makeHubRepo(
+          'debian',
+          'Debian 官方精简镜像，适合需 glibc 或系统动态库的应用。',
+          true,
+          5200,
+          1_000_000_000,
+          '如需 glibc 兼容性优先选用',
+          ['bookworm-slim', 'stable-slim'],
+        ),
+        makeHubRepo(
+          'ubuntu',
+          'Ubuntu 官方基础镜像，生态与系统库完备。',
+          true,
+          17_000,
+          1_000_000_000,
+          '常见 Linux 基础镜像',
+          ['24.04', '22.04'],
+        ),
+        makeHubRepo(
+          'busybox',
+          'BusyBox 极简镜像，包含基础命令行工具。',
+          true,
+          3400,
+          1_000_000_000,
+          '极简静态二进制运行时',
+          ['latest', 'musl'],
+        ),
+        makeHubRepo(
+          'scratch',
+          'Docker 空基础镜像，零额外依赖与最小攻击面。',
+          true,
+          0,
+          0,
+          '仅静态编译零依赖',
+          ['scratch'],
+        ),
+      ];
+    }
+    case 'node-backend': {
+      const ver = detectNodeVersion(detectedRuntime);
+      return [
+        makeHubRepo(
+          'node',
+          'Node.js 官方运行时镜像，多架构支持完善。',
+          true,
+          13_000,
+          1_000_000_000,
+          `首选 Node.js 运行时（Node ${ver}）`,
+          [`${ver}-alpine`, `${ver}-slim`, `${ver}-bookworm-slim`, '22-alpine', '20-alpine', '18-alpine'],
+        ),
+        makeHubRepo(
+          'oven/bun',
+          'Bun 高性能 JS/TS 运行时镜像。',
+          false,
+          300,
+          50_000_000,
+          '备选运行时（需配合 bun 启动命令）',
+          ['1-alpine', '1-slim'],
+        ),
+      ];
+    }
+    case 'python-backend': {
+      const ver = detectPythonVersion(detectedRuntime);
+      return [
+        makeHubRepo(
+          'python',
+          'Python 官方镜像，slim 变体兼顾体积与轮子兼容性。',
+          true,
+          9600,
+          1_000_000_000,
+          `首选 Python 运行时（Python ${ver}）`,
+          [`${ver}-slim`, `${ver}-alpine`, `${ver}-bookworm`, '3.12-slim', '3.11-slim', '3.13-slim'],
+        ),
+        makeHubRepo(
+          'continuumio/miniconda3',
+          'Miniconda3 科学计算环境镜像，含 Conda 包管理。',
+          false,
+          800,
+          100_000_000,
+          '适合依赖 Conda / 科学计算包的场景',
+          ['latest'],
+        ),
+      ];
+    }
+    case 'frontend-static':
+    case 'frontend-source':
+      return [
+        makeHubRepo(
+          'nginx',
+          'Nginx 官方 Web 服务器镜像，适合托管静态资源与 SPA。',
+          true,
+          20_000,
+          1_000_000_000,
+          '首选前端静态托管镜像',
+          ['1.27-alpine', '1.25-alpine', 'stable-alpine', 'mainline-alpine', '1.27-alpine-slim'],
+        ),
+        makeHubRepo(
+          'nginxinc/nginx-unprivileged',
+          '非 root 用户运行的 Nginx 镜像，提升容器安全性。',
+          false,
+          350,
+          100_000_000,
+          '非 root 运行，建议将容器端口设为 8080',
+          ['1.27-alpine', 'stable-alpine'],
+        ),
+      ];
+    default:
+      return [];
+  }
+}
+
+export function formatHubCount(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1).replace(/\.0$/, '')}B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  return String(Math.round(n));
+}
+
+export function quickBaseImageRefs(repos: ImageHubRepoItem[], max = 6): string[] {
+  if (max <= 0 || !repos.length) return [];
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  const maxTags = repos.reduce((acc, repo) => Math.max(acc, repo.suggestedTags?.length ?? 0), 0);
+  const pushRef = (ref: string) => {
+    if (!ref || seen.has(ref) || refs.length >= max) return;
+    seen.add(ref);
+    refs.push(ref);
+  };
+  for (let tagIndex = 0; tagIndex < Math.max(maxTags, 1) && refs.length < max; tagIndex++) {
+    for (const repo of repos) {
+      if (refs.length >= max) break;
+      const repository = repo.repository.trim();
+      if (!repository) continue;
+      if (repository === 'scratch') {
+        if (tagIndex === 0) pushRef('scratch');
+        continue;
+      }
+      const tag = repo.suggestedTags?.[tagIndex]?.trim();
+      if (tag) pushRef(`${repository}:${tag}`);
+    }
+  }
+  return refs;
+}
+
+export function extractHubRepository(imageRef: string): string {
+  let ref = imageRef.trim();
+  if (!ref) return '';
+  const digestIdx = ref.indexOf('@');
+  if (digestIdx >= 0) ref = ref.slice(0, digestIdx);
+  const lastSlash = ref.lastIndexOf('/');
+  const lastColon = ref.lastIndexOf(':');
+  if (lastColon > lastSlash) ref = ref.slice(0, lastColon);
+  if (ref.startsWith('docker.io/')) ref = ref.slice('docker.io/'.length);
+  if (ref.startsWith('library/')) ref = ref.slice('library/'.length);
+  return ref;
+}

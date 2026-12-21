@@ -65,7 +65,8 @@ func TestSharedProtocolFixture(t *testing.T) {
 					"db-ws-export-ncx-1",
 					"sec-lock-status-1", "sec-lock-config-1", "sec-lock-lock-1", "sec-lock-unlock-1",
 					"files-download-file-1", "files-download-dir-1",
-					"db-backup-inspect-1":
+					"db-backup-inspect-1",
+					"img-hub-search-1", "img-hub-tags-1":
 				default:
 					t.Fatalf("unexpected ok response id %q", r.ID)
 				}
@@ -80,7 +81,8 @@ func TestSharedProtocolFixture(t *testing.T) {
 					"DB_MODEL_CONFLICT", "DB_BI_QUERY_FORBIDDEN", "DB_CRON_INVALID", "DB_AUTOMATION_FAILED",
 					"DB_WORKSPACE_INVALID_FORMAT", "DB_WORKSPACE_BAD_PASSPHRASE", "DB_SYNC_REMOTE_FAILED", "DB_ES_REQUEST_FAILED",
 					"DB_BACKUP_INVALID", "DB_BACKUP_ENCRYPTED", "DB_BACKUP_ENGINE_MISMATCH", "DB_BACKUP_CORRUPTED", "DB_BACKUP_LEGACY_PSC",
-					"FILE_EXISTS", "FILE_LINK", "DOWNLOAD_LIMIT", "DOWNLOAD_PARTIAL":
+					"FILE_EXISTS", "FILE_LINK", "DOWNLOAD_LIMIT", "DOWNLOAD_PARTIAL",
+					"IMAGE_HUB_UNAVAILABLE":
 				default:
 					t.Fatalf("unexpected error response code %q", r.Error.Code)
 				}
@@ -97,7 +99,7 @@ func TestSharedProtocolFixture(t *testing.T) {
 		}
 		count++
 	}
-	if scanner.Err() != nil || count != 196 {
+	if scanner.Err() != nil || count != 201 {
 		t.Fatal(count, scanner.Err())
 	}
 }

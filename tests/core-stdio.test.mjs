@@ -76,6 +76,11 @@ test('真实 Go 进程通过标准流处理握手、目录、设置与本机样�
     assert.equal(proxyProfile.spec.proxy.httpProxy,'http://alice@127.0.0.1:7890');
     assert.equal((await call('image.profile.delete',{id:proxyProfile.id})).ok,true);
     assert.equal((await call('image.profile.delete',{id:imgProfile.id})).ok,true);
+    const hubRec=await call('image.hub.search',{query:'',projectKind:'java-jar',role:'runtime',detectedRuntime:'Spring Boot JAR（推荐 JDK 17）'});
+    assert.equal(hubRec.source,'live');
+    assert.ok(Array.isArray(hubRec.recommended) && hubRec.recommended.some(r=>r.repository==='eclipse-temurin'));
+    assert.ok(Array.isArray(hubRec.items) && hubRec.items.length===hubRec.recommended.length);
+    assert.equal((await frame('image.hub.tags',{repository:'harbor.local/nginx'})).error.code,'IMAGE_HUB_INVALID_REPO');
     const settings=await call('settings.get'); assert.ok(['dark','light','system'].includes(settings.theme));
     const settingKeys=['theme','connectionTimeoutSeconds','retryCount','retryIntervalSeconds','maxConcurrentHosts','repositoryUrl','updateCheckUrl','proxyUrl','resourceIndexUrl','cacheLimitMiB'];
     const allowed=Object.fromEntries(settingKeys.map(k=>[k,settings[k]]));

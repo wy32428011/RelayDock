@@ -4,6 +4,24 @@
 
 ---
 
+## v0.1.25（2026-12-21）
+
+### 变更内容：镜像打包支持按应用文件从 Docker Hub 选择运行与构建基础镜像
+
+1. **新增跨进程 Docker Hub 基础镜像检索与标签查询契约**
+   - 在 `packages/protocol/index.ts` 新增 `image.hub.search` / `image.hub.tags` 方法及 `ImageHub*` 类型，`ImageSourceInspection` 增加 `recommendedBaseImages`。
+   - 在 `apps/desktop/src/main/`（`validation.ts`、`faults.ts`、`dialogs.ts`）补齐参数校验、敏感凭据隔离、`IMAGE_HUB_UNAVAILABLE` / `IMAGE_HUB_INVALID_REPO` 中文错误映射及 `.js`/`.mjs`/`.cjs`/`.html`/`.htm` 单文件选择器过滤，并同步更新 `testdata/protocol.jsonl`、`tests/protocol.test.mjs`、`apps/desktop/src/main/boundary.test.ts` 与 `backend/internal/rpc/rpc_test.go`。
+2. **升级 Go 核心应用文件识别、Docker Hub 查询与单文件构建模板**
+   - 新增 `backend/internal/imagebuild/hub.go`，实现按应用类型与检测运行时推荐基础镜像目录、代理复用与密码脱敏、15s 超时/2 MiB 响应上限与重定向守卫、无凭据 key 2 分钟内存 TTL 缓存、忽略 `unknown` BuildKit attestation、严格匹配 `linux/{targetArch}`（ARM64 绝不回退 amd64）、按 rune 安全截断的中文告警及断网/429 降级回退；在 `types.go`、`service.go` 接通 `image.hub.search` 与 `image.hub.tags`。
+   - 在 `backend/internal/imagebuild/detect.go` 增强 JAR/WAR `.class` 魔数 JDK 版本回退识别、`jakarta.servlet`/`jakarta.ee` Tomcat `10.1` 检测、ELF `PT_INTERP` glibc/musl 区分（glibc 默认推荐 `debian:bookworm-slim`）、Node/Python 项目版本识别及 `.js`/`.mjs`/`.cjs`/`.html`/`.htm` 单文件识别，并统一填充 `RecommendedBaseImages`。
+   - 在 `backend/internal/imagebuild/template.go` 与 `context.go` 完善单文件 `node-backend` 单阶段 Dockerfile 模板及单文件 `frontend-static` 的 `index.html` + `.relaydock.nginx.conf` 上下文打包，并补充 `hub_test.go`、`imagebuild_test.go` 与 `tests/core-stdio.test.mjs` 用例。
+3. **升级镜像打包工作台基础镜像选择体验**
+   - 新增 `apps/desktop/src/renderer/widgets/docker-hub-picker.tsx`，在 `image-meta.ts`、`image-spec-form.tsx` 与 `widgets.css` 实现运行/构建双角色「从 Docker Hub 选择」原生 `<dialog>` 弹窗、适配当前应用的推荐镜像快捷选项、目标架构兼容筛选与禁选护栏、离线降级告警与重试、代理安全透传，保留手填私有仓库能力，并在确认弹窗增加「运行基础镜像」核对行；同步补齐 `image-workspace.test.tsx` 单测。
+4. **同步升级版本号为 `0.1.25`**
+   - 统一更新 `package.json`、`apps/desktop/package.json`、`package-lock.json` 与 `backend/internal/state/store.go` 中的版本号为 `0.1.25`，并在 `version.md` 记录本次变更。
+
+---
+
 ## v0.1.24（2026-12-18）
 
 ### 变更内容：修复数据库新建查询编辑器光标不可见与自动补全提示框配色问题

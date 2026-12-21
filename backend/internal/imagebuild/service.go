@@ -2,6 +2,7 @@ package imagebuild
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -59,6 +60,10 @@ type Service struct {
 	workRoot string
 	local    localEngine
 
+	hubBaseURL   string
+	hubTLSConfig *tls.Config
+	hubCache     *dockerHubCache
+
 	// Overridable hooks for isolated tests.
 	runRemoteBuild  func(ctx context.Context, taskID string, host state.Host, spec BuildSpec, ctxTarGz, ctxSha, outputPath string, runtimeOpts buildRuntimeOpts, logFn func(string), progressFn func(string, float64, string)) (localBuildResult, error)
 	runRemoteDeploy func(ctx context.Context, taskID string, host state.Host, archivePath, expectedSha string, logFn func(string), progressFn func(string, float64, string)) (deployResult, error)
@@ -92,17 +97,19 @@ func newService(db *sql.DB, hosts hostStore, dial func(context.Context, state.Ho
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	s := &Service{
-		db:       db,
-		hosts:    hosts,
-		dial:     dial,
-		emit:     emit,
-		workRoot: workRoot,
-		local:    &cliLocalEngine{workRoot: workRoot},
-		ctx:      ctx,
-		stop:     stop,
-		limit:    2,
-		jobs:     make(map[string]*job),
-		busy:     make(map[string]*job),
+		db:         db,
+		hosts:      hosts,
+		dial:       dial,
+		emit:       emit,
+		workRoot:   workRoot,
+		local:      &cliLocalEngine{workRoot: workRoot},
+		hubBaseURL: defaultDockerHubBaseURL,
+		hubCache:   newDockerHubCache(hubCacheTTL, hubCacheMaxEntries),
+		ctx:        ctx,
+		stop:       stop,
+		limit:      2,
+		jobs:       make(map[string]*job),
+		busy:       make(map[string]*job),
 	}
 	s.runRemoteBuild = s.buildRemote
 	s.runRemoteDeploy = s.executeDeploy
@@ -271,6 +278,20 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		}
 		err := s.deleteProfile(ctx, p.ID)
 		return map[string]bool{"ok": err == nil}, err
+
+	case "image.hub.search":
+		var p HubSearchParams
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.searchDockerHub(ctx, p)
+
+	case "image.hub.tags":
+		var p HubTagsParams
+		if err := rpc.Decode(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.listDockerHubTags(ctx, p)
 
 	default:
 		return nil, rpc.Error("UNKNOWN_METHOD", "不受支持的镜像打包操作")

@@ -451,13 +451,27 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 			base = "node:20-alpine"
 		}
 		base = applyRegistryMirror(base, spec.RegistryMirror)
+		startCmd := spec.StartCommand
+		if startCmd == "" {
+			if !isDir && sourceName != "" {
+				startCmd = "node " + sourceName
+			} else {
+				startCmd = "npm run start"
+			}
+		}
+		if !isDir && sourceName != "" {
+			fmt.Fprintf(&b, "FROM %s\n", base)
+			fmt.Fprintf(&b, "WORKDIR %s\n", workDir)
+			writeEnvAndLabels(&b, spec)
+			b.WriteString("ENV NODE_ENV=production\n")
+			fmt.Fprintf(&b, "COPY %s %s/\n", jsonExecArray(sourceName), workDir)
+			writeExpose(&b, ports)
+			fmt.Fprintf(&b, "CMD %s\n", jsonExecArray("sh", "-c", "exec "+startCmd))
+			break
+		}
 		pm := spec.PackageManager
 		if pm == "" {
 			pm = "npm"
-		}
-		startCmd := spec.StartCommand
-		if startCmd == "" {
-			startCmd = "npm run start"
 		}
 		fmt.Fprintf(&b, "FROM %s AS builder\n", base)
 		b.WriteString("WORKDIR /src\n")
@@ -546,8 +560,12 @@ func renderDockerfile(spec BuildSpec, sourcePath, sourceName string, isDir bool)
 		fmt.Fprintf(&b, "FROM %s\n", base)
 		writeEnvAndLabels(&b, spec)
 		b.WriteString("COPY .relaydock.nginx.conf /etc/nginx/conf.d/default.conf\n")
-		b.WriteString("COPY . /usr/share/nginx/html/\n")
-		b.WriteString("RUN rm -f /usr/share/nginx/html/.relaydock.nginx.conf /usr/share/nginx/html/Dockerfile /usr/share/nginx/html/.dockerignore\n")
+		if !isDir && sourceName != "" {
+			fmt.Fprintf(&b, "COPY %s /usr/share/nginx/html/index.html\n", jsonExecArray(sourceName))
+		} else {
+			b.WriteString("COPY . /usr/share/nginx/html/\n")
+			b.WriteString("RUN rm -f /usr/share/nginx/html/.relaydock.nginx.conf /usr/share/nginx/html/Dockerfile /usr/share/nginx/html/.dockerignore\n")
+		}
 		writeExpose(&b, ports)
 		b.WriteString(`CMD ["nginx", "-g", "daemon off;"]` + "\n")
 

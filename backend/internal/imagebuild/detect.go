@@ -3,6 +3,7 @@ package imagebuild
 import (
 	"archive/zip"
 	"bufio"
+	"debug/elf"
 	"encoding/binary"
 	"encoding/json"
 	"io"
@@ -18,10 +19,14 @@ import (
 )
 
 var (
-	goVersionLineRe = regexp.MustCompile(`(?m)^go\s+(1\.\d+)(?:\.\d+)?\s*$`)
-	pomJavaVerRe    = regexp.MustCompile(`<(?:java\.version|maven\.compiler\.release|maven\.compiler\.source)>\s*(?:1\.)?(\d+)\s*</`)
-	pomPackagingRe  = regexp.MustCompile(`<packaging>\s*(jar|war)\s*</packaging>`)
-	gradleJavaVerRe = regexp.MustCompile(`(?:JavaLanguageVersion\.of\(|sourceCompatibility\s*=\s*['"]?(?:1\.)?)(\d+)`)
+	goVersionLineRe   = regexp.MustCompile(`(?m)^go\s+(1\.\d+)(?:\.\d+)?\s*$`)
+	pomJavaVerRe      = regexp.MustCompile(`<(?:java\.version|maven\.compiler\.release|maven\.compiler\.source)>\s*(?:1\.)?(\d+)\s*</`)
+	pomPackagingRe    = regexp.MustCompile(`<packaging>\s*(jar|war)\s*</packaging>`)
+	gradleJavaVerRe   = regexp.MustCompile(`(?:JavaLanguageVersion\.of\(|sourceCompatibility\s*=\s*['"]?(?:1\.)?)(\d+)`)
+	pyShebangVerRe    = regexp.MustCompile(`(?i)python(3\.(?:13|12|11|10|9))\b`)
+	pyRequiresLineRe  = regexp.MustCompile(`(?im)^\s*requires-python\s*=\s*['"]([^'"]+)['"]`)
+	pyVersionTokenRe  = regexp.MustCompile(`(?i)(?:python[- ]?)?(3\.(?:13|12|11|10|9))\b`)
+	nodeMajorTokenRe  = regexp.MustCompile(`(?:^|[^0-9.])v?(24|22|20|18)(?:[^0-9]|$)`)
 )
 
 var ignoredScanDirs = map[string]bool{
@@ -110,6 +115,7 @@ func inspectSingleFile(parent *os.Root, leaf string, info os.FileInfo) (SourceIn
 		out.CandidateKinds = []string{"java-jar"}
 		out.DetectedRuntime = runtimeDesc
 		out.SuggestedSpec = baseSpec
+		out.RecommendedBaseImages = recommendedHubRepos(baseSpec.ProjectKind, "runtime", out.DetectedRuntime, baseSpec.JavaBuildTool, baseSpec.JavaPackaging)
 		return out, nil
 
 	case ".war":
@@ -122,6 +128,7 @@ func inspectSingleFile(parent *os.Root, leaf string, info os.FileInfo) (SourceIn
 		out.CandidateKinds = []string{"java-war"}
 		out.DetectedRuntime = runtimeDesc
 		out.SuggestedSpec = baseSpec
+		out.RecommendedBaseImages = recommendedHubRepos(baseSpec.ProjectKind, "runtime", out.DetectedRuntime, baseSpec.JavaBuildTool, baseSpec.JavaPackaging)
 		return out, nil
 
 	case ".go":
@@ -135,18 +142,48 @@ func inspectSingleFile(parent *os.Root, leaf string, info os.FileInfo) (SourceIn
 		out.DetectedRuntime = "Go 单文件源码"
 		out.DetectedEntrypoints = []string{leaf}
 		out.SuggestedSpec = baseSpec
+		out.RecommendedBaseImages = recommendedHubRepos(baseSpec.ProjectKind, "runtime", out.DetectedRuntime, baseSpec.JavaBuildTool, baseSpec.JavaPackaging)
+		return out, nil
+
+	case ".js", ".mjs", ".cjs":
+		baseSpec.ProjectKind = "node-backend"
+		baseSpec.BaseImage = "node:20-alpine"
+		baseSpec.StartCommand = "node " + leaf
+		setDefaultPort(&baseSpec, 3000)
+		out.DetectedKind = "node-backend"
+		out.CandidateKinds = []string{"node-backend"}
+		out.DetectedRuntime = "Node.js 单文件脚本"
+		out.DetectedEntrypoints = []string{leaf}
+		out.SuggestedSpec = baseSpec
+		out.RecommendedBaseImages = recommendedHubRepos(baseSpec.ProjectKind, "runtime", out.DetectedRuntime, baseSpec.JavaBuildTool, baseSpec.JavaPackaging)
+		return out, nil
+
+	case ".html", ".htm":
+		baseSpec.ProjectKind = "frontend-static"
+		baseSpec.BaseImage = "nginx:1.25-alpine"
+		setDefaultPort(&baseSpec, 80)
+		baseSpec.SpaFallback = boolPtr(false)
+		baseSpec.EnableGzip = boolPtr(true)
+		out.DetectedKind = "frontend-static"
+		out.CandidateKinds = []string{"frontend-static"}
+		out.DetectedRuntime = "前端静态页面文件"
+		out.DetectedEntrypoints = []string{leaf}
+		out.SuggestedSpec = baseSpec
+		out.RecommendedBaseImages = recommendedHubRepos(baseSpec.ProjectKind, "runtime", out.DetectedRuntime, baseSpec.JavaBuildTool, baseSpec.JavaPackaging)
 		return out, nil
 
 	case ".py":
+		pyVer := inspectPythonShebang(parent, leaf)
 		baseSpec.ProjectKind = "python-backend"
-		baseSpec.BaseImage = "python:3.12-slim"
+		baseSpec.BaseImage = "python:" + pyVer + "-slim"
 		baseSpec.StartCommand = "python " + leaf
 		setDefaultPort(&baseSpec, 8000)
 		out.DetectedKind = "python-backend"
 		out.CandidateKinds = []string{"python-backend"}
-		out.DetectedRuntime = "Python 单文件脚本"
+		out.DetectedRuntime = "Python " + pyVer + " 单文件脚本"
 		out.DetectedEntrypoints = []string{leaf}
 		out.SuggestedSpec = baseSpec
+		out.RecommendedBaseImages = recommendedHubRepos(baseSpec.ProjectKind, "runtime", out.DetectedRuntime, baseSpec.JavaBuildTool, baseSpec.JavaPackaging)
 		return out, nil
 	}
 
@@ -154,6 +191,9 @@ func inspectSingleFile(parent *os.Root, leaf string, info os.FileInfo) (SourceIn
 	kind, arch, warningText := inspectBinaryHeader(parent, leaf)
 	baseSpec.ProjectKind = "go-binary"
 	baseSpec.BaseImage = "alpine:3.20"
+	if strings.Contains(strings.ToLower(kind), "glibc") {
+		baseSpec.BaseImage = "debian:bookworm-slim"
+	}
 	setDefaultPort(&baseSpec, 8080)
 	if arch == "amd64" || arch == "arm64" {
 		baseSpec.TargetArch = arch
@@ -166,6 +206,7 @@ func inspectSingleFile(parent *os.Root, leaf string, info os.FileInfo) (SourceIn
 		out.Warnings = append(out.Warnings, warningText)
 	}
 	out.SuggestedSpec = baseSpec
+	out.RecommendedBaseImages = recommendedHubRepos(baseSpec.ProjectKind, "runtime", out.DetectedRuntime, baseSpec.JavaBuildTool, baseSpec.JavaPackaging)
 	return out, nil
 }
 
@@ -298,10 +339,14 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 		if !hasRootFile["pom.xml"] {
 			tool = "gradle"
 		}
-		jdk, packaging := parseJavaProject(root, tool)
+		jdk, packaging, tomcatVer := parseJavaProject(root, tool)
 		if primaryKind == "" {
 			primaryKind = "java-source"
-			runtimeDesc = strings.ToUpper(tool[:1]) + tool[1:] + " Java " + jdk + " 项目（" + strings.ToUpper(packaging) + "）"
+			if packaging == "war" {
+				runtimeDesc = strings.ToUpper(tool[:1]) + tool[1:] + " Java " + jdk + " 项目（WAR / Tomcat " + tomcatVer + "）"
+			} else {
+				runtimeDesc = strings.ToUpper(tool[:1]) + tool[1:] + " Java " + jdk + " 项目（" + strings.ToUpper(packaging) + "）"
+			}
 			spec.JavaBuildTool = tool
 			spec.JavaPackaging = packaging
 			if tool == "maven" {
@@ -309,7 +354,7 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 				spec.BuildCommand = "mvn -B -DskipTests clean package"
 				if packaging == "war" {
 					spec.ArtifactPattern = "target/*.war"
-					spec.BaseImage = tomcatImage("9", jdk)
+					spec.BaseImage = tomcatImage(tomcatVer, jdk)
 					spec.WarContextPath = "ROOT"
 				} else {
 					spec.ArtifactPattern = "target/*.jar"
@@ -320,7 +365,7 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 				if packaging == "war" {
 					spec.BuildCommand = "gradle --no-daemon clean war -x test"
 					spec.ArtifactPattern = "build/libs/*.war"
-					spec.BaseImage = tomcatImage("9", jdk)
+					spec.BaseImage = tomcatImage(tomcatVer, jdk)
 					spec.WarContextPath = "ROOT"
 				} else {
 					spec.BuildCommand = "gradle --no-daemon clean build -x test"
@@ -333,7 +378,7 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 	}
 
 	if hasRootFile["package.json"] {
-		pkgKind, pm, buildCmd, startCmd, outDir, pkgName, desc := parsePackageJSON(root, hasRootFile)
+		pkgKind, pm, nodeVer, buildCmd, startCmd, outDir, pkgName, desc := parsePackageJSON(root, hasRootFile)
 		addCandidate(pkgKind)
 		if pkgKind == "frontend-source" {
 			addCandidate("node-backend")
@@ -347,7 +392,7 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 			primaryKind = pkgKind
 			runtimeDesc = desc
 			spec.PackageManager = pm
-			spec.BuilderImage = "node:20-alpine"
+			spec.BuilderImage = "node:" + nodeVer + "-alpine"
 			spec.BuildCommand = buildCmd
 			if pkgKind == "frontend-source" {
 				spec.BaseImage = "nginx:1.25-alpine"
@@ -356,7 +401,7 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 				spec.SpaFallback = boolPtr(true)
 				spec.EnableGzip = boolPtr(true)
 			} else {
-				spec.BaseImage = "node:20-alpine"
+				spec.BaseImage = "node:" + nodeVer + "-alpine"
 				spec.StartCommand = startCmd
 				setDefaultPort(&spec, 3000)
 			}
@@ -378,8 +423,9 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 			case hasRootFile["app.py"] && !hasRootFile["main.py"]:
 				startCmd = "python app.py"
 			}
-			runtimeDesc = "Python 后端项目"
-			spec.BaseImage = "python:3.12-slim"
+			pyVer := parsePythonVersion(root)
+			runtimeDesc = "Python " + pyVer + " 后端项目"
+			spec.BaseImage = "python:" + pyVer + "-slim"
 			spec.PythonDepsFile = depsFile
 			spec.StartCommand = startCmd
 			setDefaultPort(&spec, 8000)
@@ -438,6 +484,7 @@ func inspectDirectory(parent *os.Root, leaf string) (SourceInspection, error) {
 	out.CandidateKinds = candidates
 	out.DetectedRuntime = runtimeDesc
 	out.SuggestedSpec = spec
+	out.RecommendedBaseImages = recommendedHubRepos(spec.ProjectKind, "runtime", out.DetectedRuntime, spec.JavaBuildTool, spec.JavaPackaging)
 	return out, nil
 }
 
@@ -486,6 +533,65 @@ func normalizeJDKVersion(raw string) string {
 	}
 }
 
+func classMajorToJDK(major uint16) string {
+	switch {
+	case major <= 52:
+		return "8"
+	case major <= 55:
+		return "11"
+	case major <= 61:
+		return "17"
+	default:
+		return "21"
+	}
+}
+
+func detectClassMajorJDK(zr *zip.Reader) string {
+	const maxClassScan = 64
+	var scanned int
+	var maxMain uint16
+	var maxAny uint16
+	for _, entry := range zr.File {
+		if scanned >= maxClassScan {
+			break
+		}
+		if entry.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name), ".class") {
+			continue
+		}
+		scanned++
+		rc, err := entry.Open()
+		if err != nil {
+			continue
+		}
+		var hdr [8]byte
+		_, rErr := io.ReadFull(rc, hdr[:])
+		_ = rc.Close()
+		if rErr != nil {
+			continue
+		}
+		if binary.BigEndian.Uint32(hdr[0:4]) != 0xcafebabe {
+			continue
+		}
+		major := binary.BigEndian.Uint16(hdr[6:8])
+		if major < 45 || major > 100 {
+			continue
+		}
+		if major > maxAny {
+			maxAny = major
+		}
+		if !strings.HasPrefix(strings.ToUpper(entry.Name), "META-INF/VERSIONS/") && major > maxMain {
+			maxMain = major
+		}
+	}
+	if maxMain > 0 {
+		return classMajorToJDK(maxMain)
+	}
+	if maxAny > 0 {
+		return classMajorToJDK(maxAny)
+	}
+	return ""
+}
+
 func inspectJarManifest(parent *os.Root, leaf string) (jdk, desc, warn string) {
 	jdk = "17"
 	desc = "Java JAR 可执行包"
@@ -531,6 +637,8 @@ func inspectJarManifest(parent *os.Root, leaf string) (jdk, desc, warn string) {
 	}
 	if buildJDK != "" {
 		jdk = normalizeJDKVersion(buildJDK)
+	} else if classJDK := detectClassMajorJDK(zr); classJDK != "" {
+		jdk = classJDK
 	}
 	if isSpringBoot {
 		desc = "Spring Boot JAR（推荐 JDK " + jdk + "）"
@@ -558,13 +666,15 @@ func inspectWarArchive(parent *os.Root, leaf string) (tomcatVer, jdk, desc strin
 	if err != nil {
 		return tomcatVer, jdk, "Java WAR Web 应用（Tomcat 9 / JDK 17）"
 	}
+	var buildJDK string
 	for _, entry := range zr.File {
 		if strings.EqualFold(entry.Name, "WEB-INF/web.xml") {
 			if rc, openErr := entry.Open(); openErr == nil {
 				buf, _ := io.ReadAll(io.LimitReader(rc, 64*1024))
 				_ = rc.Close()
 				text := string(buf)
-				if strings.Contains(text, "jakarta.ee") || strings.Contains(text, `version="6.0"`) || strings.Contains(text, `version="5.0"`) {
+				if strings.Contains(text, "jakarta.ee") || strings.Contains(text, "jakarta.servlet") ||
+					strings.Contains(text, `version="6.0"`) || strings.Contains(text, `version="5.0"`) {
 					tomcatVer = "10.1"
 				}
 			}
@@ -573,13 +683,22 @@ func inspectWarArchive(parent *os.Root, leaf string) (tomcatVer, jdk, desc strin
 			if rc, openErr := entry.Open(); openErr == nil {
 				buf, _ := io.ReadAll(io.LimitReader(rc, 32*1024))
 				_ = rc.Close()
-				for _, line := range strings.Split(string(buf), "\n") {
-					if strings.HasPrefix(line, "Build-Jdk-Spec:") {
-						jdk = normalizeJDKVersion(strings.TrimPrefix(line, "Build-Jdk-Spec:"))
+				for _, rawLine := range strings.Split(string(buf), "\n") {
+					line := strings.TrimSpace(rawLine)
+					switch {
+					case strings.HasPrefix(line, "Build-Jdk-Spec:"):
+						buildJDK = strings.TrimSpace(strings.TrimPrefix(line, "Build-Jdk-Spec:"))
+					case strings.HasPrefix(line, "Build-Jdk:") && buildJDK == "":
+						buildJDK = strings.TrimSpace(strings.TrimPrefix(line, "Build-Jdk:"))
 					}
 				}
 			}
 		}
+	}
+	if buildJDK != "" {
+		jdk = normalizeJDKVersion(buildJDK)
+	} else if classJDK := detectClassMajorJDK(zr); classJDK != "" {
+		jdk = classJDK
 	}
 	return tomcatVer, jdk, "Java WAR Web 应用（Tomcat " + tomcatVer + " / JDK " + jdk + "）"
 }
@@ -600,14 +719,38 @@ func inspectBinaryHeader(parent *os.Root, leaf string) (runtimeDesc, arch, warn 
 		} else {
 			machine = binary.LittleEndian.Uint16(hdr[18:20])
 		}
+		var archName string
 		switch machine {
 		case 62: // EM_X86_64
-			return "Linux ELF 可执行文件（amd64）", "amd64", ""
+			archName = "amd64"
 		case 183: // EM_AARCH64
-			return "Linux ELF 可执行文件（arm64）", "arm64", ""
+			archName = "arm64"
 		default:
 			return "Linux ELF 可执行文件（其他架构）", "other", "该 ELF 文件不是 amd64 或 arm64 架构，无法直接用于 linux/amd64 或 linux/arm64 镜像。"
 		}
+		if ef, elfErr := elf.NewFile(f); elfErr == nil {
+			defer ef.Close()
+			for _, prog := range ef.Progs {
+				if prog.Type != elf.PT_INTERP {
+					continue
+				}
+				rc := prog.Open()
+				if rc == nil {
+					continue
+				}
+				interpBytes, _ := io.ReadAll(io.LimitReader(rc, 256))
+				interp := strings.TrimSpace(strings.TrimRight(string(interpBytes), "\x00"))
+				lowerInterp := strings.ToLower(interp)
+				if strings.Contains(lowerInterp, "ld-linux") {
+					return "Linux ELF 可执行文件（" + archName + " · glibc 动态链接）", archName,
+						"检测到该二进制为 glibc 动态链接程序，不兼容 musl 系的 Alpine；已默认推荐 Debian Slim（debian:bookworm-slim）。"
+				}
+				if strings.Contains(lowerInterp, "ld-musl") {
+					return "Linux ELF 可执行文件（" + archName + " · musl 动态链接）", archName, ""
+				}
+			}
+		}
+		return "Linux ELF 可执行文件（" + archName + "）", archName, ""
 	}
 	if len(hdr) >= 2 && hdr[0] == 'M' && hdr[1] == 'Z' {
 		return "Windows PE 可执行文件", "windows-pe", "检测到该文件是 Windows 可执行程序（PE 格式），无法在 Linux Docker 容器中运行；请改选 Go 源码目录或重新交叉编译 Linux ELF 二进制。"
@@ -634,6 +777,58 @@ func readSmallFile(root *os.Root, name string, limit int64) string {
 	return string(data)
 }
 
+func inspectPythonShebang(parent *os.Root, leaf string) string {
+	f, err := parent.Open(leaf)
+	if err != nil {
+		return "3.12"
+	}
+	defer f.Close()
+	buf := make([]byte, 256)
+	n, _ := io.ReadFull(f, buf)
+	firstLine, _, _ := strings.Cut(string(buf[:n]), "\n")
+	if strings.HasPrefix(strings.TrimSpace(firstLine), "#!") {
+		if m := pyShebangVerRe.FindStringSubmatch(firstLine); len(m) == 2 {
+			return m[1]
+		}
+	}
+	return "3.12"
+}
+
+func parsePythonVersion(root *os.Root) string {
+	for _, candidate := range []string{".python-version", "runtime.txt"} {
+		content := readSmallFile(root, candidate, 4*1024)
+		if m := pyVersionTokenRe.FindStringSubmatch(content); len(m) == 2 {
+			return m[1]
+		}
+	}
+	pyproject := readSmallFile(root, "pyproject.toml", 64*1024)
+	if lm := pyRequiresLineRe.FindStringSubmatch(pyproject); len(lm) == 2 {
+		if m := pyVersionTokenRe.FindStringSubmatch(lm[1]); len(m) == 2 {
+			return m[1]
+		}
+	}
+	return "3.12"
+}
+
+func parseNodeMajorVersion(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return ""
+	}
+	switch {
+	case strings.Contains(lower, "lts/jod"):
+		return "22"
+	case strings.Contains(lower, "lts/iron"):
+		return "20"
+	case strings.Contains(lower, "lts/hydrogen"):
+		return "18"
+	}
+	if m := nodeMajorTokenRe.FindStringSubmatch(lower); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
 func parseGoModVersion(root *os.Root) string {
 	content := readSmallFile(root, "go.mod", 32*1024)
 	if m := goVersionLineRe.FindStringSubmatch(content); len(m) == 2 {
@@ -642,8 +837,8 @@ func parseGoModVersion(root *os.Root) string {
 	return "1.24"
 }
 
-func parseJavaProject(root *os.Root, tool string) (jdk, packaging string) {
-	jdk, packaging = "17", "jar"
+func parseJavaProject(root *os.Root, tool string) (jdk, packaging, tomcatVer string) {
+	jdk, packaging, tomcatVer = "17", "jar", "9"
 	if tool == "maven" {
 		pom := readSmallFile(root, "pom.xml", 128*1024)
 		if m := pomJavaVerRe.FindStringSubmatch(pom); len(m) == 2 {
@@ -652,7 +847,10 @@ func parseJavaProject(root *os.Root, tool string) (jdk, packaging string) {
 		if m := pomPackagingRe.FindStringSubmatch(pom); len(m) == 2 {
 			packaging = m[1]
 		}
-		return jdk, packaging
+		if strings.Contains(pom, "jakarta.servlet") || strings.Contains(pom, "jakarta.ee") {
+			tomcatVer = "10.1"
+		}
+		return jdk, packaging, tomcatVer
 	}
 	gradle := readSmallFile(root, "build.gradle.kts", 128*1024)
 	if gradle == "" {
@@ -664,10 +862,13 @@ func parseJavaProject(root *os.Root, tool string) (jdk, packaging string) {
 	if strings.Contains(gradle, "id 'war'") || strings.Contains(gradle, `id("war")`) || strings.Contains(gradle, "apply plugin: 'war'") {
 		packaging = "war"
 	}
-	return jdk, packaging
+	if strings.Contains(gradle, "jakarta.servlet") || strings.Contains(gradle, "jakarta.ee") {
+		tomcatVer = "10.1"
+	}
+	return jdk, packaging, tomcatVer
 }
 
-func parsePackageJSON(root *os.Root, hasRoot map[string]bool) (kind, pm, buildCmd, startCmd, outDir, name, desc string) {
+func parsePackageJSON(root *os.Root, hasRoot map[string]bool) (kind, pm, nodeVer, buildCmd, startCmd, outDir, name, desc string) {
 	pm = "npm"
 	if hasRoot["pnpm-lock.yaml"] {
 		pm = "pnpm"
@@ -675,14 +876,28 @@ func parsePackageJSON(root *os.Root, hasRoot map[string]bool) (kind, pm, buildCm
 		pm = "yarn"
 	}
 	var pkg struct {
-		Name            string            `json:"name"`
-		Main            string            `json:"main"`
-		Scripts         map[string]string `json:"scripts"`
+		Name    string            `json:"name"`
+		Main    string            `json:"main"`
+		Scripts map[string]string `json:"scripts"`
+		Engines struct {
+			Node string `json:"node"`
+		} `json:"engines"`
 		Dependencies    map[string]string `json:"dependencies"`
 		DevDependencies map[string]string `json:"devDependencies"`
 	}
 	_ = json.Unmarshal([]byte(readSmallFile(root, "package.json", 128*1024)), &pkg)
 	name = pkg.Name
+
+	nodeVer = parseNodeMajorVersion(pkg.Engines.Node)
+	if nodeVer == "" && hasRoot[".nvmrc"] {
+		nodeVer = parseNodeMajorVersion(readSmallFile(root, ".nvmrc", 1024))
+	}
+	if nodeVer == "" && hasRoot[".node-version"] {
+		nodeVer = parseNodeMajorVersion(readSmallFile(root, ".node-version", 1024))
+	}
+	if nodeVer == "" {
+		nodeVer = "20"
+	}
 
 	hasDep := func(keys ...string) bool {
 		for _, k := range keys {
@@ -714,8 +929,8 @@ func parsePackageJSON(root *os.Root, hasRoot map[string]bool) (kind, pm, buildCm
 		if pkg.Scripts["build"] == "" {
 			buildCmd = runPrefix + "build"
 		}
-		desc = "前端源码项目（" + pm + " -> Nginx）"
-		return kind, pm, buildCmd, "", outDir, name, desc
+		desc = "前端源码项目（Node " + nodeVer + " / " + pm + " -> Nginx）"
+		return kind, pm, nodeVer, buildCmd, "", outDir, name, desc
 	}
 
 	kind = "node-backend"
@@ -729,6 +944,6 @@ func parsePackageJSON(root *os.Root, hasRoot map[string]bool) (kind, pm, buildCm
 	} else {
 		startCmd = "node index.js"
 	}
-	desc = "Node.js 后端项目（" + pm + "）"
-	return kind, pm, buildCmd, startCmd, "", name, desc
+	desc = "Node.js " + nodeVer + " 后端项目（" + pm + "）"
+	return kind, pm, nodeVer, buildCmd, startCmd, "", name, desc
 }

@@ -171,20 +171,97 @@ func (s BuildSpec) MarshalJSON() ([]byte, error) {
 	return json.Marshal(buildSpecAlias(s))
 }
 
+type HubRepoItem struct {
+	Repository        string   `json:"repository"`
+	Namespace         string   `json:"namespace"`
+	Name              string   `json:"name"`
+	Description       string   `json:"description"`
+	IsOfficial        bool     `json:"isOfficial"`
+	StarCount         int64    `json:"starCount"`
+	PullCount         int64    `json:"pullCount"`
+	Recommended       bool     `json:"recommended,omitempty"`
+	RecommendedReason string   `json:"recommendedReason,omitempty"`
+	SuggestedTags     []string `json:"suggestedTags,omitempty"`
+}
+
+type HubSearchResult struct {
+	Query       string        `json:"query"`
+	Source      string        `json:"source"`
+	Warning     string        `json:"warning,omitempty"`
+	TotalCount  int           `json:"totalCount"`
+	Page        int           `json:"page"`
+	HasMore     bool          `json:"hasMore"`
+	Recommended []HubRepoItem `json:"recommended"`
+	Items       []HubRepoItem `json:"items"`
+}
+
+type HubTagPlatform struct {
+	OS           string `json:"os"`
+	Architecture string `json:"architecture"`
+	Variant      string `json:"variant,omitempty"`
+	SizeBytes    int64  `json:"sizeBytes"`
+	Digest       string `json:"digest,omitempty"`
+}
+
+type HubTagItem struct {
+	Name               string           `json:"name"`
+	FullRef            string           `json:"fullRef"`
+	SizeBytes          int64            `json:"sizeBytes"`
+	LastUpdated        string           `json:"lastUpdated"`
+	Digest             string           `json:"digest,omitempty"`
+	Platforms          []HubTagPlatform `json:"platforms"`
+	SupportsTargetArch bool             `json:"supportsTargetArch"`
+	ArchUnknown        bool             `json:"archUnknown,omitempty"`
+}
+
+type HubTagsResult struct {
+	Repository string       `json:"repository"`
+	Source     string       `json:"source"`
+	Warning    string       `json:"warning,omitempty"`
+	TotalCount int          `json:"totalCount"`
+	Page       int          `json:"page"`
+	HasMore    bool         `json:"hasMore"`
+	Tags       []HubTagItem `json:"tags"`
+}
+
+type HubSearchParams struct {
+	Query           string           `json:"query"`
+	ProjectKind     string           `json:"projectKind"`
+	Role            string           `json:"role"`
+	DetectedRuntime string           `json:"detectedRuntime"`
+	JavaBuildTool   string           `json:"javaBuildTool"`
+	JavaPackaging   string           `json:"javaPackaging"`
+	Page            int              `json:"page"`
+	PageSize        int              `json:"pageSize"`
+	Proxy           *ImageBuildProxy `json:"proxy"`
+	ProxyPassword   string           `json:"proxyPassword"`
+}
+
+type HubTagsParams struct {
+	Repository    string           `json:"repository"`
+	Query         string           `json:"query"`
+	TargetArch    string           `json:"targetArch"`
+	Page          int              `json:"page"`
+	PageSize      int              `json:"pageSize"`
+	Proxy         *ImageBuildProxy `json:"proxy"`
+	ProxyPassword string           `json:"proxyPassword"`
+}
+
 type SourceInspection struct {
-	SourceName          string    `json:"sourceName"`
-	IsDirectory         bool      `json:"isDirectory"`
-	DetectedKind        string    `json:"detectedKind"`
-	CandidateKinds      []string  `json:"candidateKinds"`
-	HasDockerfile       bool      `json:"hasDockerfile"`
-	DockerfilePath      string    `json:"dockerfilePath,omitempty"`
-	DetectedArch        string    `json:"detectedArch,omitempty"`
-	DetectedRuntime     string    `json:"detectedRuntime,omitempty"`
-	DetectedEntrypoints []string  `json:"detectedEntrypoints,omitempty"`
-	FileCount           int       `json:"fileCount"`
-	EstimatedBytes      int64     `json:"estimatedBytes"`
-	SuggestedSpec       BuildSpec `json:"suggestedSpec"`
-	Warnings            []string  `json:"warnings"`
+	SourceName            string        `json:"sourceName"`
+	IsDirectory           bool          `json:"isDirectory"`
+	DetectedKind          string        `json:"detectedKind"`
+	CandidateKinds        []string      `json:"candidateKinds"`
+	HasDockerfile         bool          `json:"hasDockerfile"`
+	DockerfilePath        string        `json:"dockerfilePath,omitempty"`
+	DetectedArch          string        `json:"detectedArch,omitempty"`
+	DetectedRuntime       string        `json:"detectedRuntime,omitempty"`
+	DetectedEntrypoints   []string      `json:"detectedEntrypoints,omitempty"`
+	FileCount             int           `json:"fileCount"`
+	EstimatedBytes        int64         `json:"estimatedBytes"`
+	SuggestedSpec         BuildSpec     `json:"suggestedSpec"`
+	RecommendedBaseImages []HubRepoItem `json:"recommendedBaseImages,omitempty"`
+	Warnings              []string      `json:"warnings"`
 }
 
 type BuildPreview struct {

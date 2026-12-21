@@ -33,11 +33,11 @@ export const openDialogOptions: Record<DialogReadPurpose | DialogDirectoryPurpos
     ],
   },
   imageSourceFile: {
-    title: '选择本地应用文件（.jar / .war / .go / 二进制）',
+    title: '选择本地应用文件（.jar / .war / .go / .py / .js / .html / 二进制）',
     buttonLabel: '选择文件',
     properties: ['openFile'],
     filters: [
-      { name: '应用文件', extensions: ['jar', 'war', 'go', 'py'] },
+      { name: '应用文件', extensions: ['jar', 'war', 'go', 'py', 'js', 'mjs', 'cjs', 'html', 'htm'] },
       { name: '所有文件', extensions: ['*'] },
     ],
   },

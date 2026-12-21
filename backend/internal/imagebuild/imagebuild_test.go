@@ -1227,3 +1227,240 @@ func TestProxyValidationWarningsAndSecretRedaction(t *testing.T) {
 		}
 	}
 }
+
+func makeSyntheticClassBytes(major uint16) []byte {
+	b := make([]byte, 16)
+	binary.BigEndian.PutUint32(b[0:4], 0xcafebabe)
+	binary.BigEndian.PutUint16(b[6:8], major)
+	return b
+}
+
+func createSyntheticZipBytes(t *testing.T, dest string, files map[string][]byte) {
+	t.Helper()
+	f, err := os.Create(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	zw := zip.NewWriter(f)
+	for name, body := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func createSyntheticELFWithInterp(t *testing.T, dest string, machine uint16, interp string) {
+	t.Helper()
+	const (
+		ehdrSize = 64
+		phdrSize = 56
+		interpOff = ehdrSize + phdrSize
+	)
+	interpBytes := append([]byte(interp), 0)
+	buf := make([]byte, interpOff+len(interpBytes))
+	// ELF64 little-endian header
+	copy(buf[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	buf[4] = 2 // ELFCLASS64
+	buf[5] = 1 // ELFDATA2LSB
+	buf[6] = 1 // EV_CURRENT
+	binary.LittleEndian.PutUint16(buf[16:18], 3)       // ET_DYN
+	binary.LittleEndian.PutUint16(buf[18:20], machine) // EM_X86_64 / EM_AARCH64
+	binary.LittleEndian.PutUint32(buf[20:24], 1)       // EV_CURRENT
+	binary.LittleEndian.PutUint64(buf[32:40], ehdrSize)
+	binary.LittleEndian.PutUint16(buf[52:54], ehdrSize)
+	binary.LittleEndian.PutUint16(buf[54:56], phdrSize)
+	binary.LittleEndian.PutUint16(buf[56:58], 1) // e_phnum = 1
+	// PT_INTERP program header
+	binary.LittleEndian.PutUint32(buf[ehdrSize:ehdrSize+4], 3) // PT_INTERP
+	binary.LittleEndian.PutUint64(buf[ehdrSize+8:ehdrSize+16], interpOff)
+	binary.LittleEndian.PutUint64(buf[ehdrSize+32:ehdrSize+40], uint64(len(interpBytes)))
+	binary.LittleEndian.PutUint64(buf[ehdrSize+40:ehdrSize+48], uint64(len(interpBytes)))
+	copy(buf[interpOff:], interpBytes)
+	if err := os.WriteFile(dest, buf, 0755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnhancedDetectionAndSingleFileTemplates(t *testing.T) {
+	root := t.TempDir()
+
+	// 1. JAR .class bytecode major version fallback (8/11/17/21) & multi-release skip.
+	for _, tc := range []struct {
+		name  string
+		files map[string][]byte
+		want  string
+	}{
+		{"j8.jar", map[string][]byte{"com/a/App.class": makeSyntheticClassBytes(52)}, "eclipse-temurin:8-jre"},
+		{"j11.jar", map[string][]byte{"com/a/App.class": makeSyntheticClassBytes(55)}, "eclipse-temurin:11-jre"},
+		{"j17.jar", map[string][]byte{
+			"com/a/App.class":                 makeSyntheticClassBytes(61),
+			"META-INF/versions/21/Feat.class": makeSyntheticClassBytes(65),
+		}, "eclipse-temurin:17-jre"},
+		{"j21.jar", map[string][]byte{"com/a/App.class": makeSyntheticClassBytes(65)}, "eclipse-temurin:21-jre"},
+	} {
+		p := filepath.Join(root, tc.name)
+		createSyntheticZipBytes(t, p, tc.files)
+		insp, err := InspectSource(p)
+		if err != nil || insp.SuggestedSpec.BaseImage != tc.want || len(insp.RecommendedBaseImages) == 0 {
+			t.Fatalf("case %s: unexpected inspection %+v err=%v", tc.name, insp, err)
+		}
+	}
+
+	// 2. WAR Build-Jdk fallback & Jakarta WAR in Maven/Gradle.
+	warPath := filepath.Join(root, "legacy.war")
+	createSyntheticZip(t, warPath, map[string]string{
+		"META-INF/MANIFEST.MF": "Manifest-Version: 1.0\r\nBuild-Jdk: 11.0.22\r\n",
+		"WEB-INF/web.xml":      `<web-app xmlns="https://jakarta.ee/xml/ns/jakartaee"></web-app>`,
+	})
+	warInsp, err := InspectSource(warPath)
+	if err != nil || !strings.Contains(warInsp.DetectedRuntime, "JDK 11") || !strings.Contains(warInsp.DetectedRuntime, "Tomcat 10.1") || len(warInsp.RecommendedBaseImages) == 0 {
+		t.Fatalf("unexpected war inspection: %+v err=%v", warInsp, err)
+	}
+
+	mvnWarDir := filepath.Join(root, "mvn-jakarta-war")
+	_ = os.MkdirAll(mvnWarDir, 0755)
+	_ = os.WriteFile(filepath.Join(mvnWarDir, "pom.xml"), []byte(`<project><properties><java.version>17</java.version></properties><packaging>war</packaging><dependencies><dependency><groupId>jakarta.servlet</groupId></dependency></dependencies></project>`), 0644)
+	mvnInsp, err := InspectSource(mvnWarDir)
+	if err != nil || mvnInsp.SuggestedSpec.BaseImage != "tomcat:10.1-jre17-temurin" || len(mvnInsp.RecommendedBaseImages) == 0 {
+		t.Fatalf("unexpected maven jakarta war inspection: %+v err=%v", mvnInsp, err)
+	}
+
+	gradleWarDir := filepath.Join(root, "gradle-jakarta-war")
+	_ = os.MkdirAll(gradleWarDir, 0755)
+	_ = os.WriteFile(filepath.Join(gradleWarDir, "build.gradle.kts"), []byte(`plugins { id("war") }
+java { toolchain { languageVersion.set(JavaLanguageVersion.of(21)) } }
+dependencies { compileOnly("jakarta.servlet:jakarta.servlet-api:6.0.0") }`), 0644)
+	gradleInsp, err := InspectSource(gradleWarDir)
+	if err != nil || gradleInsp.SuggestedSpec.BaseImage != "tomcat:10.1-jre21-temurin" {
+		t.Fatalf("unexpected gradle jakarta war inspection: %+v err=%v", gradleInsp, err)
+	}
+
+	// 3. Single-file .js, .html, and .py (shebang) detection + templates + context packing.
+	jsPath := filepath.Join(root, "server.js")
+	_ = os.WriteFile(jsPath, []byte("console.log('hi');\n"), 0644)
+	jsInsp, err := InspectSource(jsPath)
+	if err != nil || jsInsp.DetectedKind != "node-backend" || jsInsp.SuggestedSpec.BaseImage != "node:20-alpine" ||
+		jsInsp.SuggestedSpec.StartCommand != "node server.js" || jsInsp.SuggestedSpec.Port != 3000 || len(jsInsp.RecommendedBaseImages) == 0 {
+		t.Fatalf("unexpected .js inspection: %+v err=%v", jsInsp, err)
+	}
+	jsPrev, err := RenderPreview(jsInsp.SuggestedSpec, jsPath)
+	if err != nil {
+		t.Fatalf("RenderPreview(.js): %v", err)
+	}
+	if strings.Contains(jsPrev.Dockerfile, "package*.json") || strings.Contains(jsPrev.Dockerfile, "npm ci") || !strings.Contains(jsPrev.Dockerfile, `COPY ["server.js"] /app/`) {
+		t.Fatalf("expected single-stage Dockerfile for single .js file, got:\n%s", jsPrev.Dockerfile)
+	}
+
+	htmlPath := filepath.Join(root, "landing.html")
+	_ = os.WriteFile(htmlPath, []byte("<!doctype html><h1>hello</h1>\n"), 0644)
+	htmlInsp, err := InspectSource(htmlPath)
+	if err != nil || htmlInsp.DetectedKind != "frontend-static" || htmlInsp.SuggestedSpec.Port != 80 ||
+		htmlInsp.SuggestedSpec.SpaFallback == nil || *htmlInsp.SuggestedSpec.SpaFallback || len(htmlInsp.RecommendedBaseImages) == 0 {
+		t.Fatalf("unexpected .html inspection: %+v err=%v", htmlInsp, err)
+	}
+	htmlPrev, err := RenderPreview(htmlInsp.SuggestedSpec, htmlPath)
+	if err != nil {
+		t.Fatalf("RenderPreview(.html): %v", err)
+	}
+	if !strings.Contains(htmlPrev.Dockerfile, `COPY ["landing.html"] /usr/share/nginx/html/index.html`) || htmlPrev.NginxConf == "" {
+		t.Fatalf("unexpected .html preview: df=%s nginx=%s", htmlPrev.Dockerfile, htmlPrev.NginxConf)
+	}
+	htmlCtx := filepath.Join(root, "html-ctx.tar.gz")
+	if _, _, _, err := packBuildContext(context.Background(), htmlPath, htmlInsp.SuggestedSpec, htmlPrev, htmlCtx); err != nil {
+		t.Fatalf("packBuildContext(.html): %v", err)
+	}
+	f, err := os.Open(htmlCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	var hasNginxConf bool
+	for {
+		hdr, rErr := tr.Next()
+		if rErr != nil {
+			break
+		}
+		if hdr.Name == ".relaydock.nginx.conf" {
+			hasNginxConf = true
+		}
+	}
+	if !hasNginxConf {
+		t.Fatalf("expected .relaydock.nginx.conf packed into single-file frontend-static build context")
+	}
+
+	pyPath := filepath.Join(root, "worker.py")
+	_ = os.WriteFile(pyPath, []byte("#!/usr/bin/env python3.11\nprint('ok')\n"), 0644)
+	pyInsp, err := InspectSource(pyPath)
+	if err != nil || pyInsp.SuggestedSpec.BaseImage != "python:3.11-slim" || !strings.Contains(pyInsp.DetectedRuntime, "3.11") {
+		t.Fatalf("unexpected .py shebang inspection: %+v err=%v", pyInsp, err)
+	}
+
+	// 4. ELF PT_INTERP glibc vs musl vs static.
+	glibcBin := filepath.Join(root, "app-glibc")
+	createSyntheticELFWithInterp(t, glibcBin, 62, "/lib64/ld-linux-x86-64.so.2")
+	glibcInsp, err := InspectSource(glibcBin)
+	if err != nil || glibcInsp.SuggestedSpec.BaseImage != "debian:bookworm-slim" || !strings.Contains(glibcInsp.DetectedRuntime, "glibc") ||
+		len(glibcInsp.Warnings) == 0 || len(glibcInsp.RecommendedBaseImages) == 0 || glibcInsp.RecommendedBaseImages[0].Repository != "debian" {
+		t.Fatalf("unexpected glibc ELF inspection: %+v err=%v", glibcInsp, err)
+	}
+
+	muslBin := filepath.Join(root, "app-musl")
+	createSyntheticELFWithInterp(t, muslBin, 183, "/lib/ld-musl-aarch64.so.1")
+	muslInsp, err := InspectSource(muslBin)
+	if err != nil || muslInsp.SuggestedSpec.BaseImage != "alpine:3.20" || !strings.Contains(muslInsp.DetectedRuntime, "musl") ||
+		len(muslInsp.RecommendedBaseImages) == 0 || muslInsp.RecommendedBaseImages[0].Repository != "alpine" {
+		t.Fatalf("unexpected musl ELF inspection: %+v err=%v", muslInsp, err)
+	}
+
+	// 5. Node engines.node / .nvmrc & Python pyproject.toml requires-python / .python-version.
+	node22Dir := filepath.Join(root, "node22")
+	_ = os.MkdirAll(node22Dir, 0755)
+	_ = os.WriteFile(filepath.Join(node22Dir, "package.json"), []byte(`{"name":"n22","engines":{"node":">=22.0.0"},"dependencies":{"express":"^4.19.0"}}`), 0644)
+	n22Insp, err := InspectSource(node22Dir)
+	if err != nil || n22Insp.SuggestedSpec.BaseImage != "node:22-alpine" || n22Insp.SuggestedSpec.BuilderImage != "node:22-alpine" ||
+		len(n22Insp.RecommendedBaseImages) == 0 || n22Insp.RecommendedBaseImages[0].SuggestedTags[0] != "22-alpine" {
+		t.Fatalf("unexpected node22 inspection: %+v err=%v", n22Insp, err)
+	}
+
+	node18Dir := filepath.Join(root, "node18")
+	_ = os.MkdirAll(node18Dir, 0755)
+	_ = os.WriteFile(filepath.Join(node18Dir, "package.json"), []byte(`{"name":"n18","dependencies":{"fastify":"^4.0.0"}}`), 0644)
+	_ = os.WriteFile(filepath.Join(node18Dir, ".nvmrc"), []byte("v18.20.4\n"), 0644)
+	n18Insp, err := InspectSource(node18Dir)
+	if err != nil || n18Insp.SuggestedSpec.BaseImage != "node:18-alpine" {
+		t.Fatalf("unexpected node18 .nvmrc inspection: %+v err=%v", n18Insp, err)
+	}
+
+	pyProjDir := filepath.Join(root, "pyproj")
+	_ = os.MkdirAll(pyProjDir, 0755)
+	_ = os.WriteFile(filepath.Join(pyProjDir, "pyproject.toml"), []byte("[project]\nname = \"demo\"\nversion = \"3.9.0\"\nrequires-python = \">=3.11\"\n"), 0644)
+	pyProjInsp, err := InspectSource(pyProjDir)
+	if err != nil || pyProjInsp.SuggestedSpec.BaseImage != "python:3.11-slim" ||
+		len(pyProjInsp.RecommendedBaseImages) == 0 || pyProjInsp.RecommendedBaseImages[0].SuggestedTags[0] != "3.11-slim" {
+		t.Fatalf("unexpected pyproject requires-python inspection: %+v err=%v", pyProjInsp, err)
+	}
+
+	pyVerDir := filepath.Join(root, "pyver")
+	_ = os.MkdirAll(pyVerDir, 0755)
+	_ = os.WriteFile(filepath.Join(pyVerDir, "requirements.txt"), []byte("flask\n"), 0644)
+	_ = os.WriteFile(filepath.Join(pyVerDir, ".python-version"), []byte("3.13.1\n"), 0644)
+	pyVerInsp, err := InspectSource(pyVerDir)
+	if err != nil || pyVerInsp.SuggestedSpec.BaseImage != "python:3.13-slim" {
+		t.Fatalf("unexpected .python-version inspection: %+v err=%v", pyVerInsp, err)
+	}
+}
+

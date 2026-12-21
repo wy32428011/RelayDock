@@ -76,6 +76,8 @@ const messages: Readonly<Record<string, string>> = {
   IMAGE_PROXY_UNAVAILABLE: '所选代理不可用或系统代理未配置，请检查代理服务连通性、系统代理设置及凭据库状态。',
   IMAGE_MIRROR_INVALID: '镜像仓库加速前缀无效，请填写合法的域名或 HTTPS 前缀（不含凭据、空白、查询参数与 http://）。',
   IMAGE_BASE_PULL_FAILED: '经代理拉取基础镜像失败，请检查代理连通性、镜像加速源、基础镜像名称与目标架构，并查看任务日志排查原因。',
+  IMAGE_HUB_UNAVAILABLE: '无法连接 Docker Hub 查询镜像目录或标签，请检查网络连接、代理设置后重试。',
+  IMAGE_HUB_INVALID_REPO: 'Docker Hub 仓库名称格式无效，请输入官方镜像名（如 eclipse-temurin）或 命名空间/仓库名（如 azul/zulu-openjdk-alpine）。',
   IMAGE_DEPLOY_FAILED: '镜像包分发或远端导入未完成，请查看任务日志并复查远端镜像列表。',
   IMAGE_PROFILE_CONFLICT: '已存在同名的镜像构建方案，请更换名称。',
   IMAGE_PROFILE_NOT_FOUND: '找不到该镜像构建方案，请刷新列表。',

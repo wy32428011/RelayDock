@@ -926,8 +926,8 @@ test('协议导出清单完整且无重复，并覆盖 Phase 1/2/3/4/5 与 Wave 
   assert.equal(expectedNavicatBackupMethods.length,1);
   assert.equal(proto.coreMethods.filter(method=>method.startsWith('db.')).length,168);
   assert.equal(proto.coreMethods.filter(method=>method.startsWith('security.')).length,4);
-  assert.equal(proto.coreMethods.length,232);
-  assert.equal(proto.coreMethods.length+proto.desktopMethods.length,249);
+  assert.equal(proto.coreMethods.length,234);
+  assert.equal(proto.coreMethods.length+proto.desktopMethods.length,251);
   for(const method of [
     ...expectedPhase1DbMethods,
     ...expectedPhase2DbMethods,
@@ -1248,7 +1248,7 @@ test('拒绝数据库与菜单坏消息反例（非法 seq、未知顶层字段�
 });
 
 test('files.download 文件与文件夹下载正反例夹具符合 v1 协议契约',()=>{
-  assert.equal(fixtures.length,196);
+  assert.equal(fixtures.length,201);
   const fileReq=fixtures.find(frame=>frame.type==='request'&&frame.id==='files-download-file-1');
   const fileRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='files-download-file-1'&&frame.ok===true);
   const dirReq=fixtures.find(frame=>frame.type==='request'&&frame.id==='files-download-dir-1');
@@ -1309,3 +1309,50 @@ test('db.backup.inspectFile 与 Navicat 备份错误码正反例夹具符合 v1 
   ]) assert.equal(validate(frame),false,JSON.stringify(frame));
 });
 
+test('image.hub.search 与 image.hub.tags 正反例夹具及方法注册符合 v1 协议契约',async()=>{
+  const proto=await loadProtocol();
+  assert.ok(proto.coreMethods.includes('image.hub.search'));
+  assert.ok(proto.coreMethods.includes('image.hub.tags'));
+
+  const searchReq=fixtures.find(frame=>frame.type==='request'&&frame.id==='img-hub-search-1');
+  const searchRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='img-hub-search-1'&&frame.ok===true);
+  const tagsReq=fixtures.find(frame=>frame.type==='request'&&frame.id==='img-hub-tags-1');
+  const tagsRes=fixtures.find(frame=>frame.type==='response'&&frame.id==='img-hub-tags-1'&&frame.ok===true);
+  const hubErr=fixtures.find(frame=>frame.type==='response'&&frame.id==='img-hub-err-1'&&frame.ok===false);
+
+  assert.ok(searchReq&&searchReq.method==='image.hub.search');
+  assert.equal(searchReq.params.projectKind,'java-jar');
+  assert.equal(searchReq.params.role,'runtime');
+  assert.equal(searchReq.params.query,'temurin');
+  assert.equal(searchReq.params.page,1);
+  assert.equal(searchReq.params.pageSize,20);
+  assert.ok(searchRes&&searchRes.result.source==='live'&&Array.isArray(searchRes.result.recommended)&&Array.isArray(searchRes.result.items));
+  assert.equal(searchRes.result.recommended[0]?.repository,'eclipse-temurin');
+  assert.equal(searchRes.result.items[0]?.namespace,'library');
+  assert.equal(searchRes.result.items[0]?.isOfficial,true);
+
+  assert.ok(tagsReq&&tagsReq.method==='image.hub.tags');
+  assert.equal(tagsReq.params.repository,'eclipse-temurin');
+  assert.equal(tagsReq.params.targetArch,'arm64');
+  assert.equal(tagsReq.params.query,'17-jre');
+  assert.ok(tagsRes&&tagsRes.result.repository==='eclipse-temurin'&&tagsRes.result.source==='live'&&Array.isArray(tagsRes.result.tags));
+  const firstTag=tagsRes.result.tags[0];
+  assert.ok(firstTag&&firstTag.name==='17-jre-alpine'&&firstTag.fullRef==='eclipse-temurin:17-jre-alpine');
+  assert.equal(firstTag.supportsTargetArch,true);
+  assert.ok(Array.isArray(firstTag.platforms)&&firstTag.platforms.some(p=>p.os==='linux'&&p.architecture==='arm64'));
+
+  assert.ok(hubErr&&hubErr.error.code==='IMAGE_HUB_UNAVAILABLE'&&hubErr.error.retryable===true);
+
+  for(const frame of [
+    omit(searchReq,'params'),
+    {...searchReq,params:[]},
+    {...searchReq,extra:true},
+    omit(searchRes,'result'),
+    {...searchRes,error:{code:'IMAGE_HUB_UNAVAILABLE',message:'err',retryable:true}},
+    omit(tagsReq,'params'),
+    {...tagsReq,id:''},
+    omit(tagsRes,'result'),
+    {...hubErr,result:{}},
+    {...hubErr,error:omit(hubErr.error,'retryable')},
+  ]) assert.equal(validate(frame),false,JSON.stringify(frame));
+});

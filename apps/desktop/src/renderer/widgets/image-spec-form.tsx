@@ -1,24 +1,26 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   Check, Code2, Copy, Cpu, Download, FileCode, FolderOpen, Globe, Hammer,
-  Plus, RefreshCw, Save, Server, Trash2, Upload,
+  Plus, RefreshCw, Save, Search, Server, Trash2, Upload,
 } from 'lucide-react';
 import type {
   Bridge, Host, ImageBuildPreview, ImageBuildProxy, ImageBuildSpec, ImageEngineStatus,
-  ImageEnvEntry, ImagePortMapping, ImageProjectKind, ImageProxyMode, ImageSourceInspection,
-  Settings,
+  ImageEnvEntry, ImageHubRole, ImagePortMapping, ImageProjectKind, ImageProxyMode,
+  ImageSourceInspection, Settings,
 } from '@relaydock/protocol';
 import { requestKey } from '../core';
 import {
   Button, Card, DetailList, Empty, Field, Notice, canConnect, exportText,
   faultText, formatBytes, remoteTarget, useAction, useConfirmation,
 } from './ui';
+import { DockerHubPickerDialog } from './docker-hub-picker';
 import {
   MAX_IMAGE_PORTS, allProjectKinds, applyKindDefaults, formatPortMappingsSummary,
   formatProxySummary, formatRegistryMirrorSummary, isLinuxOS, isValidPort, normalizeArch,
   normalizeImageSpec, normalizeSpecPorts, projectKindLabels, proxyModeLabels,
-  redactProxyUrl, redactSecretText, sanitizeImageSpec, suggestArchiveFileName,
-  suggestNextPort, validateImageNetwork, validatePortMappings, withSpecPorts,
+  quickBaseImageRefs, recommendedBaseImagesFor, redactProxyUrl, redactSecretText,
+  sanitizeImageSpec, suggestArchiveFileName, suggestNextPort, validateImageNetwork,
+  validatePortMappings, withSpecPorts,
 } from './image-meta';
 
 type SourceGrant = { token: string; name: string; isDirectory: boolean };
@@ -60,6 +62,9 @@ export function ImageSpecForm({
   const [loadingSystemProxy, setLoadingSystemProxy] = useState(false);
   const [systemProxyLoadError, setSystemProxyLoadError] = useState('');
   const [systemProxyRevision, setSystemProxyRevision] = useState(0);
+  const [hubPickerRole, setHubPickerRole] = useState<ImageHubRole>();
+  const baseImageId = useId();
+  const builderImageId = useId();
 
   const linuxHosts = useMemo(
     () => hosts.filter(host => canConnect(host) && isLinuxOS(host.os)),
@@ -78,6 +83,22 @@ export function ImageSpecForm({
   const previewSpecJson = useMemo(
     () => JSON.stringify(sanitizeImageSpec(spec, { dropInvalidNetwork: true })),
     [spec],
+  );
+  const inspectionMatchesKind = inspection?.detectedKind === spec.projectKind;
+  const activeDetectedRuntime = inspectionMatchesKind ? inspection?.detectedRuntime : undefined;
+  const runtimeRecommendedRepos = useMemo(
+    () => (inspectionMatchesKind && inspection?.recommendedBaseImages?.length
+      ? inspection.recommendedBaseImages
+      : recommendedBaseImagesFor(spec.projectKind, 'runtime', activeDetectedRuntime, spec.javaBuildTool, spec.javaPackaging)),
+    [activeDetectedRuntime, inspection?.recommendedBaseImages, inspectionMatchesKind, spec.javaBuildTool, spec.javaPackaging, spec.projectKind],
+  );
+  const runtimeQuickRefs = useMemo(
+    () => quickBaseImageRefs(runtimeRecommendedRepos, 6),
+    [runtimeRecommendedRepos],
+  );
+  const builderRecommendedRepos = useMemo(
+    () => recommendedBaseImagesFor(spec.projectKind, 'builder', activeDetectedRuntime, spec.javaBuildTool, spec.javaPackaging),
+    [activeDetectedRuntime, spec.javaBuildTool, spec.javaPackaging, spec.projectKind],
   );
 
   // Clear one-time password whenever loading a saved profile/task spec or leaving custom proxy mode.
@@ -405,6 +426,9 @@ export function ImageSpecForm({
         info: [
           ['本地来源', `${source.name}${source.isDirectory ? '（目录）' : '（文件）'}`],
           ['项目类型', projectKindLabels[spec.projectKind]],
+          ...(cleanSpec.baseImage?.trim()
+            ? [['运行基础镜像', <code>{cleanSpec.baseImage.trim()}</code>] as const]
+            : []),
           ['镜像名与标签', <code>{spec.imageName}:{spec.imageTag}</code>],
           ['目标架构', <code>{targetPlatform}</code>],
           ['端口映射', ports.length ? <code>{portSummary}</code> : portSummary],
@@ -457,7 +481,7 @@ export function ImageSpecForm({
   return <div className="rd-w-stack">
     <Card
       title="1. 选择本地应用或项目目录"
-      subtitle="支持 .jar、.war、.go、已编译 Linux 二进制、后端源码与前端静态/源码项目；仅只读扫描，不修改原项目目录。"
+      subtitle="支持 .jar、.war、.go、.js、.html、已编译 Linux 二进制、后端源码与前端静态/源码项目；仅只读扫描，不修改原项目目录。"
       actions={<>
         <Button variant="primary" disabled={action.busy} onClick={() => pickSource('imageSourceFile')}>
           <Upload aria-hidden="true" size={16} />选择应用文件
@@ -487,7 +511,7 @@ export function ImageSpecForm({
       </section> : <Empty
         icon={<FileCode size={22} />}
         title="尚未选择应用来源"
-        description="点击上方「选择应用文件」选取单个 .jar / .war / .go / Linux 二进制，或点击「选择项目目录」选取前后端源码或 dist 目录。"
+        description="点击上方「选择应用文件」选取单个 .jar / .war / .go / .js / .html / Linux 二进制，或点击「选择项目目录」选取前后端源码或 dist 目录。"
       />}
     </Card>
 
@@ -689,15 +713,65 @@ export function ImageSpecForm({
       {/* Dynamic project-specific settings */}
       <div className="rd-w-form-grid">
         {spec.projectKind !== 'custom-dockerfile' && (
-          <Field label="运行基础镜像" hint="可改为内网私有仓库前缀镜像（如 harbor.local/library/eclipse-temurin:17-jre）。">
-            <input value={spec.baseImage ?? ''} disabled={action.busy} spellCheck={false} onChange={e => update('baseImage', e.target.value)} />
-          </Field>
+          <div className="rd-w-field rd-w-field--wide">
+            <label htmlFor={baseImageId}>运行基础镜像</label>
+            <div className="rd-img-base-input-row">
+              <input
+                id={baseImageId}
+                className="rd-w-mono"
+                value={spec.baseImage ?? ''}
+                disabled={action.busy}
+                spellCheck={false}
+                placeholder="如 eclipse-temurin:17-jre 或 harbor.local/library/eclipse-temurin:17-jre"
+                onChange={e => update('baseImage', e.target.value)}
+              />
+              <Button disabled={action.busy} onClick={() => setHubPickerRole('runtime')}>
+                <Search aria-hidden="true" size={14} />从 Docker Hub 选择
+              </Button>
+            </div>
+            {runtimeQuickRefs.length > 0 && (
+              <div className="rd-img-base-chips" role="group" aria-label="适配当前应用的推荐镜像">
+                <span className="rd-img-base-chips-label">适配当前应用的推荐镜像：</span>
+                {runtimeQuickRefs.map(ref => {
+                  const active = (spec.baseImage ?? '').trim() === ref;
+                  return (
+                    <button
+                      key={ref}
+                      type="button"
+                      className={`rd-img-base-chip${active ? ' is-selected' : ''}`}
+                      disabled={action.busy}
+                      aria-pressed={active}
+                      onClick={() => update('baseImage', ref)}
+                    >
+                      {ref}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <small>可点选推荐镜像、从 Docker Hub 检索，或手填内网私有仓库前缀镜像（如 harbor.local/library/eclipse-temurin:17-jre）。</small>
+          </div>
         )}
 
         {(spec.projectKind === 'java-source' || spec.projectKind === 'go-source' || spec.projectKind === 'frontend-source') && (
-          <Field label="构建阶段镜像" hint="多阶段构建 Builder 基础镜像。">
-            <input value={spec.builderImage ?? ''} disabled={action.busy} spellCheck={false} onChange={e => update('builderImage', e.target.value)} />
-          </Field>
+          <div className="rd-w-field rd-w-field--wide">
+            <label htmlFor={builderImageId}>构建阶段镜像</label>
+            <div className="rd-img-base-input-row">
+              <input
+                id={builderImageId}
+                className="rd-w-mono"
+                value={spec.builderImage ?? ''}
+                disabled={action.busy}
+                spellCheck={false}
+                placeholder="如 maven:3.9-eclipse-temurin-17、golang:1.24-alpine、node:20-alpine"
+                onChange={e => update('builderImage', e.target.value)}
+              />
+              <Button disabled={action.busy} onClick={() => setHubPickerRole('builder')}>
+                <Search aria-hidden="true" size={14} />从 Docker Hub 选择
+              </Button>
+            </div>
+            <small>多阶段构建 Builder 基础镜像，可从 Docker Hub 选择兼容目标架构的标签或手填内网镜像。</small>
+          </div>
         )}
 
         {(spec.projectKind === 'java-jar' || (spec.projectKind === 'java-source' && spec.javaPackaging !== 'war')) && (
@@ -1066,5 +1140,29 @@ export function ImageSpecForm({
       </>}
     </Card>
     {dialog}
+    <DockerHubPickerDialog
+      open={Boolean(hubPickerRole)}
+      role={hubPickerRole ?? 'runtime'}
+      projectKind={spec.projectKind}
+      targetArch={spec.targetArch}
+      currentImage={hubPickerRole === 'builder' ? (spec.builderImage ?? '') : (spec.baseImage ?? '')}
+      sourceName={source?.name}
+      detectedRuntime={activeDetectedRuntime}
+      javaBuildTool={spec.javaBuildTool}
+      javaPackaging={spec.javaPackaging}
+      proxy={spec.proxy}
+      proxyPassword={proxyPassword}
+      initialRecommended={hubPickerRole === 'builder' ? builderRecommendedRepos : runtimeRecommendedRepos}
+      api={api}
+      onSelect={imageRef => {
+        if (hubPickerRole === 'builder') {
+          update('builderImage', imageRef);
+        } else {
+          update('baseImage', imageRef);
+        }
+        setHubPickerRole(undefined);
+      }}
+      onDismiss={() => setHubPickerRole(undefined)}
+    />
   </div>;
 }

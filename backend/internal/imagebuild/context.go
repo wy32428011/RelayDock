@@ -172,6 +172,11 @@ func packBuildContext(ctx context.Context, sourcePath string, spec BuildSpec, pr
 		if err = addBytes(".dockerignore", []byte(preview.Dockerignore), 0644); err != nil {
 			return 0, 0, "", err
 		}
+		if preview.NginxConf != "" {
+			if err = addBytes(".relaydock.nginx.conf", []byte(preview.NginxConf), 0644); err != nil {
+				return 0, 0, "", err
+			}
+		}
 	} else {
 		root, openErr := parent.OpenRoot(leaf)
 		if openErr != nil {

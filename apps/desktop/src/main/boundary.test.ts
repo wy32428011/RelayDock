@@ -700,13 +700,13 @@ test('fault mappings provide clear Simplified Chinese messages for terminal and 
   assert.notEqual(unknownTerminal.message, '操作未完成，请检查输入、连接和访问权限。');
 });
 
-test('preload whitelists cover all 232 coreMethods (168 db.*, 4 security.*), 17 electronMethods, 30 eventTopics, and transferMethods', () => {
-  assert.equal(coreMethods.length, 232);
+test('preload whitelists cover all 234 coreMethods (168 db.*, 4 security.*), 17 electronMethods, 30 eventTopics, and transferMethods', () => {
+  assert.equal(coreMethods.length, 234);
   assert.equal(coreMethods.filter(method => method.startsWith('db.')).length, 168);
   assert.equal(coreMethods.filter(method => method.startsWith('security.')).length, 4);
   assert.equal(electronMethods.length, 17);
   assert.equal(desktopMethods.length, 17);
-  assert.equal(allowedMethods.length, 249);
+  assert.equal(allowedMethods.length, 251);
   assert.equal(eventTopics.length, 30);
   assert.equal(allowedEventTopics.length, 30);
   assert.equal(mainProcessEventTopics.length, 4);
@@ -7099,7 +7099,129 @@ test('db.backup.inspectFile 边界校验、.nb3 文件对话框预设、非消�
   }
 }));
 
+test('image.hub.search / image.hub.tags validation, fault mappings, and imageSourceFile dialog filters enforce boundaries', () => {
+  assert.equal(isMethod('image.hub.search'), true);
+  assert.equal(isMethod('image.hub.tags'), true);
 
+  assert.equal(
+    openDialogOptions.imageSourceFile.title,
+    '选择本地应用文件（.jar / .war / .go / .py / .js / .html / 二进制）',
+  );
+  assert.deepEqual(
+    openDialogOptions.imageSourceFile.filters?.[0]?.extensions,
+    ['jar', 'war', 'go', 'py', 'js', 'mjs', 'cjs', 'html', 'htm'],
+  );
 
+  // Positive cases for image.hub.search
+  assert.doesNotThrow(() => validate('image.hub.search', {}));
+  assert.doesNotThrow(() => validate('image.hub.search', {
+    query: 'temurin',
+    projectKind: 'java-jar',
+    role: 'runtime',
+    detectedRuntime: 'JDK 17',
+    javaBuildTool: 'maven',
+    javaPackaging: 'jar',
+    page: 1,
+    pageSize: 50,
+    proxy: { mode: 'custom', httpProxy: 'http://alice@127.0.0.1:7890', noProxy: 'localhost,127.0.0.1' },
+    proxyPassword: 'synthetic-password',
+  }));
+  assert.doesNotThrow(() => validate('image.hub.search', {
+    role: 'builder',
+    javaBuildTool: 'gradle',
+    javaPackaging: 'war',
+    page: 50,
+    pageSize: 1,
+  }));
 
+  // Negative cases for image.hub.search
+  for (const bad of [
+    null,
+    [],
+    { extra: true },
+    { role: 'base' },
+    { projectKind: 'ruby' },
+    { javaBuildTool: 'ant' },
+    { javaPackaging: 'ear' },
+    { query: 'a'.repeat(129) },
+    { query: 'temurin\n17' },
+    { query: 'temurin\x00' },
+    { detectedRuntime: 'x'.repeat(257) },
+    { page: 0 },
+    { page: 51 },
+    { page: 1.5 },
+    { pageSize: 0 },
+    { pageSize: 51 },
+    { proxy: { mode: 'custom', httpProxy: 'http://user:pass@127.0.0.1:7890' } },
+    { proxy: { mode: 'custom', httpsProxy: 'https://user:pass@127.0.0.1:7890' } },
+    { proxy: { mode: 'custom', password: 'embedded-password' } },
+    { proxyPassword: 'bad\npassword' },
+    { proxyPassword: 'bad\x00password' },
+    { proxyPassword: 'p'.repeat(4097) },
+  ]) {
+    assert.throws(() => validate('image.hub.search', bad), code('BAD_PARAMS'), `expected search rejection: ${JSON.stringify(bad)}`);
+  }
 
+  // Positive cases for image.hub.tags
+  for (const repo of ['scratch', 'eclipse-temurin', 'library/nginx', 'azul/zulu-openjdk-alpine', 'nginxinc/nginx-unprivileged']) {
+    assert.doesNotThrow(() => validate('image.hub.tags', {
+      repository: repo,
+      query: '17-jre',
+      targetArch: 'arm64',
+      page: 1,
+      pageSize: 20,
+      proxy: { mode: 'system' },
+      proxyPassword: 'synthetic-password',
+    }), `expected valid repo ${repo}`);
+  }
+
+  // Negative cases for image.hub.tags
+  for (const badRepo of [
+    '',
+    'harbor.local:5000/a/b',
+    'harbor.local/nginx',
+    '../foo',
+    'nginx:1.25',
+    'nginx@sha256:abc',
+    '/nginx',
+    'nginx/',
+    'a/b/c',
+    'eclipse temurin',
+    'eclipse?temurin',
+    'eclipse#temurin',
+    'eclipse\\temurin',
+    'eclipse\ntemurin',
+    'a'.repeat(257),
+  ]) {
+    assert.throws(() => validate('image.hub.tags', { repository: badRepo }), code('BAD_PARAMS'), `expected repo rejection: ${JSON.stringify(badRepo)}`);
+  }
+  for (const bad of [
+    {},
+    { repository: 'eclipse-temurin', extra: 1 },
+    { repository: 'eclipse-temurin', targetArch: '386' },
+    { repository: 'eclipse-temurin', query: '17\r\n' },
+    { repository: 'eclipse-temurin', page: 0 },
+    { repository: 'eclipse-temurin', page: 51 },
+    { repository: 'eclipse-temurin', pageSize: 0 },
+    { repository: 'eclipse-temurin', pageSize: 51 },
+    { repository: 'eclipse-temurin', proxy: { mode: 'custom', httpProxy: 'http://user:pass@127.0.0.1:7890' } },
+    { repository: 'eclipse-temurin', proxy: { mode: 'custom', proxyPassword: 'nested' } },
+    { repository: 'eclipse-temurin', proxyPassword: 'bad\x7fpass' },
+  ]) {
+    assert.throws(() => validate('image.hub.tags', bad), code('BAD_PARAMS'), `expected tags rejection: ${JSON.stringify(bad)}`);
+  }
+
+  // Fault mappings for Docker Hub codes
+  const hubFaultCases: readonly [string, string][] = [
+    ['IMAGE_HUB_UNAVAILABLE', '无法连接 Docker Hub 查询镜像目录或标签，请检查网络连接、代理设置后重试。'],
+    ['IMAGE_HUB_INVALID_REPO', 'Docker Hub 仓库名称格式无效，请输入官方镜像名（如 eclipse-temurin）或 命名空间/仓库名（如 azul/zulu-openjdk-alpine）。'],
+  ];
+  for (const [faultCode, expected] of hubFaultCases) {
+    const mapped = coreFault({ code: faultCode, message: 'raw upstream password=secret /tmp/x', retryable: true }).fault;
+    assert.equal(mapped.code, faultCode);
+    assert.equal(mapped.message, expected);
+    assert.equal(mapped.retryable, true);
+    assert.ok(!mapped.message.includes('secret'));
+    assert.ok(!mapped.message.includes('/tmp/x'));
+  }
+});

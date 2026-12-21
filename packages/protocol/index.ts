@@ -201,6 +201,84 @@ export interface ImageBuildSpec {
   proxy?: ImageBuildProxy;
   registryMirror?: string;
 }
+export type ImageHubRole = 'runtime' | 'builder';
+
+export interface ImageHubSearchParams {
+  query?: string;
+  projectKind?: ImageProjectKind;
+  role?: ImageHubRole;
+  detectedRuntime?: string;
+  javaBuildTool?: 'maven' | 'gradle';
+  javaPackaging?: 'jar' | 'war';
+  page?: number;
+  pageSize?: number;
+  proxy?: ImageBuildProxy;
+  proxyPassword?: string;
+}
+
+export interface ImageHubRepoItem {
+  repository: string;       // 规范 Docker Hub 仓库名（官方仓库省略 library/，如 "eclipse-temurin"；第三方如 "azul/zulu-openjdk-alpine"；特例 "scratch"）
+  namespace: string;        // 如 "library"、"azul"、""（scratch）
+  name: string;             // 如 "eclipse-temurin"、"zulu-openjdk-alpine"、"scratch"
+  description: string;
+  isOfficial: boolean;
+  starCount: number;
+  pullCount: number;
+  recommended?: boolean;
+  recommendedReason?: string;
+  suggestedTags?: string[];
+}
+
+export interface ImageHubSearchResult {
+  query: string;
+  source: 'live' | 'fallback';
+  warning?: string;
+  totalCount: number;
+  page: number;
+  hasMore: boolean;
+  recommended: ImageHubRepoItem[];
+  items: ImageHubRepoItem[];
+}
+
+export interface ImageHubTagsParams {
+  repository: string;
+  query?: string;
+  targetArch?: ImageTargetArch;
+  page?: number;
+  pageSize?: number;
+  proxy?: ImageBuildProxy;
+  proxyPassword?: string;
+}
+
+export interface ImageHubTagPlatform {
+  os: string;
+  architecture: string;     // 规范化值："amd64"、"arm64" 等
+  variant?: string;
+  sizeBytes: number;
+  digest?: string;
+}
+
+export interface ImageHubTagItem {
+  name: string;             // 如 "17-jre-alpine"
+  fullRef: string;          // 如 "eclipse-temurin:17-jre-alpine"
+  sizeBytes: number;
+  lastUpdated: string;
+  digest?: string;
+  platforms: ImageHubTagPlatform[];
+  supportsTargetArch: boolean;
+  archUnknown?: boolean;
+}
+
+export interface ImageHubTagsResult {
+  repository: string;
+  source: 'live' | 'fallback';
+  warning?: string;
+  totalCount: number;
+  page: number;
+  hasMore: boolean;
+  tags: ImageHubTagItem[];
+}
+
 export interface ImageSourceInspection {
   sourceName: string;
   isDirectory: boolean;
@@ -214,6 +292,7 @@ export interface ImageSourceInspection {
   fileCount: number;
   estimatedBytes: number;
   suggestedSpec: ImageBuildSpec;
+  recommendedBaseImages?: ImageHubRepoItem[];
   warnings: string[];
 }
 export interface ImageBuildPreview {
@@ -4371,6 +4450,8 @@ export interface CoreMethods {
   'custom.delete': [{id: string}, {ok: boolean}];
   'custom.run': [{hostId: string; appId: string; action: 'start'|'stop'|'restart'|'status'|'upload'|'uploadFrontend'|'uploadAndStart'; token?: string; confirmed: boolean}, {output: string}];
   'image.engine.probe': [{mode: ImageEngineMode; hostId?: string}, ImageEngineStatus];
+  'image.hub.search': [ImageHubSearchParams, ImageHubSearchResult];
+  'image.hub.tags': [ImageHubTagsParams, ImageHubTagsResult];
   'image.inspect': [{sourceToken: string}, ImageSourceInspection];
   'image.preview': [{spec: ImageBuildSpec; sourceToken?: string}, ImageBuildPreview];
   'image.build': [{requestKey: string; spec: ImageBuildSpec; sourceToken: string; outputToken: string; confirmed: boolean; proxyPassword?: string}, {taskId: string}];
@@ -4569,7 +4650,7 @@ export const coreMethods = [
   'terminal.open','terminal.list','terminal.input','terminal.resize','terminal.close',
   'files.list','files.read','files.write','files.mkdir','files.rename','files.delete','files.upload','files.download','files.transfer','files.archive','files.extract','files.chmod',
   'custom.list','custom.save','custom.delete','custom.run',
-  'image.engine.probe','image.inspect','image.preview','image.build','image.deploy',
+  'image.engine.probe','image.hub.search','image.hub.tags','image.inspect','image.preview','image.build','image.deploy',
   'image.task.list','image.task.get','image.task.cancel','image.task.clearLogs',
   'image.profile.list','image.profile.save','image.profile.delete',
   'settings.get','settings.save','settings.updateCheck','migration.preview','migration.apply','migration.history',

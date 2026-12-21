@@ -2,15 +2,17 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   Bridge, CoreEvent, Host, ImageBuildPreview, ImageBuildProfile,
-  ImageBuildSpec, ImageSourceInspection, ImageTask, Methods, Settings,
+  ImageBuildSpec, ImageHubSearchResult, ImageHubTagsResult, ImageSourceInspection,
+  ImageTask, Methods, Settings,
 } from '@relaydock/protocol';
 import { WorkspacePane } from './index';
 import {
-  applyKindDefaults, defaultSpec, formatPortMappingsSummary, formatProxySummary,
-  formatRegistryMirrorSummary, normalizeSpecPorts, proxyUrlHasUsername,
-  redactSecretText, sanitizeImageSpec, stageText, validateImageNetwork,
-  validateImageNoProxy, validateImageProxyUrl, validateImageRegistryMirror,
-  validatePortMappings,
+  applyKindDefaults, defaultSpec, extractHubRepository, formatHubCount,
+  formatPortMappingsSummary, formatProxySummary, formatRegistryMirrorSummary,
+  normalizeSpecPorts, proxyUrlHasUsername, quickBaseImageRefs,
+  recommendedBaseImagesFor, redactSecretText, sanitizeImageSpec, stageText,
+  validateImageNetwork, validateImageNoProxy, validateImageProxyUrl,
+  validateImageRegistryMirror, validatePortMappings,
 } from './image-meta';
 
 const armHost: Host = {
@@ -923,5 +925,393 @@ describe('镜像打包工作区（ImageWorkspace）', () => {
     expect(formatRegistryMirrorSummary('')).toBe('未配置（默认源）');
     expect(formatRegistryMirrorSummary('docker.m.daocloud.io')).toBe('docker.m.daocloud.io');
     expect(redactSecretText('err s#1 and s%231', ['s#1'])).toBe('err [已脱敏] and [已脱敏]');
+  });
+
+  it('按应用文件（JAR / Python / glibc ELF）展示推荐基础镜像快捷项，点击立即更新并刷新 Dockerfile 预览且不自动访问 Docker Hub', async () => {
+    const inspections: ImageSourceInspection[] = [
+      jarInspection,
+      {
+        sourceName: 'app.py',
+        isDirectory: false,
+        detectedKind: 'python-backend',
+        candidateKinds: ['python-backend'],
+        hasDockerfile: false,
+        detectedRuntime: 'Python 3.11 脚本',
+        fileCount: 1,
+        estimatedBytes: 2048,
+        suggestedSpec: {
+          projectKind: 'python-backend',
+          imageName: 'py-app',
+          imageTag: '1.0.0',
+          targetArch: 'amd64',
+          engineMode: 'local',
+          archiveFormat: 'tar.gz',
+          baseImage: 'python:3.11-slim',
+          port: 8000,
+          startCommand: 'python app.py',
+        },
+        warnings: [],
+      },
+      {
+        sourceName: 'server-linux',
+        isDirectory: false,
+        detectedKind: 'go-binary',
+        candidateKinds: ['go-binary'],
+        hasDockerfile: false,
+        detectedArch: 'amd64',
+        detectedRuntime: 'Linux ELF 可执行文件（amd64 · glibc 动态链接）',
+        fileCount: 1,
+        estimatedBytes: 8 * 1024 * 1024,
+        suggestedSpec: {
+          projectKind: 'go-binary',
+          imageName: 'server-linux',
+          imageTag: '1.0.0',
+          targetArch: 'amd64',
+          engineMode: 'local',
+          archiveFormat: 'tar.gz',
+          baseImage: 'debian:bookworm-slim',
+          port: 8080,
+        },
+        warnings: ['检测到 glibc 动态链接，默认推荐 Debian Slim'],
+      },
+    ];
+    let pickIdx = 0;
+    const { api, call } = createFixture({
+      'image.engine.probe': () => ({
+        available: true, mode: 'local', buildxAvailable: true, supportedPlatforms: ['linux/amd64', 'linux/arm64'], message: '就绪',
+      }),
+      'image.profile.list': () => [] as ImageBuildProfile[],
+      'image.task.list': () => [],
+      'dialog.pick': () => {
+        const current = inspections[pickIdx];
+        return { token: String(pickIdx + 1).repeat(43), name: current.sourceName };
+      },
+      'image.inspect': () => inspections[pickIdx],
+      'image.preview': params => {
+        const { spec } = params as { spec: ImageBuildSpec };
+        return {
+          ...samplePreview,
+          dockerfile: `FROM ${spec.baseImage}\n`,
+        };
+      },
+    });
+
+    render(<WorkspacePane api={api} pane="images" hosts={[x64Host]} catalog={[]} tasks={[]} onTheme={() => undefined} />);
+
+    // Mounting must never call image.hub.* automatically.
+    expect(call).not.toHaveBeenCalledWith('image.hub.search', expect.anything());
+    expect(call).not.toHaveBeenCalledWith('image.hub.tags', expect.anything());
+
+    // 1) JAR inspection -> click eclipse-temurin:17-jre-alpine chip.
+    fireEvent.click(screen.getByRole('button', { name: '选择应用文件' }));
+    await waitFor(() => expect(within(screen.getByLabelText('来源识别结果')).getByText(/Spring Boot JAR/)).toBeTruthy());
+    const jarChips = screen.getByRole('group', { name: '适配当前应用的推荐镜像' });
+    fireEvent.click(within(jarChips).getByRole('button', { name: 'eclipse-temurin:17-jre-alpine' }));
+    expect((screen.getByLabelText('运行基础镜像') as HTMLInputElement).value).toBe('eclipse-temurin:17-jre-alpine');
+    await waitFor(() => expect(screen.getByLabelText('Dockerfile 预览').textContent).toContain('FROM eclipse-temurin:17-jre-alpine'));
+
+    // 2) Python inspection -> shows python:3.11-slim & oven/bun NOT present.
+    pickIdx = 1;
+    fireEvent.click(screen.getByRole('button', { name: '选择应用文件' }));
+    await waitFor(() => expect(within(screen.getByLabelText('来源识别结果')).getByText(/Python 3\.11/)).toBeTruthy());
+    const pyChips = screen.getByRole('group', { name: '适配当前应用的推荐镜像' });
+    expect(within(pyChips).getByRole('button', { name: 'python:3.11-slim' })).toBeTruthy();
+    fireEvent.click(within(pyChips).getByRole('button', { name: 'python:3.11-alpine' }));
+    expect((screen.getByLabelText('运行基础镜像') as HTMLInputElement).value).toBe('python:3.11-alpine');
+    await waitFor(() => expect(screen.getByLabelText('Dockerfile 预览').textContent).toContain('FROM python:3.11-alpine'));
+
+    // 3) glibc ELF -> debian:bookworm-slim recommended first and ubuntu:24.04 clickable.
+    pickIdx = 2;
+    fireEvent.click(screen.getByRole('button', { name: '选择应用文件' }));
+    await waitFor(() => expect(within(screen.getByLabelText('来源识别结果')).getByText(/Linux ELF 可执行文件（amd64 · glibc 动态链接）/)).toBeTruthy());
+    const elfChips = screen.getByRole('group', { name: '适配当前应用的推荐镜像' });
+    expect(within(elfChips).getAllByRole('button')[0].textContent).toBe('debian:bookworm-slim');
+    fireEvent.click(within(elfChips).getByRole('button', { name: 'ubuntu:24.04' }));
+    expect((screen.getByLabelText('运行基础镜像') as HTMLInputElement).value).toBe('ubuntu:24.04');
+    await waitFor(() => expect(screen.getByLabelText('Dockerfile 预览').textContent).toContain('FROM ubuntu:24.04'));
+
+    // Still zero automatic Docker Hub RPCs.
+    expect(call).not.toHaveBeenCalledWith('image.hub.search', expect.anything());
+    expect(call).not.toHaveBeenCalledWith('image.hub.tags', expect.anything());
+  });
+
+  it('从 Docker Hub 选择弹窗支持搜索仓库、筛选标签、禁用不支持 ARM64 的标签，并回填确认镜像与刷新预览', async () => {
+    const searchCalls: Array<Record<string, unknown>> = [];
+    const tagCalls: Array<Record<string, unknown>> = [];
+    const { api } = createFixture({
+      'image.engine.probe': () => ({
+        available: true, mode: 'local', buildxAvailable: true, supportedPlatforms: ['linux/amd64', 'linux/arm64'], message: '就绪',
+      }),
+      'image.profile.list': () => [] as ImageBuildProfile[],
+      'image.task.list': () => [],
+      'dialog.pick': () => ({ token: 'P'.repeat(43), name: 'orders-service.jar' }),
+      'image.inspect': () => jarInspection,
+      'image.preview': params => {
+        const { spec } = params as { spec: ImageBuildSpec };
+        return { ...samplePreview, dockerfile: `FROM ${spec.baseImage}\n` };
+      },
+      'image.hub.search': params => {
+        const p = params as Record<string, unknown>;
+        searchCalls.push(p);
+        const query = String(p.query ?? '').trim();
+        const recommended = recommendedBaseImagesFor('java-jar', 'runtime', 'JDK 17');
+        if (!query) {
+          const result: ImageHubSearchResult = {
+            query: '', source: 'live', totalCount: recommended.length, page: 1, hasMore: false,
+            recommended, items: recommended,
+          };
+          return result;
+        }
+        const result: ImageHubSearchResult = {
+          query, source: 'live', totalCount: 1, page: 1, hasMore: false, recommended,
+          items: [{
+            repository: 'azul/zulu-openjdk-alpine',
+            namespace: 'azul',
+            name: 'zulu-openjdk-alpine',
+            description: 'Azul Zulu OpenJDK Alpine 镜像',
+            isOfficial: false,
+            starCount: 260,
+            pullCount: 120_000_000,
+            recommended: true,
+            recommendedReason: '精简 Alpine JDK 17',
+            suggestedTags: ['17-jre', '17'],
+          }],
+        };
+        return result;
+      },
+      'image.hub.tags': params => {
+        const p = params as Record<string, unknown>;
+        tagCalls.push(p);
+        const repo = String(p.repository ?? '');
+        const query = String(p.query ?? '');
+        if (repo === 'azul/zulu-openjdk-alpine') {
+          const allTags = [
+            {
+              name: '17-amd64-only',
+              fullRef: 'azul/zulu-openjdk-alpine:17-amd64-only',
+              sizeBytes: 98 * 1024 * 1024,
+              lastUpdated: '2026-12-01T00:00:00Z',
+              platforms: [{ os: 'linux', architecture: 'amd64', sizeBytes: 98 * 1024 * 1024 }],
+              supportsTargetArch: false,
+            },
+            {
+              name: '17-jre',
+              fullRef: 'azul/zulu-openjdk-alpine:17-jre',
+              sizeBytes: 86 * 1024 * 1024,
+              lastUpdated: '2026-12-05T00:00:00Z',
+              platforms: [
+                { os: 'linux', architecture: 'amd64', sizeBytes: 88 * 1024 * 1024 },
+                { os: 'linux', architecture: 'arm64', sizeBytes: 86 * 1024 * 1024 },
+              ],
+              supportsTargetArch: true,
+            },
+          ];
+          const filtered = query ? allTags.filter(t => t.name.includes(query)) : allTags;
+          const res: ImageHubTagsResult = {
+            repository: repo, source: 'live', totalCount: filtered.length, page: 1, hasMore: false, tags: filtered,
+          };
+          return res;
+        }
+        const res: ImageHubTagsResult = {
+          repository: repo,
+          source: 'live',
+          totalCount: 1,
+          page: 1,
+          hasMore: false,
+          tags: [{
+            name: '17-jre',
+            fullRef: `${repo}:17-jre`,
+            sizeBytes: 90 * 1024 * 1024,
+            lastUpdated: '2026-12-01T00:00:00Z',
+            platforms: [{ os: 'linux', architecture: 'arm64', sizeBytes: 90 * 1024 * 1024 }],
+            supportsTargetArch: true,
+          }],
+        };
+        return res;
+      },
+    });
+
+    render(<WorkspacePane api={api} pane="images" hosts={[armHost]} catalog={[]} tasks={[]} onTheme={() => undefined} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '选择应用文件' }));
+    await waitFor(() => expect(screen.getByLabelText('来源识别结果')).toBeTruthy());
+
+    // Open Docker Hub picker for runtime base image.
+    fireEvent.click(screen.getByRole('button', { name: '从 Docker Hub 选择' }));
+    const dialog = await screen.findByRole('dialog', { name: '从 Docker Hub 选择运行基础镜像' });
+    await waitFor(() => expect(searchCalls.length).toBe(1));
+    await waitFor(() => expect(tagCalls.length).toBe(1));
+    expect(searchCalls[0].role).toBe('runtime');
+    expect(tagCalls[0].repository).toBe('eclipse-temurin');
+    expect(tagCalls[0].targetArch).toBe('arm64');
+    expect(dialog.textContent).toContain('ARM64 绝不回退 x64');
+
+    // Search for azul/zulu-openjdk-alpine.
+    fireEvent.change(within(dialog).getByLabelText('搜索 Docker Hub 仓库'), { target: { value: 'zulu' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '搜索' }));
+    await waitFor(() => expect(within(dialog).getByText('azul/zulu-openjdk-alpine')).toBeTruthy());
+    await waitFor(() => expect(tagCalls.some(c => c.repository === 'azul/zulu-openjdk-alpine')).toBe(true));
+
+    // Uncheck "仅显示支持 linux/arm64 的标签" to reveal the incompatible amd64-only tag and verify it is disabled.
+    const onlySupportedCheck = within(dialog).getByLabelText(/仅显示支持 linux\/arm64 的标签/) as HTMLInputElement;
+    expect(onlySupportedCheck.checked).toBe(true);
+    expect(within(dialog).queryByText('17-amd64-only')).toBeNull();
+    fireEvent.click(onlySupportedCheck);
+    const badTagOption = (await within(dialog).findByRole('option', { name: /17-amd64-only/ })) as HTMLButtonElement;
+    expect(badTagOption.disabled).toBe(true);
+    expect(badTagOption.textContent).toContain('不支持 linux/arm64');
+
+    // Filter tags by "jre".
+    fireEvent.change(within(dialog).getByLabelText('筛选标签'), { target: { value: '17-jre' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '筛选' }));
+    await waitFor(() => expect(tagCalls.some(c => c.query === '17-jre')).toBe(true));
+
+    // Select compatible arm64 tag and confirm.
+    const goodTagOption = (await within(dialog).findByRole('option', { name: /17-jre/ })) as HTMLButtonElement;
+    expect(goodTagOption.disabled).toBe(false);
+    fireEvent.click(goodTagOption);
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认使用' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect((screen.getByLabelText('运行基础镜像') as HTMLInputElement).value).toBe('azul/zulu-openjdk-alpine:17-jre');
+    await waitFor(() => expect(screen.getByLabelText('Dockerfile 预览').textContent).toContain('FROM azul/zulu-openjdk-alpine:17-jre'));
+  });
+
+  it('Docker Hub 离线降级时展示告警提示，并仍可选用内置推荐标签', async () => {
+    const recommended = recommendedBaseImagesFor('java-jar', 'runtime', 'JDK 17');
+    const { api } = createFixture({
+      'image.engine.probe': () => ({
+        available: true, mode: 'local', buildxAvailable: true, supportedPlatforms: ['linux/amd64', 'linux/arm64'], message: '就绪',
+      }),
+      'image.profile.list': () => [] as ImageBuildProfile[],
+      'image.task.list': () => [],
+      'image.preview': params => {
+        const { spec } = params as { spec: ImageBuildSpec };
+        return { ...samplePreview, dockerfile: `FROM ${spec.baseImage}\n` };
+      },
+      'image.hub.search': () => {
+        const res: ImageHubSearchResult = {
+          query: '', source: 'fallback', warning: '无法连接 Docker Hub，已切换为内置推荐目录（可在「网络代理与镜像加速」配置代理）。',
+          totalCount: recommended.length, page: 1, hasMore: false, recommended, items: recommended,
+        };
+        return res;
+      },
+      'image.hub.tags': params => {
+        const { repository } = params as { repository: string };
+        const res: ImageHubTagsResult = {
+          repository, source: 'fallback', warning: '标签查询失败，以下为内置推荐标签。',
+          totalCount: 1, page: 1, hasMore: false,
+          tags: [{
+            name: '17-jre-alpine',
+            fullRef: `${repository}:17-jre-alpine`,
+            sizeBytes: 0,
+            lastUpdated: '',
+            platforms: [],
+            supportsTargetArch: true,
+            archUnknown: true,
+          }],
+        };
+        return res;
+      },
+    });
+
+    render(<WorkspacePane api={api} pane="images" hosts={[armHost]} catalog={[]} tasks={[]} onTheme={() => undefined} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '从 Docker Hub 选择' }));
+    const dialog = await screen.findByRole('dialog', { name: '从 Docker Hub 选择运行基础镜像' });
+    await waitFor(() => expect(dialog.textContent).toContain('无法连接 Docker Hub'));
+    await waitFor(() => expect(dialog.textContent).toContain('标签查询失败，以下为内置推荐标签。'));
+    expect(within(dialog).getAllByRole('button', { name: '重试查询' }).length).toBeGreaterThanOrEqual(1);
+
+    const fallbackTag = await within(dialog).findByRole('option', { name: /17-jre-alpine/ });
+    expect(fallbackTag.textContent).toContain('待构建时校验架构');
+    fireEvent.click(fallbackTag);
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认使用' }));
+
+    await waitFor(() => expect((screen.getByLabelText('运行基础镜像') as HTMLInputElement).value).toBe('eclipse-temurin:17-jre-alpine'));
+    await waitFor(() => expect(screen.getByLabelText('Dockerfile 预览').textContent).toContain('FROM eclipse-temurin:17-jre-alpine'));
+  });
+
+  it('多阶段项目点击「构建阶段镜像」旁的按钮以 role=builder 查询并更新 builderImage', async () => {
+    const searchCalls: Array<Record<string, unknown>> = [];
+    const tagCalls: Array<Record<string, unknown>> = [];
+    const { api } = createFixture({
+      'image.engine.probe': () => ({
+        available: true, mode: 'local', buildxAvailable: true, supportedPlatforms: ['linux/amd64', 'linux/arm64'], message: '就绪',
+      }),
+      'image.profile.list': () => [] as ImageBuildProfile[],
+      'image.task.list': () => [],
+      'image.preview': () => samplePreview,
+      'image.hub.search': params => {
+        const p = params as Record<string, unknown>;
+        searchCalls.push(p);
+        const rec = recommendedBaseImagesFor('go-source', 'builder', 'Go 1.24');
+        const res: ImageHubSearchResult = {
+          query: '', source: 'live', totalCount: rec.length, page: 1, hasMore: false, recommended: rec, items: rec,
+        };
+        return res;
+      },
+      'image.hub.tags': params => {
+        const p = params as Record<string, unknown>;
+        tagCalls.push(p);
+        const res: ImageHubTagsResult = {
+          repository: 'golang', source: 'live', totalCount: 1, page: 1, hasMore: false,
+          tags: [{
+            name: '1.24-bookworm',
+            fullRef: 'golang:1.24-bookworm',
+            sizeBytes: 300 * 1024 * 1024,
+            lastUpdated: '2026-12-08T00:00:00Z',
+            platforms: [{ os: 'linux', architecture: 'amd64', sizeBytes: 300 * 1024 * 1024 }],
+            supportsTargetArch: true,
+          }],
+        };
+        return res;
+      },
+    });
+
+    render(<WorkspacePane api={api} pane="images" hosts={[x64Host]} catalog={[]} tasks={[]} onTheme={() => undefined} />);
+
+    // Switch to multi-stage Go source project.
+    fireEvent.change(screen.getByLabelText('项目类型'), { target: { value: 'go-source' } });
+    const builderInput = screen.getByLabelText('构建阶段镜像') as HTMLInputElement;
+    const builderField = builderInput.closest('.rd-w-field') as HTMLElement;
+    fireEvent.click(within(builderField).getByRole('button', { name: '从 Docker Hub 选择' }));
+
+    const dialog = await screen.findByRole('dialog', { name: '从 Docker Hub 选择构建阶段镜像' });
+    await waitFor(() => expect(searchCalls.length).toBe(1));
+    expect(searchCalls[0].role).toBe('builder');
+    expect(searchCalls[0].projectKind).toBe('go-source');
+    await waitFor(() => expect(tagCalls[0]?.repository).toBe('golang'));
+
+    fireEvent.click(await within(dialog).findByRole('option', { name: /1\.24-bookworm/ }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认使用' }));
+
+    await waitFor(() => expect(builderInput.value).toBe('golang:1.24-bookworm'));
+  });
+
+  it('image-meta 推荐目录、计数格式化、快捷镜像提取与仓库规范化纯函数覆盖关键场景', () => {
+    expect(formatHubCount(0)).toBe('0');
+    expect(formatHubCount(850)).toBe('850');
+    expect(formatHubCount(3400)).toBe('3.4k');
+    expect(formatHubCount(1_200_000)).toBe('1.2M');
+    expect(formatHubCount(2_000_000_000)).toBe('2B');
+
+    expect(extractHubRepository('eclipse-temurin:17-jre')).toBe('eclipse-temurin');
+    expect(extractHubRepository('docker.io/library/nginx:1.27-alpine')).toBe('nginx');
+    expect(extractHubRepository('azul/zulu-openjdk-alpine:17-jre@sha256:abc')).toBe('azul/zulu-openjdk-alpine');
+    expect(extractHubRepository('scratch')).toBe('scratch');
+
+    const staticGo = recommendedBaseImagesFor('go-binary', 'runtime', '静态链接 ELF');
+    expect(staticGo[0].repository).toBe('alpine');
+    const staticQuick = quickBaseImageRefs(staticGo, 6);
+    expect(staticQuick).toContain('scratch');
+    expect(staticQuick).not.toContain('scratch:scratch');
+
+    const glibcGo = recommendedBaseImagesFor('go-binary', 'runtime', 'glibc 动态链接');
+    expect(glibcGo[0].repository).toBe('debian');
+
+    const gradleBuilder = recommendedBaseImagesFor('java-source', 'builder', 'JDK 21', 'gradle');
+    expect(gradleBuilder[0].repository).toBe('gradle');
+    expect(gradleBuilder[0].suggestedTags?.[0]).toBe('8-jdk21');
   });
 });

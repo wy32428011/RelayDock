@@ -278,6 +278,41 @@ const imageProxy = shape({ mode: oneOf(['none', 'system', 'custom']) }, {
   noProxy: imageNoProxy,
 });
 
+const imageHubRole = oneOf(['runtime', 'builder']);
+const imageHubQuery: Rule = (value, budget) =>
+  str(128)(value, budget) && typeof value === 'string' && !hasControlChar(value);
+const imageHubRepoRe = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:\/[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$/u;
+const imageHubRepo: Rule = (value, budget) => {
+  if (!str(256, 1)(value, budget) || typeof value !== 'string') return false;
+  if (hasControlChar(value) || /\s/u.test(value) || value.includes('..') || /[?#\\@:]/u.test(value)) return false;
+  if (value.startsWith('/') || value.endsWith('/')) return false;
+  if (value === 'scratch') return true;
+  if (!imageHubRepoRe.test(value)) return false;
+  const slashIndex = value.indexOf('/');
+  if (slashIndex >= 0 && value.slice(0, slashIndex).includes('.')) return false;
+  return true;
+};
+const imageHubSearch = shape({}, {
+  query: imageHubQuery,
+  projectKind: imageProjectKind,
+  role: imageHubRole,
+  detectedRuntime: str(256),
+  javaBuildTool: oneOf(['maven', 'gradle']),
+  javaPackaging: oneOf(['jar', 'war']),
+  page: num(1, 50),
+  pageSize: num(1, 50),
+  proxy: imageProxy,
+  proxyPassword: imageProxyPassword,
+});
+const imageHubTags = shape({ repository: imageHubRepo }, {
+  query: imageHubQuery,
+  targetArch: imageTargetArch,
+  page: num(1, 50),
+  pageSize: num(1, 50),
+  proxy: imageProxy,
+  proxyPassword: imageProxyPassword,
+});
+
 const imageSpec = shape({
   projectKind: imageProjectKind,
   imageName: str(256, 1),
@@ -2367,6 +2402,8 @@ const schemas = {
     ((value.token !== undefined) === isUploadAction(value.action)),
   'image.engine.probe': (value, budget) => imageEngineProbe(value, budget) && isRecord(value) &&
     ((value.mode === 'remote') === (value.hostId !== undefined)),
+  'image.hub.search': imageHubSearch,
+  'image.hub.tags': imageHubTags,
   'image.inspect': shape({ sourceToken: token }),
   'image.preview': shape({ spec: imageSpec }, { sourceToken: token }),
   'image.build': shape(
